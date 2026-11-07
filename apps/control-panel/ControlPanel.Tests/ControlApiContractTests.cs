@@ -34,6 +34,21 @@ public sealed class ControlApiContractTests
         AssertDtoProperties(projectRegistryType!, definitions.GetProperty("ProjectRegistrySnapshotContract"));
     }
 
+    [Fact]
+    public void ModelCatalogDtos_AlignWithSharedJsonSchema()
+    {
+        var assembly = typeof(ClaudeToImControlPanel.RuntimeUpdateSupport).Assembly;
+        var schemaPath = Path.Combine(FindRepositoryRoot(), "packages", "contracts", "schemas", "panel-settings.schema.json");
+        using var schema = JsonDocument.Parse(File.ReadAllText(schemaPath));
+        var definitions = schema.RootElement.GetProperty("$defs");
+        foreach (var name in new[] { "CodexModelOptionContract", "CodexModelCatalogContract" })
+        {
+            var dto = assembly.GetType($"ClaudeToImControlPanel.{name}");
+            Assert.NotNull(dto);
+            AssertDtoProperties(dto!, definitions.GetProperty(name));
+        }
+    }
+
     private static void AssertDtoProperties(Type dtoType, JsonElement schema)
     {
         var serializerOptions = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };

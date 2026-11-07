@@ -225,11 +225,21 @@ internal sealed partial class MainForm
     private RuntimeUnitContract BuildManagedToolRuntimeUnit(RuntimeUnitManifestDefinition manifest)
     {
         var updatePlan = ResolveRuntimeUpdatePlan(manifest);
-        var installRoot = ExpandManifestValue(string.IsNullOrWhiteSpace(manifest.Cwd) ? manifest.Source : manifest.Cwd);
+        var installRoot = ResolveManagedToolInstallRoot(manifest);
         var packageRoot = ResolveManagedToolPackageRoot(manifest, installRoot);
         var version = ResolveRuntimeVersion(manifest, packageRoot, installRoot);
         var detail = BuildManagedToolDetail(manifest, installRoot, version, updatePlan);
         var status = ClassifyManagedToolStatus(installRoot, updatePlan);
+        var actions = new List<RuntimeActionContract>
+        {
+            new("check", "检查", true),
+        };
+        if (string.Equals(manifest.Id, "tool.larkCli", StringComparison.OrdinalIgnoreCase))
+        {
+            actions.Add(new RuntimeActionContract("login", "登录/授权", Directory.Exists(installRoot), Directory.Exists(installRoot) ? "打开官方 lark-cli 登录窗口" : "尚未检测到 lark-cli 安装目录"));
+        }
+        actions.Add(new RuntimeActionContract("update", "更新", updatePlan?.CanUpdate == true, updatePlan?.Reason ?? ""));
+        actions.Add(new RuntimeActionContract("openLocation", "打开位置", Directory.Exists(installRoot)));
         return new RuntimeUnitContract(
             manifest.Id,
             manifest.Id,
@@ -245,11 +255,66 @@ internal sealed partial class MainForm
             version,
             manifest.Description,
             false,
-            [
-                new RuntimeActionContract("check", "检查", true),
-                new RuntimeActionContract("update", "更新", updatePlan?.CanUpdate == true, updatePlan?.Reason ?? ""),
-                new RuntimeActionContract("openLocation", "打开位置", Directory.Exists(installRoot))
-            ]);
+            actions.ToArray());
+    }
+
+    private string ResolveManagedToolInstallRoot(RuntimeUnitManifestDefinition manifest)
+    {
+        var installRoot = ExpandManifestValue(string.IsNullOrWhiteSpace(manifest.Cwd) ? manifest.Source : manifest.Cwd);
+        if (string.Equals(manifest.Id, "tool.larkCli", StringComparison.OrdinalIgnoreCase))
+        {
+            var commandPath = ResolveLarkCliCommandPath();
+            if (Path.IsPathFullyQualified(commandPath) && File.Exists(commandPath))
+            {
+                installRoot = Path.GetDirectoryName(commandPath) ?? installRoot;
+            }
+        }
+        return installRoot;
+    }
+
+    private Task<string> StartLarkCliLoginAsync()
+    {
+        var commandPath = ResolveLarkCliCommandPath().Trim();
+        if (string.IsNullOrWhiteSpace(commandPath))
+        {
+            throw new InvalidOperationException("未找到官方 lark-cli，无法打开登录入口。");
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            WorkingDirectory = Directory.Exists(_ctiHome)
+                ? _ctiHome
+                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            UseShellExecute = true,
+            WindowStyle = ProcessWindowStyle.Normal,
+        };
+        var extension = Path.GetExtension(commandPath);
+        if (extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase))
+        {
+            startInfo.FileName = "powershell.exe";
+            startInfo.Arguments = $"-NoLogo -NoProfile -ExecutionPolicy Bypass -Command \"& {QuotePowerShellLiteral(commandPath)} 'auth' 'login'\"";
+        }
+        else if (extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase)
+                 || extension.Equals(".bat", StringComparison.OrdinalIgnoreCase))
+        {
+            startInfo.FileName = "cmd.exe";
+            startInfo.Arguments = $"/d /k \"\"{commandPath.Replace("\"", "\\\"")}\" auth login\"";
+        }
+        else if (Path.IsPathFullyQualified(commandPath))
+        {
+            startInfo.FileName = commandPath;
+            startInfo.Arguments = "auth login";
+        }
+        else
+        {
+            startInfo.FileName = "cmd.exe";
+            startInfo.Arguments = "/d /k lark-cli auth login";
+        }
+
+        var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("无法打开官方 lark-cli 登录窗口。");
+        AddWebActivity("info", "飞书授权", $"已打开官方 lark-cli 登录窗口（PID={process.Id}）。完成后点击“检查”确认身份。");
+        return Task.FromResult("已打开官方 lark-cli 登录窗口；完成授权后点击“检查”。");
     }
 
     private string BuildManagedToolDetail(
@@ -552,6 +617,7 @@ internal sealed partial class MainForm
         return liveStatus.Status switch
         {
             "current" => plan with { CanUpdate = false, Reason = liveStatus.Summary },
+            "diverged" => plan with { CanUpdate = false, Reason = string.IsNullOrWhiteSpace(liveStatus.Detail) ? liveStatus.Summary : $"{liveStatus.Summary}；{liveStatus.Detail}" },
             "outdated" or "missing" => plan with { Reason = string.IsNullOrWhiteSpace(liveStatus.Detail) ? liveStatus.Summary : $"{liveStatus.Summary}；{liveStatus.Detail}" },
             _ => plan with { CanUpdate = false, Reason = string.IsNullOrWhiteSpace(liveStatus.Detail) ? liveStatus.Summary : liveStatus.Detail }
         };

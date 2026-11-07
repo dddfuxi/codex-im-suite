@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   CONTROL_COMMAND_SCHEMA,
@@ -10,6 +10,7 @@ import {
   type RuntimeUnitContract,
 } from '@codex-im-suite/contracts/control-api';
 import type { ProjectRegistrySnapshotContract } from '@codex-im-suite/contracts/project-registry';
+import type { CodexModelCatalogContract } from '@codex-im-suite/contracts/panel-settings';
 import type {
   WorkflowPanelRunContract as WorkflowRun,
   WorkflowPanelStateContract as WorkflowStatus,
@@ -19,6 +20,15 @@ import {
   describeCodexWorkflowExecution,
   inferCodexSourceStrategy,
 } from './codex-model-settings.js';
+import {
+  availableModelOptions,
+  initialModelCatalogQuery,
+  modelCatalogConfigurationChanged,
+  modelCatalogConfigurationKey,
+  modelReasoningOptions,
+  reduceModelCatalogQuery,
+  type ModelCatalogSource,
+} from './model-catalog-view-model.js';
 import {
   flexRender,
   getCoreRowModel,
@@ -872,7 +882,7 @@ type RemoteExtensionPreview = {
 };
 
 type LiveSyncState = {
-  status: 'current' | 'outdated' | 'missing' | 'error' | 'unavailable';
+  status: 'current' | 'outdated' | 'diverged' | 'missing' | 'error' | 'unavailable';
   lastSyncedAt: string;
   suiteCommit: string;
   liveCommit: string;
@@ -6093,8 +6103,16 @@ function SettingsPage({
   const [settings, setSettings] = useState<SettingsState>(state.settings);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [requestText, setRequestText] = useState('');
-  const [modelCatalogItems, setModelCatalogItems] = useState<ExtensionCatalogItem[]>([]);
-  const [modelCatalogError, setModelCatalogError] = useState('');
+  const [modelCatalogQuery, dispatchModelCatalogQuery] = useReducer(reduceModelCatalogQuery, initialModelCatalogQuery);
+  const [catalogSavedSettings, setCatalogSavedSettings] = useState(state.settings);
+  const [catalogSaveRevision, setCatalogSaveRevision] = useState(0);
+  const [automaticModelDiscovery, setAutomaticModelDiscovery] = useState(() => {
+    try { return window.localStorage.getItem('cti-model-catalog-auto-load') !== 'false'; } catch { return true; }
+  });
+  const [fallbackCatalogSource, setFallbackCatalogSource] = useState<ModelCatalogSource>('official');
+  const catalogRequestId = useRef(0);
+  const catalogRunRef = useRef(run);
+  catalogRunRef.current = run;
   const settingsDirtyRef = useRef(false);
   const activePreset = presets.find((preset) => settings.replyStyleHint === preset.value);
 
@@ -6103,6 +6121,7 @@ function SettingsPage({
   }, [settingsDirty]);
   useEffect(() => {
     if (!settingsDirtyRef.current) setSettings(state.settings);
+    setCatalogSavedSettings(state.settings);
   }, [state.settings]);
   useEffect(() => reloadPresets(), []);
 
@@ -6120,39 +6139,37 @@ function SettingsPage({
     || (aiStrategy === 'auto_failover' && (fallbackChain.includes('official') || fallbackChain.includes('external_api')));
   const executorOptions = state.executors?.executors ?? [];
   const pathSections = buildWorkspacePathSections(settings);
-  const localModelOptions = useMemo(() => {
-    const byModel = new Map<string, ExtensionCatalogItem>();
-    for (const item of modelCatalogItems) {
-      if (item.type !== 'model') continue;
-      if (item.installHandler !== 'ollama.pull') continue;
-      const model = (item.artifactUrl || '').trim();
-      if (!model) continue;
-      if (!byModel.has(model) || item.installed) byModel.set(model, item);
-    }
-    return Array.from(byModel.entries())
-      .sort(([, left], [, right]) => {
-        if (left.installed !== right.installed) return left.installed ? -1 : 1;
-        return (left.displayName || left.artifactUrl || '').localeCompare(right.displayName || right.artifactUrl || '');
-      });
-  }, [modelCatalogItems]);
-  const installedLocalModelOptions = useMemo(
-    () => localModelOptions.filter(([, item]) => item.installed),
-    [localModelOptions],
-  );
+  const catalogSource: ModelCatalogSource = aiStrategy === 'auto_failover'
+    ? fallbackChain.includes(fallbackCatalogSource) ? fallbackCatalogSource : fallbackChain[0] || 'official'
+    : aiStrategy;
+  const catalogRequestKey = `${modelCatalogConfigurationKey(catalogSource, catalogSavedSettings)}:${catalogSaveRevision}`;
+  const currentCatalog = modelCatalogQuery.requestKey === catalogRequestKey ? modelCatalogQuery.catalog : undefined;
+  const discoveredModelOptions = useMemo(() => availableModelOptions(currentCatalog), [currentCatalog]);
+  const catalogPhase = modelCatalogQuery.requestKey === catalogRequestKey ? modelCatalogQuery.phase : 'idle';
+  const catalogConfigurationUnsaved = modelCatalogConfigurationChanged(catalogSource, settings, catalogSavedSettings);
+  const catalogModel = catalogSource === 'local_api' ? settings.localAiModel : settings.codexModel;
+  const selectedCatalogModel = discoveredModelOptions.find((model) => model.id === catalogModel);
+  const reasoningOptions = modelReasoningOptions(selectedCatalogModel, settings.codexReasoningEffort);
 
   const loadModelCatalog = async (refresh = false) => {
+    const requestId = ++catalogRequestId.current;
+    const requestKey = catalogRequestKey;
+    dispatchModelCatalogQuery({ type: 'loading', requestId, requestKey });
     try {
-      const snapshot = await run(refresh ? 'extension.catalog.refresh' : 'extension.catalog.list') as ExtensionCatalogSnapshot;
-      setModelCatalogItems(snapshot.items ?? []);
-      setModelCatalogError('');
+      const catalog = await catalogRunRef.current(refresh ? 'codex.modelCatalog.refresh' : 'codex.modelCatalog.list', { source: catalogSource }) as CodexModelCatalogContract;
+      if (requestId === catalogRequestId.current) dispatchModelCatalogQuery({ type: 'received', requestId, requestKey, catalog });
     } catch (error) {
-      setModelCatalogError(error instanceof Error ? error.message : String(error));
+      if (requestId === catalogRequestId.current) dispatchModelCatalogQuery({ type: 'failed', requestId, requestKey, error: error instanceof Error ? error.message : String(error) });
     }
   };
 
   useEffect(() => {
-    void loadModelCatalog(false);
-  }, []);
+    try { window.localStorage.setItem('cti-model-catalog-auto-load', String(automaticModelDiscovery)); } catch { /* A blocked preference store does not prevent discovery. */ }
+    if (!automaticModelDiscovery) return;
+    const timer = window.setTimeout(() => void loadModelCatalog(false), 300);
+    return () => window.clearTimeout(timer);
+  }, [automaticModelDiscovery, catalogRequestKey]);
+  useEffect(() => () => { catalogRequestId.current += 1; }, []);
 
   const setFallbackChain = (chain: CodexSource[]) => {
     const unique = Array.from(new Set(chain));
@@ -6248,6 +6265,8 @@ function SettingsPage({
     const savedSettings = 'settings' in payload ? payload.settings : payload;
     setSettings(savedSettings);
     setSettingsDirty(false);
+    setCatalogSavedSettings(savedSettings);
+    setCatalogSaveRevision((revision) => revision + 1);
     if ('settings' in payload && payload.applySummary) {
       window.alert(payload.applySummary);
     }
@@ -6367,7 +6386,39 @@ function SettingsPage({
           {aiStrategy === 'official' && (
             <p className="field-hint">使用官方 Codex 登录态；模型留空时跟随 Codex 默认，填写后会显式提交。除非选择自动切换，否则不会改用其他模型来源。</p>
           )}
-          {aiStrategy === 'local_api' && (
+          <div className="detail-stack">
+            <div className="command-band tight">
+              <label className="inline-field">
+                <input type="checkbox" checked={automaticModelDiscovery} onChange={(event) => setAutomaticModelDiscovery(event.target.checked)} />
+                <span>自动识别可用模型</span>
+              </label>
+              <MiniButton label="刷新可用模型" icon={<RefreshCw size={14} />} onClick={() => void loadModelCatalog(true)} pending={catalogPhase === 'loading'} />
+            </div>
+            {aiStrategy === 'auto_failover' && <label className="stack-field">
+              <span>识别来源</span>
+              <select value={catalogSource} onChange={(event) => setFallbackCatalogSource(event.target.value as ModelCatalogSource)}>
+                {fallbackChain.map((source) => <option key={source} value={source}>{CODEX_SOURCE_LABELS[source]}</option>)}
+              </select>
+            </label>}
+            <label className="stack-field">
+              <span>{CODEX_SOURCE_LABELS[catalogSource]} · 可用模型</span>
+              <select value="" disabled={catalogPhase !== 'ready'} onChange={(event) => event.target.value && update(catalogSource === 'local_api' ? 'localAiModel' : 'codexModel', event.target.value)}>
+                <option value="">{catalogPhase === 'ready' ? '选择模型，或在下方手动填写' : '等待识别可用模型'}</option>
+                {discoveredModelOptions.map((model) => <option key={model.id} value={model.id}>{model.displayName}{model.displayName !== model.id ? ` · ${model.id}` : ''}{model.isDefault ? ' · 默认' : ''}</option>)}
+              </select>
+            </label>
+            <p className="field-hint" role="status">
+              {catalogPhase === 'loading' ? '正在读取可用模型…'
+                : catalogPhase === 'ready' ? `已识别 ${discoveredModelOptions.length} 个可用模型。当前填写：${catalogModel || '来源默认模型'}。`
+                  : catalogPhase === 'empty' ? '服务未返回可用模型；可以手动填写模型名。'
+                    : catalogPhase === 'error' ? `模型识别失败：${modelCatalogQuery.error || '请检查登录或服务连接后重试。'}`
+                      : automaticModelDiscovery ? '等待自动识别。' : '自动识别已关闭，可点击刷新。'}
+              {' '}识别使用已保存的配置，选择候选后仍需保存。
+              {catalogConfigurationUnsaved ? ' 地址、服务或密钥尚未保存，请先保存再重新识别。' : ''}
+              {selectedCatalogModel ? ` 输入能力：${selectedCatalogModel.inputModalities.length ? selectedCatalogModel.inputModalities.join('、') : '服务未声明'}。` : ''}
+            </p>
+          </div>
+          {(aiStrategy === 'local_api' || (aiStrategy === 'auto_failover' && fallbackChain.includes('local_api'))) && (
             <>
               <div className="path-grid">
                 <label className="stack-field">
@@ -6389,29 +6440,11 @@ function SettingsPage({
                       onChange={(event) => update('localAiModel', event.target.value)}
                       placeholder="例如 qwen3-coder:30b"
                     />
-                    <MiniButton label="刷新目录" icon={<RefreshCw size={14} />} onClick={() => void loadModelCatalog(true)} pending={pending['extension.catalog.refresh']} />
-                  </div>
-                  <datalist id="local-ai-model-catalog">
-                    {localModelOptions.map(([model, item]) => (
-                      <option
-                        key={model}
-                        value={model}
-                        label={`${item.displayName || model}${item.installed ? ' · 已安装' : ''}`}
-                      />
-                    ))}
-                  </datalist>
-                </label>
-                <label className="stack-field">
-                  <span>已安装模型</span>
-                  <div className="path-input-group">
-                    <select value="" onChange={(event) => event.target.value && update('localAiModel', event.target.value)}>
-                      <option value="">{installedLocalModelOptions.length ? '选择本机已安装模型' : '暂无本机已安装模型'}</option>
-                      {installedLocalModelOptions.map(([model, item]) => (
-                        <option key={model} value={model}>{item.displayName || model}</option>
-                      ))}
-                    </select>
                     <MiniButton label="应用并重启" icon={<RotateCw size={14} />} onClick={() => void saveAndRestartBridge()} pending={pending['settings.saveAndRestartBridge']} disabled={!settings.localAiModel.trim()} />
                   </div>
+                  <datalist id="local-ai-model-catalog">
+                    {catalogSource === 'local_api' && discoveredModelOptions.map((model) => <option key={model.id} value={model.id} label={model.displayName} />)}
+                  </datalist>
                 </label>
                 <label className="stack-field">
                   <span>地址</span>
@@ -6427,8 +6460,7 @@ function SettingsPage({
               </div>
               <p className="field-hint">
                 Provider 能力：{localAiCapabilityLabel(settings.localAiKind)}。{localAiCapabilityHint(settings.localAiKind)}
-                模型候选来自扩展在线目录；仍可手动输入任意 Ollama 模型名。
-                {modelCatalogError ? ` 目录读取失败：${modelCatalogError}` : ''}
+                可从上方已识别列表选择，也可手动填写模型名。
               </p>
             </>
           )}
@@ -6466,7 +6498,10 @@ function SettingsPage({
               )}
               <label className="stack-field">
                 <span>{aiStrategy === 'official' ? '官方 Codex Model（可选）' : 'Codex Model（可选）'}</span>
-                <input value={settings.codexModel} onChange={(event) => update('codexModel', event.target.value)} placeholder={aiStrategy === 'official' ? '留空跟随 Codex 默认模型' : '留空由当前来源决定默认模型'} />
+                <input list="codex-available-model-catalog" value={settings.codexModel} onChange={(event) => update('codexModel', event.target.value)} placeholder={aiStrategy === 'official' ? '留空跟随 Codex 默认模型' : '留空由当前来源决定默认模型'} />
+                <datalist id="codex-available-model-catalog">
+                  {catalogSource !== 'local_api' && discoveredModelOptions.map((model) => <option key={model.id} value={model.id} label={model.displayName} />)}
+                </datalist>
               </label>
               {usesExternalCodexApi && (
                 <>
@@ -6514,13 +6549,10 @@ function SettingsPage({
               <label className="stack-field">
                 <span>普通 Codex 任务推理强度</span>
                 <select value={settings.codexReasoningEffort} onChange={(event) => update('codexReasoningEffort', event.target.value)}>
-                  <option value="minimal">minimal</option>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                  <option value="xhigh">xhigh</option>
+                  {reasoningOptions.map((effort) => <option key={effort} value={effort}>{effort}{selectedCatalogModel?.supportedReasoningEfforts.length && !selectedCatalogModel.supportedReasoningEfforts.includes(effort) ? '（当前配置，目录未声明）' : ''}</option>)}
                 </select>
               </label>
+              <p className="field-hint">{selectedCatalogModel?.supportedReasoningEfforts.length ? `当前模型声明的推理强度：${selectedCatalogModel.supportedReasoningEfforts.join('、')}。` : '模型目录未声明推理强度，保留手动配置。'}</p>
               <p className="field-hint">模型留空时不传 model，由当前来源决定默认模型；classifier / response-only 等受限回合固定使用 low，并在 Workflow 标注覆盖原因。</p>
             </div>
           </details>
@@ -6689,6 +6721,7 @@ function liveSyncStatusKind(status: LiveSyncState['status']): StatusKind {
     case 'current':
       return 'ok';
     case 'outdated':
+    case 'diverged':
     case 'missing':
       return 'warning';
     case 'error':
@@ -6701,10 +6734,10 @@ function liveSyncStatusKind(status: LiveSyncState['status']): StatusKind {
 function LiveSyncBanner({ liveSync, pending, onSync }: { liveSync: LiveSyncState; pending?: boolean; onSync: () => void }) {
   const canShowSync = liveSync.canSync;
   const summary = liveSync.summary || 'Live 同步状态不可用';
-  const syncLabel = liveSync.status === 'current' ? '重新同步' : '一键同步';
+  const syncLabel = liveSync.status === 'current' ? '重新同步' : liveSync.status === 'diverged' ? '同步开发版' : '一键同步';
   return (
     <div className={`live-sync-banner ${liveSync.status}`} title={liveSync.detail || summary}>
-      <StatusPill status={liveSyncStatusKind(liveSync.status)} label={liveSync.status === 'current' ? 'Live' : 'Live 待处理'} />
+      <StatusPill status={liveSyncStatusKind(liveSync.status)} label={liveSync.status === 'current' ? 'Live' : liveSync.status === 'diverged' ? '版本分叉' : 'Live 待处理'} />
       <span className="live-sync-copy">{summary}</span>
       {liveSync.legacyEntryPresent && (
         <span className="live-sync-legacy" title={liveSync.legacyEntryPath || '旧兼容入口仍存在'}>旧兼容入口可删除</span>
@@ -6856,6 +6889,8 @@ function actionIcon(actionId: string) {
     case 'check':
     case 'status':
       return <Search size={14} />;
+    case 'login':
+      return <ShieldCheck size={14} />;
     case 'register':
       return <PlugZap size={14} />;
     case 'remove':

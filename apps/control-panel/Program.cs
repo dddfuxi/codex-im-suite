@@ -238,9 +238,12 @@ internal sealed partial class MainForm : Form
             await InitializeWebViewAsync();
             await RefreshAllAsync();
             await PushWebStateAsync();
+            InitializeBridgeStatusRefresh();
         };
         FormClosed += async (_, _) =>
         {
+            _bridgeStatusRefreshTimer?.Stop();
+            _bridgeStatusRefreshTimer?.Dispose();
             if (_controlApi is not null)
             {
                 await _controlApi.StopAsync();
@@ -442,6 +445,7 @@ internal sealed partial class MainForm : Form
             {
                 var data = await ExecuteWebCommandAsync(request.Command, request.Payload);
                 AddControlApiAudit(context, request.Command, request.Payload, true, "");
+                await PushWebStateFromAnyThreadAsync(refreshAll: false);
                 return Results.Json(ControlCommandResult.Success(request.Id, data), WebJsonOptions);
             }
             catch (Exception ex)
@@ -795,7 +799,7 @@ internal sealed partial class MainForm : Form
                     var suite = ReadSuiteVersionInfo();
                     var services = new[]
                     {
-                        BuildServiceItem("bridge", "飞书桥接", _bridgeStatus.Text),
+                        BuildServiceItem("bridge", "飞书桥接", ReadCurrentBridgePanelStatus().Text),
                         BuildServiceItem("codex", "Codex CLI", _codexStatus.Text),
                         BuildServiceItem("localLlm", "本地模型 API", _localLlmStatus.Text),
                         BuildServiceItem("mcp", "MCP 清单", _mcpStatus.Text),
@@ -1046,6 +1050,9 @@ internal sealed partial class MainForm : Form
                 return await ProbeLocalLlmToolCallingAsync(payload);
             case "settings.testCodexApi":
                 return TestCodexApiSettings(payload);
+            case "codex.modelCatalog.list":
+            case "codex.modelCatalog.refresh":
+                return await DiscoverCodexModelCatalogAsync(payload);
             case "runtime.listUnits":
                 return BuildRuntimeUnits();
             case "runtime.invokeAction":
@@ -1204,7 +1211,7 @@ internal sealed partial class MainForm : Form
         var memorySkillAssets = MemoryArtifactStore.BuildSkillAssetIndex(skillGovernance.Snapshot ?? default);
         var services = new[]
         {
-            BuildServiceItem("bridge", "飞书桥接", _bridgeStatus.Text),
+            BuildServiceItem("bridge", "飞书桥接", ReadCurrentBridgePanelStatus().Text),
             BuildServiceItem("codex", "Codex CLI", _codexStatus.Text),
             BuildServiceItem("localLlm", "本地模型 API", _localLlmStatus.Text),
             BuildServiceItem("mcp", "MCP 清单", _mcpStatus.Text),
@@ -1325,12 +1332,34 @@ internal sealed partial class MainForm : Form
             {
                 reasons.Add($"commit {liveCommit} != {suiteCommit}");
             }
-            if (HasLiveContentMismatch(reasons))
+            HasLiveRuntimeMismatch(reasons);
+            var bridgeMismatch = reasons.Count > 0;
+            var panelMismatch = HasLivePanelMismatch(reasons);
+            var receipt = ControlPanelDeploymentReceipt.Inspect(
+                Path.Combine(_suiteRoot, "release", "artifacts", "control-panel"),
+                Path.Combine(_skillDir, "dist", "control-panel"));
+            if (!string.IsNullOrWhiteSpace(receipt.Error))
             {
-                var summary = string.IsNullOrWhiteSpace(lastSyncedAt)
+                reasons.Add(receipt.Error);
+            }
+            var syncStatus = ControlPanelDeploymentReceipt.ResolveStatus(panelMismatch, bridgeMismatch, receipt);
+            if (syncStatus is "outdated" or "error")
+            {
+                var summary = syncStatus == "error" ? "面板部署校验失败"
+                    : string.IsNullOrWhiteSpace(lastSyncedAt)
                     ? "Live 落后 · 未记录同步时间"
                     : $"Live 落后 · 上次同步 {FormatSyncTime(lastSyncedAt)}";
-                return new WebLiveSyncStatus("outdated", lastSyncedAt, suiteCommit, liveCommit, summary, canSync, string.Join("；", reasons.Take(6)), legacyEntryPresent, legacyPanelPath);
+                return new WebLiveSyncStatus(syncStatus, lastSyncedAt, suiteCommit, liveCommit, summary, canSync, string.Join("；", reasons.Take(6)), legacyEntryPresent, legacyPanelPath);
+            }
+
+            if (syncStatus == "diverged")
+            {
+                var detail = string.Join("；", reasons.Take(6));
+                detail += $"；Bridge 全量同步 {FormatSyncTime(lastSyncedAt)}";
+                if (!string.IsNullOrWhiteSpace(receipt.GeneratedAt))
+                    detail = string.IsNullOrWhiteSpace(detail) ? $"控制面板部署 {FormatSyncTime(receipt.GeneratedAt)}" : $"{detail}；控制面板部署 {FormatSyncTime(receipt.GeneratedAt)}";
+                var summary = "面板已更新 · Bridge 与开发版不同";
+                return new WebLiveSyncStatus("diverged", lastSyncedAt, suiteCommit, liveCommit, summary, canSync, detail, legacyEntryPresent, legacyPanelPath);
             }
 
             var currentSummary = string.IsNullOrWhiteSpace(lastSyncedAt)
@@ -1344,14 +1373,19 @@ internal sealed partial class MainForm : Form
         }
     }
 
-    private bool HasLiveContentMismatch(List<string> reasons)
+    private bool HasLiveRuntimeMismatch(List<string> reasons)
     {
         var liveCoreDir = ResolveLiveCoreDir();
         CompareFileHash("runtime src", Path.Combine(_suiteRoot, "packages", "bridge-runtime", "src", "main.ts"), Path.Combine(_skillDir, "src", "main.ts"), reasons);
         CompareFileHash("core bridge", Path.Combine(_suiteRoot, "packages", "bridge-core", "src", "lib", "bridge", "bridge-manager.ts"), Path.Combine(liveCoreDir, "src", "lib", "bridge", "bridge-manager.ts"), reasons);
+        return reasons.Any(reason => reason.StartsWith("runtime src", StringComparison.OrdinalIgnoreCase) || reason.StartsWith("core bridge", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private bool HasLivePanelMismatch(List<string> reasons)
+    {
         CompareFileHash("panel exe", Path.Combine(_suiteRoot, "release", "artifacts", "control-panel", OfficialControlPanelExeName), Path.Combine(_skillDir, "dist", "control-panel", OfficialControlPanelExeName), reasons);
         CompareDirectoryHash("panel wwwroot", Path.Combine(_suiteRoot, "release", "artifacts", "control-panel", "wwwroot"), Path.Combine(_skillDir, "dist", "control-panel", "wwwroot"), reasons);
-        return reasons.Count > 0;
+        return reasons.Any(reason => reason.StartsWith("panel ", StringComparison.OrdinalIgnoreCase));
     }
 
     private string ResolveLiveCoreDir()
@@ -5244,20 +5278,22 @@ internal sealed partial class MainForm : Form
     private async Task RestartBridgeAfterModelChangeAsync(string reason)
     {
         UpdateInstallJobsMessage($"正在重启 Bridge：{reason}");
-        var result = await RunPowerShellFileAsync(_daemonScript, "restart", _skillDir, 120000);
+        var result = await RunBridgeLifecycleCommandAsync("restart", 120000);
         AppendCommand("daemon restart", result);
         await PushWebStateFromAnyThreadAsync();
     }
 
-    private Task PushWebStateFromAnyThreadAsync()
+    private Task PushWebStateFromAnyThreadAsync(bool refreshAll = true)
     {
+        // API-only hosts have no WinForms message loop or native WebView to push.
+        if (!_webReady || !IsHandleCreated || IsDisposed || Disposing) return Task.CompletedTask;
         if (!InvokeRequired) return PushWebStateAsync();
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         BeginInvoke(async () =>
         {
             try
             {
-                await RefreshAllAsync();
+                if (refreshAll) await RefreshAllAsync();
                 await PushWebStateAsync();
                 completion.SetResult();
             }
@@ -5949,6 +5985,8 @@ exit $LASTEXITCODE
         {
             switch (action)
             {
+                case "login" when string.Equals(unitId, "tool.larkCli", StringComparison.OrdinalIgnoreCase):
+                    return await StartLarkCliLoginAsync();
                 case "check":
                     return await BuildManagedToolCheckDetailAsync(managedManifest);
                 case "update":
@@ -6082,7 +6120,7 @@ exit $LASTEXITCODE
 
     private async Task<string> BuildManagedToolCheckDetailAsync(RuntimeUnitManifestDefinition manifest)
     {
-        var installRoot = ExpandManifestValue(string.IsNullOrWhiteSpace(manifest.Cwd) ? manifest.Source : manifest.Cwd);
+        var installRoot = ResolveManagedToolInstallRoot(manifest);
         var packageRoot = ResolveManagedToolPackageRoot(manifest, installRoot);
         var version = ResolveRuntimeVersion(manifest, packageRoot, installRoot);
         var probeText = "";
@@ -6878,6 +6916,19 @@ exit $LASTEXITCODE
         };
     }
 
+    private async Task<CodexModelCatalogContract> DiscoverCodexModelCatalogAsync(JsonElement payload)
+    {
+        var settings = GetSettingsSnapshot();
+        var requestedSource = ReadPayloadString(payload, "source", settings.CodexModelSource).Trim().ToLowerInvariant();
+        var source = requestedSource is "official" or "local_api" or "external_api"
+            ? requestedSource
+            : settings.CodexModelSource;
+        var configuredModel = source == "local_api" ? settings.LocalAiModel : settings.CodexModel;
+        var input = new { localKind = NormalizeLocalAiKind(settings.LocalAiKind) };
+        var gateway = new CodexModelCatalogGateway(_suiteRoot, _skillDir, _ctiHome);
+        return await gateway.DiscoverAsync(input, configuredModel, source);
+    }
+
     private object TestCodexApiSettings(JsonElement payload)
     {
         var settings = ReadSettingsPayload(payload);
@@ -7293,45 +7344,7 @@ exit $LASTEXITCODE
     private async Task CheckBridgeAsync()
     {
         var result = await RunPowerShellFileAsync(_daemonScript, "status", _skillDir, 60000);
-        string statusText;
-        try
-        {
-            var raw = File.Exists(_statusJsonPath) ? File.ReadAllText(_statusJsonPath, Encoding.UTF8) : "";
-            var status = string.IsNullOrWhiteSpace(raw) ? null : JsonSerializer.Deserialize<BridgeRuntimeStatus>(raw, JsonOptions);
-            var audit = ReadBridgeRuntimeAudit();
-            var channels = status?.Channels is { Length: > 0 } ? string.Join(", ", status.Channels) : "(none)";
-            var daemonSaysRunning = result.Stdout.Contains("Bridge status: running", StringComparison.OrdinalIgnoreCase);
-            var pidAlive = status is not null && status.Pid > 0 && IsProcessAlive(status.Pid);
-            statusText = (status?.Running == true && pidAlive && daemonSaysRunning)
-                ? $"运行中{Environment.NewLine}PID {status.Pid}{Environment.NewLine}Channels: {channels}"
-                : "未运行";
-            if (audit is not null)
-            {
-                var recentStage = string.IsNullOrWhiteSpace(audit.LastStage) ? "(none)" : audit.LastStage;
-                var wsState = string.IsNullOrWhiteSpace(audit.FeishuWs?.State) ? "(unknown)" : audit.FeishuWs?.State;
-                var p2pPoll = string.IsNullOrWhiteSpace(audit.FeishuP2pPoll?.State)
-                    ? "(unknown)"
-                    : audit.FeishuP2pPoll?.State;
-                var p2pRecovered = string.IsNullOrWhiteSpace(audit.FeishuP2pPoll?.LastRecoveredMessageId)
-                    ? ""
-                    : $" / {audit.FeishuP2pPoll?.LastRecoveredChatId} / {audit.FeishuP2pPoll?.LastRecoveredMessageId}";
-                var active = audit.LastActiveRequest is null
-                    ? "(none)"
-                    : $"{audit.LastActiveRequest.DisplayName} / {audit.LastActiveRequest.Stage}";
-                var exitReason = string.IsNullOrWhiteSpace(audit.LastExitReason) ? "(none)" : audit.LastExitReason;
-                statusText +=
-                    $"{Environment.NewLine}最近阶段: {recentStage}" +
-                    $"{Environment.NewLine}最近活跃请求: {active}" +
-                    $"{Environment.NewLine}最近 WS 状态: {wsState}" +
-                    $"{Environment.NewLine}私聊补捞状态: {p2pPoll}{p2pRecovered}" +
-                    $"{Environment.NewLine}最近退出原因: {exitReason}";
-            }
-        }
-        catch
-        {
-            statusText = result.Stdout.Contains("Bridge status: running", StringComparison.OrdinalIgnoreCase) ? "运行中" : "未运行";
-        }
-        _bridgeStatus.Text = statusText;
+        _bridgeStatus.Text = ReadCurrentBridgePanelStatus().Text;
         AppendCommand("bridge status", result);
     }
 
@@ -7353,7 +7366,7 @@ exit $LASTEXITCODE
 
     private async Task RunDaemonAsync(string action)
     {
-        var result = await RunPowerShellFileAsync(_daemonScript, action, _skillDir, 90000);
+        var result = await RunBridgeLifecycleCommandAsync(action, 90000);
         AppendCommand($"daemon {action}", result);
         if (result.ExitCode != 0)
         {
@@ -7363,6 +7376,14 @@ exit $LASTEXITCODE
         await CheckBridgeAsync();
     }
 
+    private Task<ProcessResult> RunBridgeLifecycleCommandAsync(string action, int timeoutMs)
+        => RunPowerShellFileAsync(
+            _daemonScript,
+            action,
+            _skillDir,
+            timeoutMs,
+            preserveManagedChildrenOnTimeout: BridgeLifecycleProcessPolicy.PreserveManagedChildrenOnTimeout(action));
+
     private async Task RestartBridgeAsync()
     {
         await RunDaemonAsync("stop");
@@ -7371,12 +7392,13 @@ exit $LASTEXITCODE
         await CheckLocalLlmAsync(true);
     }
 
-    private static bool IsProcessAlive(int pid)
+    private static bool IsBridgeProcessAlive(int pid)
     {
         try
         {
-            var process = Process.GetProcessById(pid);
-            return !process.HasExited;
+            using var process = Process.GetProcessById(pid);
+            return !process.HasExited
+                && string.Equals(process.ProcessName, "node", StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -7499,27 +7521,67 @@ exit $LASTEXITCODE
 
     private (string Version, string Protocol) ReadSuiteVersionInfo()
     {
-        if (string.IsNullOrWhiteSpace(_suiteRoot)) return ("unknown", "unknown");
-        var manifestPath = Path.Combine(_suiteRoot, "suite.manifest.json");
-        if (!File.Exists(manifestPath)) return ("unknown", "unknown");
+        var manifestPath = string.IsNullOrWhiteSpace(_suiteRoot)
+            ? ""
+            : Path.Combine(_suiteRoot, "suite.manifest.json");
+        var fingerprintPath = Path.Combine(_skillDir, ".suite-release.json");
+        var manifestVersion = "unknown";
+        var protocol = "unknown";
         try
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
-            var root = doc.RootElement;
-            var version = root.TryGetProperty("version", out var versionElement) ? versionElement.GetString() ?? "unknown" : "unknown";
-            var protocol = "unknown";
-            if (root.TryGetProperty("extensionProtocol", out var protocolElement)
-                && protocolElement.TryGetProperty("id", out var idElement)
-                && protocolElement.TryGetProperty("version", out var protocolVersionElement))
+            if (File.Exists(manifestPath))
             {
-                protocol = $"{idElement.GetString()}@{protocolVersionElement.GetString()}";
+                using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+                var root = doc.RootElement;
+                manifestVersion = root.TryGetProperty("version", out var versionElement)
+                    ? versionElement.GetString() ?? "unknown"
+                    : "unknown";
+                if (root.TryGetProperty("extensionProtocol", out var protocolElement)
+                    && protocolElement.TryGetProperty("id", out var idElement)
+                    && protocolElement.TryGetProperty("version", out var protocolVersionElement))
+                {
+                    protocol = $"{idElement.GetString()}@{protocolVersionElement.GetString()}";
+                }
             }
-            return (version, protocol);
         }
         catch
         {
-            return ("unreadable", "unreadable");
+            manifestVersion = "unreadable";
+            protocol = "unreadable";
         }
+
+        // 正式面板运行在 live skill 目录，版本应来自该目录最后一次发布指纹，
+        // 避免因面板为开发版构建而把旧的 suite.manifest 版本显示给用户。
+        try
+        {
+            if (File.Exists(fingerprintPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(fingerprintPath, Encoding.UTF8));
+                var root = doc.RootElement;
+                if (root.TryGetProperty("suite", out var suite)
+                    && suite.ValueKind == JsonValueKind.Object
+                    && suite.TryGetProperty("version", out var liveVersion)
+                    && liveVersion.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(liveVersion.GetString()))
+                {
+                    manifestVersion = liveVersion.GetString()!.Trim();
+                }
+                if (root.TryGetProperty("suite", out suite)
+                    && suite.TryGetProperty("extensionProtocol", out var liveProtocol)
+                    && liveProtocol.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(liveProtocol.GetString())
+                    && protocol == "unknown")
+                {
+                    protocol = liveProtocol.GetString()!.Trim() + "@1.0.0";
+                }
+            }
+        }
+        catch
+        {
+            // live 指纹损坏时继续使用开发 manifest，面板仍可启动。
+        }
+
+        return (manifestVersion, protocol);
     }
 
     private (int Total, int Enabled, int Disabled, int MissingSources) ReadExtensionStatus()
@@ -10441,19 +10503,63 @@ exit $LASTEXITCODE
             return configured;
         }
 
-        var npmRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm");
-        foreach (var candidate in new[] { "lark-cli.ps1", "lark-cli.cmd", "lark-cli" })
+        var candidateNames = new[] { "lark-cli.ps1", "lark-cli.cmd", "lark-cli" };
+        foreach (var root in EnumerateLarkCliRoots())
         {
-            var path = Path.Combine(npmRoot, candidate);
-            if (File.Exists(path)) return path;
+            foreach (var candidate in candidateNames)
+            {
+                var path = Path.Combine(root, candidate);
+                if (File.Exists(path)) return path;
+            }
         }
         return "lark-cli";
     }
 
-    private static async Task<ProcessResult> RunPowerShellFileAsync(string scriptPath, string trailingArgs, string workingDirectory, int timeoutMs, Dictionary<string, string?>? environment = null)
+    private static IEnumerable<string> EnumerateLarkCliRoots()
+    {
+        var roots = new List<string>();
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        roots.Add(Path.Combine(appData, "npm"));
+        roots.Add(Path.Combine(userProfile, ".local", "bin"));
+
+        var larkBases = Path.Combine(appData, "LarkShell", "sandbox_runtime", "bases");
+        if (Directory.Exists(larkBases))
+        {
+            foreach (var baseDir in Directory.GetDirectories(larkBases).OrderByDescending(path => path, StringComparer.OrdinalIgnoreCase))
+            {
+                roots.Add(Path.Combine(baseDir, "node"));
+            }
+        }
+
+        foreach (var pathEntry in (Environment.GetEnvironmentVariable("PATH") ?? "")
+                     .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            roots.Add(pathEntry);
+        }
+
+        return roots
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path =>
+            {
+                try { return Path.GetFullPath(path); }
+                catch { return ""; }
+            })
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static async Task<ProcessResult> RunPowerShellFileAsync(
+        string scriptPath,
+        string trailingArgs,
+        string workingDirectory,
+        int timeoutMs,
+        Dictionary<string, string?>? environment = null,
+        bool preserveManagedChildrenOnTimeout = false)
     {
         var command = new StringBuilder();
         command.Append("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ");
+        command.Append("[Console]::InputEncoding = [Console]::OutputEncoding; ");
         command.Append("$OutputEncoding = [Console]::OutputEncoding; ");
         command.Append("$ProgressPreference = 'SilentlyContinue'; ");
         command.Append("$InformationPreference = 'Continue'; ");
@@ -10463,47 +10569,28 @@ exit $LASTEXITCODE
         command.Append("; if ($LASTEXITCODE -ne $null) { exit $LASTEXITCODE }");
         var encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(command.ToString()));
         var arguments = $"-NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encodedCommand}";
-        return await RunProcessAsync("powershell.exe", arguments, workingDirectory, environment, timeoutMs);
+        return await RunProcessAsync("powershell.exe", arguments, workingDirectory, environment, timeoutMs, preserveManagedChildrenOnTimeout);
     }
 
     private static string QuotePowerShellLiteral(string value)
         => "'" + value.Replace("'", "''") + "'";
 
-    private static async Task<ProcessResult> RunProcessAsync(string fileName, string arguments, string workingDirectory, Dictionary<string, string?>? environment = null, int timeoutMs = 30000)
+    private static async Task<ProcessResult> RunProcessAsync(
+        string fileName,
+        string arguments,
+        string workingDirectory,
+        Dictionary<string, string?>? environment = null,
+        int timeoutMs = 30000,
+        bool preserveManagedChildrenOnTimeout = false)
     {
-        using var process = new Process();
-        var outputEncoding = fileName.EndsWith("powershell.exe", StringComparison.OrdinalIgnoreCase) ? new UTF8Encoding(false) : Encoding.UTF8;
-        process.StartInfo = new ProcessStartInfo
-        {
-            FileName = fileName,
-            Arguments = arguments,
-            WorkingDirectory = Directory.Exists(workingDirectory) ? workingDirectory : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = outputEncoding,
-            StandardErrorEncoding = outputEncoding,
-            CreateNoWindow = true,
-        };
-        if (environment is not null)
-        {
-            foreach (var pair in environment) process.StartInfo.Environment[pair.Key] = pair.Value ?? "";
-        }
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
-        process.OutputDataReceived += (_, e) => { if (e.Data is not null) stdout.AppendLine(e.Data); };
-        process.ErrorDataReceived += (_, e) => { if (e.Data is not null) stderr.AppendLine(e.Data); };
-        process.Start();
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
-        using var cts = new CancellationTokenSource(timeoutMs);
-        try { await process.WaitForExitAsync(cts.Token); }
-        catch (OperationCanceledException)
-        {
-            try { process.Kill(entireProcessTree: true); } catch { }
-            return new ProcessResult(-1, NormalizeProcessOutput(stdout.ToString()), NormalizeProcessOutput(stderr + $"Timeout after {timeoutMs} ms."));
-        }
-        return new ProcessResult(process.ExitCode, NormalizeProcessOutput(stdout.ToString()), NormalizeProcessOutput(stderr.ToString()));
+        var result = await FileCaptureProcessRunner.RunAsync(
+            fileName,
+            arguments,
+            workingDirectory,
+            environment,
+            timeoutMs,
+            preserveManagedChildrenOnTimeout);
+        return new ProcessResult(result.ExitCode, NormalizeProcessOutput(result.Stdout), NormalizeProcessOutput(result.Stderr));
     }
 
     private static string NormalizeProcessOutput(string text)
@@ -11207,6 +11294,7 @@ internal sealed class BridgeRuntimeStatus
 {
     public bool Running { get; set; }
     public int Pid { get; set; }
+    public string? RunId { get; set; }
     public string[]? Channels { get; set; }
 }
 

@@ -59,6 +59,25 @@ internal sealed record RuntimeUnitContract(
     bool CanInstall,
     RuntimeActionContract[] Actions);
 
+// panel-settings/v1 的只读模型目录 DTO；模型发现和鉴权仍由 Runtime 负责。
+internal sealed record CodexModelOptionContract(
+    string Id,
+    string DisplayName,
+    bool Hidden,
+    bool IsDefault,
+    string[] InputModalities,
+    string DefaultReasoningEffort,
+    string[] SupportedReasoningEfforts);
+
+internal sealed record CodexModelCatalogContract(
+    string Protocol,
+    string GeneratedAt,
+    string Status,
+    string Source,
+    CodexModelOptionContract[] Models,
+    string ConfiguredModel,
+    string Error);
+
 internal sealed record RegisteredProjectContract(
     string Id,
     string DisplayName,

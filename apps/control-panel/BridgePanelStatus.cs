@@ -1,0 +1,47 @@
+namespace ClaudeToImControlPanel;
+
+internal sealed record BridgePanelStatusSnapshot(string Text, string ChangeKey);
+
+internal static class BridgePanelStatus
+{
+    public static BridgePanelStatusSnapshot Create(
+        BridgeRuntimeStatus? status,
+        BridgeRuntimeAuditRecord? audit,
+        bool processAlive,
+        DateTimeOffset observedAt)
+    {
+        var running = status?.Running == true && status.Pid > 0 && processAlive;
+        var channels = status?.Channels is { Length: > 0 } ? string.Join(", ", status.Channels) : "(none)";
+        var lines = new List<string> { running ? "运行中" : "未运行" };
+        if (running)
+        {
+            lines.Add($"PID {status!.Pid}");
+            lines.Add($"Channels: {channels}");
+        }
+
+        var auditCurrent = running && audit is not null
+            && audit.Pid == status!.Pid
+            && (string.IsNullOrWhiteSpace(status.RunId)
+                || string.Equals(status.RunId, audit.RunId, StringComparison.Ordinal))
+            && DateTimeOffset.TryParse(audit.LastHeartbeatAt, out var heartbeat)
+            && heartbeat <= observedAt.AddSeconds(5)
+            && heartbeat >= observedAt.AddSeconds(-30);
+        if (audit is not null)
+        {
+            var suffix = auditCurrent ? "" : "（历史记录）";
+            var active = audit.LastActiveRequest is null
+                ? "(none)"
+                : $"{audit.LastActiveRequest.DisplayName} / {audit.LastActiveRequest.Stage}";
+            lines.Add($"最近阶段: {audit.LastStage ?? "(none)"}{suffix}");
+            lines.Add($"最近活跃请求: {active}{suffix}");
+            lines.Add($"最近 WS 状态: {audit.FeishuWs?.State ?? "(unknown)"}{suffix}");
+            lines.Add($"私聊补捞状态: {audit.FeishuP2pPoll?.State ?? "(unknown)"}{suffix}");
+            lines.Add($"最近退出原因: {audit.LastExitReason ?? "(none)"}{suffix}");
+        }
+
+        // 心跳时间与 polling/idle 每几秒变化，不应触发整页 Git/历史重建。
+        var key = string.Join("|", running, status?.Pid, status?.RunId, channels,
+            auditCurrent, audit?.LastStage, audit?.FeishuWs?.State, audit?.LastExitReason);
+        return new(string.Join(Environment.NewLine, lines), key);
+    }
+}
