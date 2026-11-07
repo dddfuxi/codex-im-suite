@@ -46,6 +46,17 @@ await esbuild.build({
 });
 
 await esbuild.build({
+  entryPoints: ['src/codex-model-catalog-cli.ts'],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node20',
+  outfile: 'dist/codex-model-catalog-cli.mjs',
+  external: sharedExternals,
+  banner: sharedBanner,
+});
+
+await esbuild.build({
   entryPoints: ['src/memory-layout-migration-cli.ts'],
   bundle: true,
   platform: 'node',
@@ -100,4 +111,4 @@ await esbuild.build({
   banner: sharedBanner,
 });
 
-console.log('Built daemon, memory optimizer, memory item, sticker semantic, memory layout migration, workspace cleanup, skill lifecycle, and scheduled task CLI bundles');
+console.log('Built daemon, memory optimizer, memory item, sticker semantic, memory layout migration, workspace cleanup, skill lifecycle, scheduled task, and Codex model catalog CLI bundles');
