@@ -1,6 +1,6 @@
 # codex-im-suite 项目架构
 
-更新时间：2026-07-23
+更新时间：2026-11-03
 
 ## 0. 架构文档维护规则
 
@@ -52,12 +52,15 @@ flowchart TD
   AssetPipeline --> BlenderCli[Blender Python 导出 FBX 和贴图]
   BridgeCore --> LocalHistory[(本地历史、Markdown 知识库和记忆索引)]
   ControlPanel[控制面板] --> BridgeRuntime
+  ControlPanel --> BridgeLifecycle[Bridge 生命周期与状态投影]
   ControlPanel --> LarkCli[官方 lark-cli 人工平台操作]
   LarkCli --> FeishuPlatform
   ControlPanel --> McpBridge
   Scripts[构建和发布脚本] --> Release[(Portable 和 Installer)]
   Scripts --> LiveSkill[本机 live skill 运行副本]
 ```
+
+控制面板的 Bridge 卡片读取运行时 `status.json`、PID 和 `bridge-runtime-audit.json` 的同一份受控证据。启动/重启命令只等待命令包装器完成，不把后台 Supervisor/Bridge 的输出句柄或进程树误当成命令本身；状态变化由轻量 watcher 推送到原生 WebView。审计心跳必须与当前 PID/runId 匹配且在时间窗内，否则仅作为历史记录展示。
 
 ### 1.2 模块边界图
 
@@ -906,7 +909,8 @@ flowchart TD
 - Ignis 模型生成如果明确要求拆成 FBX/贴图，会在 GLB 下载完成后调用 `scripts/export-glb-asset-package.ps1`，输出 FBX、贴图、材质映射和 manifest，并通过 `cti-final.files` 回传不超过飞书限制的文件。
 - 本地模型默认仍使用 Ollama，默认地址 `http://127.0.0.1:11434`，默认模型 `qwen2.5-coder:7b`；也可以通过 `CTI_LOCAL_AI_KIND`、`CTI_LOCAL_AI_BASE_URL`、`CTI_LOCAL_AI_MODEL`、`CTI_LOCAL_AI_API_KEY` 和 `CTI_LOCAL_AI_TIMEOUT_MS` 切到 LM Studio、vLLM 或其他 OpenAI-compatible Chat Completions 服务。旧 `llama.cpp` server、GGUF 路径和 `127.0.0.1:8080` 默认地址不再是运行来源。
 - 扩展目录会把 `qwen3-coder-next:latest`、`qwen3-coder-next:q4_K_M`、`qwen3-coder:30b`、`qwen3-coder:30b-a3b-q4_K_M`、`qwen3-coder:30b-a3b-q8_0`、`qwen3:14b`、`qwen3:30b`、`qwen3:32b`、`qwen2.5:32b` 标为本地工具候选，安装后仍必须先跑工具探测；默认 `qwen2.5-coder:7b` 定位为文本、总结和保守兜底，不宣称可稳定执行工具。
-- 设置页“AI 执行与模型来源 -> Codex 模型来源 -> 本地 API -> 模型”会读取控制面板在线扩展目录中的 Ollama 模型条目作为可选候选，并额外显示本机已安装模型下拉；选择后可直接保存并重启 Bridge。用户仍可手动输入任意 Ollama 模型名，避免新增模型时再改运行时路由。
+- 设置页“AI 执行与模型来源”中的本地 API 通过模型目录读取当前服务实际提供的候选，选择后可保存并重启 Bridge。用户仍可手动输入模型名；扩展目录用于安装管理，不替代当前服务的可用性查询。
+- 设置页的“自动识别可用模型”复用 `codex.modelCatalog.list/refresh -> CodexModelCatalogGateway -> codex-model-catalog-cli` 只读链路，按已保存的服务配置分别读取官方 Codex、外部兼容 API 或本地模型目录。浏览器通过 `@codex-im-suite/contracts/panel-settings` 共享类型消费候选；自动识别偏好只在浏览器保存，查询和选择不自动改写模型配置，服务地址变更须保存后重新加载。
 - 截至 2026-06-05，`settings.saveAndRestartBridge` 会先保存 `CTI_CODEX_MODEL_SOURCE`、`CTI_CODEX_ROUTING_MODE`、`CTI_CODEX_API_FALLBACK_CHAIN` 和 `CTI_LOCAL_AI_*`。如果手动来源是 `local_api`，或自动切换链包含 `local_api`，宿主会先准备本地 API 后端再重启 Bridge；Ollama 通过 `scripts/local-llm/start-local-llm.ps1` 启动或复用服务并继承模型目录，非 Ollama 本地后端只做健康探测并记录状态。
 - 扩展页的 Ollama 模型安装走控制面板后端 job：`extension.model.install.start` 启动 `ollama pull`，`extension.installJobs` 轮询进度，`extension.model.install.cancel` 暂停当前拉取，`extension.model.remove` 执行 `ollama rm`，`extension.model.use` 写入本地模型配置并重启 Bridge。模型目录通过 `CTI_OLLAMA_MODELS_DIR` / `OLLAMA_MODELS` 持久化，受控启动的 Ollama 进程会继承该目录。
 
@@ -1192,6 +1196,7 @@ Ignis CLI MCP，定位为创意生成能力包。
 - WinForms 宿主新增统一运行单元注册表，桥接服务、Codex CLI、Bridge Skill 更新单元、Ollama、MCP 和扩展 manifest 在前端统一收敛成一套卡片和动作模型。
 - 内建服务运行单元现在从 `config/runtime.d/*.json` 读取，协议由 `suite.manifest.json` 中的 `runtime-manifest/v1` 声明；MCP / skill / plugin 继续走 `config/*.d` 的 `extension-manifest/v1`。
 - 运行单元动作允许按 manifest 暴露安装入口和更新入口；skill、部分 MCP 和内建服务都只能声明白名单模板，宿主据此生成固定命令，不接受前端传入任意 shell。
+- `tool.larkCli` 额外暴露受控“登录/授权”动作。控制面板只打开官方 `lark-cli auth login` 窗口并在之后调用 `doctor/whoami` 检查，不接管 Bridge 的事件消费、不持久化授权票据；除 `%APPDATA%\npm` 外还会发现 LarkShell 沙箱实际安装目录。Bridge 状态展示以 `status.json + PID + Node 进程名` 为主，守护脚本命令行复核因 Windows 权限不可读时显示降级说明。
 - 统一 `update` 协议支持 `npm_global_package`、`skill_git_repo`、`skill_codex_copy`、`suite_live_sync` 四种模板。服务页和扩展页共用同一套可更新判断、禁用原因和 post-check 刷新逻辑。
 - `service.feishuCli` 保留兼容 id，但当前显示为 Bridge Skill 更新单元，只负责 bridge skill / runtime 包的来源诊断与自更新；独立的 `tool.larkCli` 对应官方 `@larksuite/cli`，由通用 `npm_global_package` 模板维护版本并用 `version + doctor + whoami` 检查可用性。`service.bridge` 继续只负责 daemon 状态、日志和启停。
 - 控制面板通过受控 `LarkCliGateway` 调用官方 CLI 的固定白名单能力：群列表、消息分页、群成员、消息资源下载、测试文本发送和已确认机器人出站消息撤回。Gateway 不接受任意命令、不暴露 `event consume`，下载只能写入面板媒体缓存的安全相对路径，撤回只在本地确认目标属于机器人出站消息后传递 `--yes`；测试发送为每次动作生成独立幂等键，避免合法重复消息被官方侧去重。
@@ -1215,6 +1220,8 @@ Ignis CLI MCP，定位为创意生成能力包。
 - 执行器页的“最近 Workflow”默认展示最近 40 条 run，并直接显示开始时间与耗时；会话详情“运行历程”额外展示开始、结束和耗时，用来快速判断一条 run 是瞬时失败、正常完成还是仍在执行。
 - 执行器页和会话详情对失败但保留恢复输入的 run 显示“重试”入口，宿主通过 `workflow.retryRun` 原子更新 `workflow-runs.json`，运行时 retry worker 再领取执行。
 - 顶部栏显示 live skill 同步状态；宿主在 `state.refresh` 中读取 live `.suite-release.json.generatedAt`、suite/live commit 与关键内容 hash，必要时通过 `live.sync` 只执行 `scripts/sync-live-skill.ps1`，不打包、不提交、不推送、不重启 bridge。
+- `scripts/sync-live-skill.ps1 -ControlPanelOnly` 是 runtime/core 版本漂移期间的窄部署边界：只构建 `apps/control-panel/web` 与 `CodexImSuiteControlPanel.exe`，成功后才处理 `dist/control-panel` 进程锁；Bridge、core、runtime 和 `CodexImSuiteControlPanel.exe.WebView2` 用户数据不在该模式的更新根中。旧面板回退副本位于系统临时目录，`control-panel-deployment-receipt.json` 记录独立部署哈希和回退路径，不更新全量 `.suite-release.json`。
+- 面板部署状态由发布目录、实际 exe/Web 资源与独立回执核对；Bridge/core 的内容差异和全量同步时间独立保留。commit 不同仅表示来源不同，不能单独推断 Live 落后；面板内容已更新而 Bridge/core 存在差异时展示版本分叉，不能靠重写旧指纹伪造整套已同步。
 - 控制面板唯一正式 exe 入口是 `CodexImSuiteControlPanel.exe`；live 同步、doctor、fingerprint 和内容 hash 都只认该入口。旧 `ClaudeToImControlPanel.exe` 不再发布，若 live 目录仍残留会在同步时清理。
 - “权限”页读取 `permissions.json` 和最近会话参与人，支持按渠道、角色、名称或 ID 过滤，能把用户设置为 `Viewer`、`Operator` 或 `Owner`，并同步兼容 env 后重启 bridge。
 - 会话详情的参与人列表不再只提供一次性“加 Owner”，而是进入同一套权限库，可直接设置三档角色；显示名优先来自飞书历史，拿不到时显示原始 ID。

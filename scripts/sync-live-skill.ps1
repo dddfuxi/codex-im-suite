@@ -1,5 +1,6 @@
 param(
-    [switch]$NoForceUpdate
+    [switch]$NoForceUpdate,
+    [switch]$ControlPanelOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,8 +23,16 @@ $suiteFeishuEmojiCatalog = Join-Path $suiteRoot 'config\feishu-emoji.d'
 $suiteExtensionCatalog = Join-Path $suiteRoot 'config\extension-catalog.json'
 $suiteControlPanel = Join-Path $suiteRoot 'apps\control-panel'
 $portableDir = Join-Path $suiteRoot 'release\portable'
+$livePanelDir = Join-Path $liveRuntime 'dist\control-panel'
+$builtPanelDir = if ($env:CTI_RELEASE_CONTROL_PANEL_DIR) {
+    $env:CTI_RELEASE_CONTROL_PANEL_DIR
+} else {
+    Join-Path $suiteRoot 'release\artifacts\control-panel'
+}
 
-Clear-RunningProcessInPathForUpdate -Roots @($liveRuntime, $liveCore, $portableDir) -Purpose 'sync live skill' -NoForceUpdate:$NoForceUpdate
+if (-not $ControlPanelOnly) {
+    Clear-RunningProcessInPathForUpdate -Roots @($liveRuntime, $liveCore, $portableDir) -Purpose 'sync live skill' -NoForceUpdate:$NoForceUpdate
+}
 
 function Copy-PathContent {
     param(
@@ -232,14 +241,131 @@ function Invoke-ControlPanelPublish {
     }
 }
 
+function Get-ControlPanelDeploymentHash {
+    param([string]$Root)
+
+    $resolvedRoot = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    $entries = @(Get-ChildItem -LiteralPath $resolvedRoot -Recurse -File -Force |
+        Where-Object {
+            $relative = $_.FullName.Substring($resolvedRoot.Length).TrimStart('\', '/')
+            $parts = $relative -split '[\\/]'
+            return $_.Name -ne 'control-panel-deployment-receipt.json' -and
+                $parts -notcontains 'CodexImSuiteControlPanel.exe.WebView2'
+        } |
+        ForEach-Object {
+            $relative = $_.FullName.Substring($resolvedRoot.Length).TrimStart('\', '/').Replace('\', '/')
+            "$relative`n$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)"
+        } | Sort-Object)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($entries -join "`n")))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Write-ControlPanelDeploymentReceipt {
+    param(
+        [string]$PanelRoot,
+        [string]$SourceHash,
+        [string]$PreviousHash,
+        [string]$BackupRoot,
+        [string]$ReleaseRunId
+    )
+
+    $receipt = [pscustomobject]@{
+        schema = 'codex-im-suite/control-panel-deployment/v1'
+        mode = 'control-panel-only'
+        generatedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        releaseRunId = if ($ReleaseRunId) { $ReleaseRunId } else { $null }
+        sourceHash = $SourceHash
+        deployedHash = Get-ControlPanelDeploymentHash -Root $PanelRoot
+        previousHash = if ($PreviousHash) { $PreviousHash } else { $null }
+        backupPath = if ($BackupRoot) { $BackupRoot } else { $null }
+        executable = Get-ReleasePanelSummary -Path (Join-Path $PanelRoot 'CodexImSuiteControlPanel.exe')
+    }
+    if ($receipt.sourceHash -ne $receipt.deployedHash) {
+        throw 'control-panel-only deployed content hash does not match published content'
+    }
+    $path = Join-Path $PanelRoot 'control-panel-deployment-receipt.json'
+    $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding UTF8
+    return $path
+}
+
+function Invoke-ControlPanelOnlySync {
+    # Restrict publish cleanup to a child of the suite's artifact directory. A
+    # custom output must never point at a live runtime, source tree or drive root.
+    $artifactRoot = [System.IO.Path]::GetFullPath((Join-Path $suiteRoot 'release\artifacts')).TrimEnd('\', '/')
+    $script:builtPanelDir = [System.IO.Path]::GetFullPath($builtPanelDir).TrimEnd('\', '/')
+    if (-not $builtPanelDir.StartsWith($artifactRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "control-panel-only publish output must be a child of $artifactRoot"
+    }
+
+    Write-Host 'control-panel-only: build suite control-panel web and publish'
+    Invoke-ControlPanelWebBuild -Path (Join-Path $suiteControlPanel 'web')
+    Invoke-ControlPanelPublish -OutputDir $builtPanelDir
+
+    $builtPanelExe = Join-Path $builtPanelDir 'CodexImSuiteControlPanel.exe'
+    if (-not (Test-Path -LiteralPath $builtPanelExe -PathType Leaf)) {
+        throw "control-panel publish did not produce executable: $builtPanelExe"
+    }
+
+    $sourceHash = Get-ControlPanelDeploymentHash -Root $builtPanelDir
+    $previousHash = if (Test-Path -LiteralPath $livePanelDir) {
+        Get-ControlPanelDeploymentHash -Root $livePanelDir
+    } else {
+        '<missing>'
+    }
+
+    # Only after a successful build may the live panel process be stopped. The
+    # runtime and core roots are deliberately absent from this process-lock check.
+    Clear-RunningProcessInPathForUpdate -Roots @($livePanelDir, $builtPanelDir) -Purpose 'control panel only deployment' -NoForceUpdate:$NoForceUpdate
+
+    $backupRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-im-suite-panel-backup-" + [guid]::NewGuid().ToString('N'))
+    $hasPreviousPanel = Test-Path -LiteralPath $livePanelDir
+    if ($hasPreviousPanel) {
+        Copy-PathContent -Source $livePanelDir -Target $backupRoot
+    }
+    try {
+        Copy-ExistingDirectory -Source $builtPanelDir -Target $livePanelDir
+
+        foreach ($legacyPath in @(
+                (Join-Path $livePanelDir 'ClaudeToImControlPanel.exe'),
+                (Join-Path $livePanelDir 'ClaudeToImControlPanel.pdb'))) {
+            if (Test-Path -LiteralPath $legacyPath) {
+                Remove-Item -LiteralPath $legacyPath -Force
+            }
+        }
+
+        $receiptPath = Write-ControlPanelDeploymentReceipt `
+            -PanelRoot $livePanelDir `
+            -SourceHash $sourceHash `
+            -PreviousHash $previousHash `
+            -BackupRoot $(if ($hasPreviousPanel) { $backupRoot } else { $null }) `
+            -ReleaseRunId $env:CTI_RELEASE_RUN_ID
+        Write-Host "control-panel-only deployment complete: $livePanelDir"
+        Write-Host "control-panel-only receipt: $receiptPath"
+        if ($hasPreviousPanel) { Write-Host "control-panel-only previous panel backup: $backupRoot" }
+    }
+    catch {
+        Write-Warning "control-panel-only deployment failed; restoring previous panel: $($_.Exception.Message)"
+        if ($hasPreviousPanel) {
+            Copy-PathContent -Source $backupRoot -Target $livePanelDir
+        } elseif (Test-Path -LiteralPath $livePanelDir) {
+            Remove-PathForUpdate -Path $livePanelDir -Purpose 'control panel only rollback'
+        }
+        throw
+    }
+}
+
+if ($ControlPanelOnly) {
+    Invoke-ControlPanelOnlySync
+    return
+}
+
 Invoke-SuiteNpmBuild -WorkspaceName 'packages/bridge-core' -Description 'bridge-core'
 Invoke-SuiteNpmBuild -WorkspaceName 'packages/bridge-runtime' -Description 'bridge-runtime'
 
-$builtPanelDir = if ($env:CTI_RELEASE_CONTROL_PANEL_DIR) {
-    $env:CTI_RELEASE_CONTROL_PANEL_DIR
-} else {
-    Join-Path $suiteRoot 'release\artifacts\control-panel'
-}
 Invoke-ControlPanelWebBuild -Path (Join-Path $suiteControlPanel 'web')
 Invoke-ControlPanelPublish -OutputDir $builtPanelDir
 

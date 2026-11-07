@@ -528,6 +528,16 @@ powershell -ExecutionPolicy Bypass -File .\scripts\sync-live-skill.ps1
 
 同步脚本会先构建 `packages/bridge-core` 和 `packages/bridge-runtime`，再复制源码和 `dist` 到 live，避免 live bridge 继续运行旧 bundle。
 
+仅修复控制面板且需要保留当前 Bridge/runtime 时，可使用窄同步模式：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\sync-live-skill.ps1 -ControlPanelOnly
+```
+
+`-ControlPanelOnly` 只构建控制面板 Web 与桌面发布目录；构建成功后才更新 live 面板，保留 Bridge、core、runtime 和 WebView2 用户数据。部署会在系统临时目录保留旧面板回退副本，并写入 `control-panel-deployment-receipt.json` 的独立内容哈希回执，不更新全量 live `.suite-release.json` 指纹。默认不带该参数的同步流程保持完整 suite -> live 行为。
+
+设置页提供“自动识别可用模型”和手动刷新，可按已保存的模型来源选择真实候选，也保留手动输入。面板已更新而 Bridge 与开发版存在差异时，顶部会明确显示版本分叉，不将它误报为面板落后。
+
 发布脚本会先构建开发版，再同步 live、组装 portable 和 installer，并用 `test-release-fork-health.ps1` 阻断“开发版”“运行版”和“打包版”漂移。
 
 ## GitHub

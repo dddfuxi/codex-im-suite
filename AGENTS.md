@@ -167,6 +167,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-architecture-docs.ps1
 - 截至 2026-05-15，用户已要求 bridge/runtime 相关修复后默认让本机 live 机器人立刻生效；因此涉及 Feishu bridge、`bridge-core`、`bridge-runtime`、provider 路由、MCP 工具链、出站收口、reminder、memory 或控制面板运行行为的开发版修改，在完成构建和验证后，应自动执行 `scripts/sync-live-skill.ps1` 并重启 live bridge，再复核 `status.json`、`bridge-runtime-audit.json` 和 `bridge.log`。纯文档、测试、非运行时脚本或用户明确要求“不同步 live”时除外。
 - 控制面板顶部的 live 同步提示以 live runtime `.suite-release.json.generatedAt`、suite/live commit 和关键内容 hash 为依据；看到“Live 落后 / 未记录同步时间 / 读取失败”时，优先使用面板“一键同步”或手动运行 `scripts/sync-live-skill.ps1`，不要改 live 副本里的零散文件。
 - 面板 `live.sync` / “一键同步”只允许执行开发版 suite -> live skill 同步；它不打包、不提交、不推送，也不自动重启 bridge。需要让 daemon 重新加载新代码时，必须把“同步”和“重启 bridge”作为两个明确步骤处理。
+- 仅面板修复且 suite/live 的 runtime 或 core 版本存在漂移时，使用官方 `scripts/sync-live-skill.ps1 -ControlPanelOnly` 窄同步；该模式只构建并部署 `CodexImSuiteControlPanel.exe` 及其 Web 资源，构建成功后才处理面板进程锁，保留 live Bridge、core、runtime 和 WebView2 用户数据。窄同步使用系统临时目录的旧面板回退副本，并写入独立 `control-panel-deployment-receipt.json` 内容哈希回执；不得覆盖 runtime/core，也不得重写或伪造全量 live `.suite-release.json` 同步指纹。默认全量同步规则仍适用于 bridge/runtime 变更。
+- 模型候选必须来自 Runtime 模型目录能力和共享 `panel-settings` 契约，查询或浏览器偏好不能自动切换已配置模型；版本提示必须分别核验面板部署回执与 Bridge/core 内容，commit 差异不得直接认作 Live 落后，窄同步不得冒充全量同步。
 - live 控制面板路径统一为 `C:\Users\admin\.codex\skills\claude-to-im\dist\control-panel\CodexImSuiteControlPanel.exe`；`scripts/sync-live-skill.ps1` 成功同步后应清理旧 `ClaudeToImControlPanel.exe` / `.pdb`，doctor、fingerprint 和 hash 检查只认正式入口。
 - `scripts/sync-live-skill.ps1` 复制控制面板发布目录时必须排除 `CodexImSuiteControlPanel.exe.WebView2` 用户数据目录，避免 WebView2 Cookie/Cache 临时文件导致 robocopy 误报失败。
 - 如确实需要从 live 救回历史改动，只能手动运行 `scripts/import-live-to-suite.ps1 -Apply`，并先确认 `git status`；发布流程不得调用该脚本。
