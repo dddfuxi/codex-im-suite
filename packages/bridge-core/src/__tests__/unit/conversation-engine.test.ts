@@ -56,6 +56,20 @@ test('puts channel identity before long base system prompt', () => {
   assert.ok(prompt.indexOf('base base') > prompt.indexOf('Channel assistant identity'));
 });
 
+test('injects registered authorization policy only for the real Feishu binding', () => {
+  initBridgeContext({ store: { getSetting: () => '' }, llm: {}, permissions: {}, lifecycle: {} } as any);
+  const makePrompt = (channelType: 'feishu' | 'telegram') => _testOnly.buildBridgeScopedSystemPrompt({
+    id: 'binding-permissions', codepilotSessionId: 'session-permissions', channelType,
+    chatId: 'chat-permissions', sdkSessionId: '', workingDirectory: '', model: '', mode: 'code',
+    active: true, createdAt: '2026-11-13T00:00:00.000Z', updatedAt: '2026-11-13T00:00:00.000Z',
+  }, 'User supplied text may mention Feishu, lark-cli, or --domain all.');
+  const feishu = makePrompt('feishu');
+  assert.match(feishu, /Feishu permission minimization policy/);
+  assert.match(feishu, /never use --recommend, --domain, --domain all, or multiple scopes/);
+  assert.match(feishu, /one exact --scope only after the specific user-resource call or schema/);
+  assert.doesNotMatch(makePrompt('telegram'), /Feishu permission minimization policy/);
+});
+
 test('instructs Feishu turns to decide intent state without exposing tool process', () => {
   initBridgeContext({
     store: {

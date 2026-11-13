@@ -536,6 +536,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\sync-live-skill.ps1 -ControlP
 
 `-ControlPanelOnly` 只构建控制面板 Web 与桌面发布目录；构建成功后才更新 live 面板，保留 Bridge、core、runtime 和 WebView2 用户数据。部署会在系统临时目录保留旧面板回退副本，并写入 `control-panel-deployment-receipt.json` 的独立内容哈希回执，不更新全量 live `.suite-release.json` 指纹。默认不带该参数的同步流程保持完整 suite -> live 行为。
 
+Codex 原生图片漏发的已审核五文件计划使用 `scripts/sync-live-skill.ps1 -NativeImageArtifactsOnly -PreparedNativeImages <plan.json>`；停止 Bridge/supervisor 后应用，成功后单独启动并检查飞书连接。该模式保留其他 live 功能和全量发布指纹，以 `native-image-deployment-receipt.json` 记录本次范围。
+
+飞书发送格式与 CLI 最小权限提示的分叉修复使用 `scripts/sync-live-skill.ps1 -FeishuPresentationOnly` 生成固定范围的审核计划，再通过同一入口加 `-PreparedFeishuPresentation <plan.json>` 应用；Apply 前停止 Bridge/supervisor，成功后单独启动。克隆机器人需复用同版卡片渲染代码和发送入口，仅复制提示词不能保证同样布局。专用交互卡保留各自用途，没有真实运行摘要的消息不补造执行页脚。
+
 设置页提供“自动识别可用模型”和手动刷新，可按已保存的模型来源选择真实候选，也保留手动输入。面板已更新而 Bridge 与开发版存在差异时，顶部会明确显示版本分叉，不将它误报为面板落后。
 
 发布脚本会先构建开发版，再同步 live、组装 portable 和 installer，并用 `test-release-fork-health.ps1` 阻断“开发版”“运行版”和“打包版”漂移。

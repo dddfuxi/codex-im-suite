@@ -127,6 +127,7 @@ import {
 } from './adaptive-action-policy.js';
 import {
   compactBridgeReplyForDelivery,
+  enforceDeliveryArtifactPresence,
   prepareDeliveryCandidate,
   stripDeliveryProtocolArtifacts,
   type DeliveryCandidatePayload,
@@ -2275,6 +2276,7 @@ function verifyPreparedReplyExecution(
     executionEvidence: ExecutionEvidence;
     executionRequirement: ExecutionRequirement;
     messageKind?: string;
+    bridgeActionToolName?: string;
   },
 ): PreparedBridgeReplyPayload {
   const missingImages = payload.images.filter((item) => !existingLocalFile(item));
@@ -2319,7 +2321,15 @@ function verifyPreparedReplyExecution(
     };
   }
 
-  return payload;
+  const artifactCheckedPayload = enforceDeliveryArtifactPresence(
+    payload,
+    context.bridgeActionToolName !== ARTIFACT_PROMOTION_ACTION_FENCE
+      && context.executionRequirement.kind === 'artifact_required'
+      && context.executionRequirement.requiredToolFamilies.includes('artifact'),
+  );
+  return artifactCheckedPayload === payload
+    ? payload
+    : { ...artifactCheckedPayload, text: appendReplyEndMarker(artifactCheckedPayload.text) };
 }
 
 function getFeishuMentionIntentOptions(adapter: BaseChannelAdapter, msg: InboundMessage): FeishuMentionIntentOptions {
@@ -6913,6 +6923,7 @@ async function handleMessage(
         executionEvidence: responseExecutionEvidence,
         executionRequirement: uiExecutionRequirement,
         messageKind: inboundMessageKind,
+        bridgeActionToolName,
       });
       preparedReply = sanitizeFeishuPlaceholderMentions(preparedReply, {
         channelType: adapter.channelType,

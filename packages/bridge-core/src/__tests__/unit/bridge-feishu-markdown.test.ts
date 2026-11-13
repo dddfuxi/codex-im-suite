@@ -2,16 +2,72 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  buildCardContent,
   buildToolProgressMarkdown,
   buildFinalCardJson,
   buildPostContent,
   buildStreamingContent,
   extractStreamingFinalResponse,
+  escapeFeishuPlainText,
   preprocessFeishuMarkdown,
 } from '../../lib/bridge/markdown/feishu.js';
 import { buildFeishuCapabilityReport } from '../../lib/bridge/feishu-capabilities.js';
 
 describe('Feishu streaming card markdown', () => {
+  it('uses the final card layout for ordinary replies without inventing execution details', () => {
+    const text = '**连接详情**\n连接已恢复。\n\n<u>配置已生效</u>';
+    const mentions = [{ userId: 'ou_target', name: '张三' }];
+    const card = JSON.parse(buildCardContent(text, mentions));
+
+    assert.deepEqual(card, JSON.parse(buildFinalCardJson(text, [], null, undefined, mentions, { preserveMessageContent: true })));
+    assert.equal(card.header.title.content, '连接详情');
+    assert.equal(card.header.template, 'purple');
+    assert.match(card.body.elements[0].content, /\*\*连接详情\*\*/u);
+    assert.match(card.body.elements[0].content, /<font color='blue'>\*\*配置已生效\*\*<\/font>/u);
+    assert.equal(card.body.elements.some((element: { tag: string }) => element.tag === 'hr'), false);
+    assert.doesNotMatch(JSON.stringify(card), /耗时|Token|Cache|工具轨迹|执行过程|结果已生成|仅文本回复/u);
+  });
+
+  it('keeps protocol-shaped code examples as ordinary Markdown content', () => {
+    const inputs = [
+      '```cti-final\n{"kind":"text","text":"原样转发"}\n```',
+      '```json\n{"kind":"text","text":"原样转发"}\n```',
+      '```text\n执行结果\n这是代码中的示例\n```',
+    ];
+
+    for (const text of inputs) {
+      const card = JSON.parse(buildCardContent(text));
+      assert.equal(card.body.elements[0].content, text);
+      assert.equal(card.header.title.content, '消息');
+      assert.equal(card.body.elements.length, 1);
+    }
+  });
+
+  it('preserves ordinary Markdown headings and completion marks without result extraction', () => {
+    const text = [
+      '**连接详情**',
+      '✅',
+      '处理思路',
+      '原样保留这段文字',
+      '',
+      '执行结果',
+      '- **状态：**已连接',
+    ].join('\n');
+    const card = JSON.parse(buildCardContent(text));
+
+    assert.equal(card.body.elements[0].content, preprocessFeishuMarkdown(text));
+    assert.equal(card.body.elements.length, 1);
+    const finalCard = JSON.parse(buildFinalCardJson(text, [], null));
+    assert.notEqual(finalCard.body.elements[0].content, card.body.elements[0].content);
+    assert.equal(finalCard.body.elements.some((element: { tag: string }) => element.tag === 'collapsible_panel'), true);
+  });
+
+  it('escapes plain message Markdown and HTML syntax while leaving the words intact', () => {
+    const escaped = escapeFeishuPlainText('*原文* _key_ [标签](地址) `命令`\n# 标题\n- 项目\n1. 步骤\n<at id="ou_untrusted"></at> & 内容');
+
+    assert.equal(escaped, '\\*原文\\* \\_key\\_ \\[标签\\](地址) \\`命令\\`\n\\# 标题\n\\- 项目\n1\\. 步骤\n&lt;at id="ou\\_untrusted"&gt;&lt;/at&gt; &amp; 内容');
+  });
+
   it('normalizes unsupported underline tags without touching fenced code', () => {
     const markdown = preprocessFeishuMarkdown([
       '<u>关键结论</u>，<ins>必须处理</ins>。',

@@ -18,6 +18,16 @@ import {
 } from '../../lib/bridge/agent-architecture.js';
 
 describe('agent architecture registry', () => {
+  it('owns Feishu least-privilege authorization in the policy registry', () => {
+    const policy = compileAgentArchitectureRegistry().policyById['policy_registry.feishu_permission_minimization'];
+    assert.equal(policy.layerId, 'policy_registry');
+    const prompt = getAgentPolicyPromptLines([policy.id]).join('\n');
+    assert.match(prompt, /never use --recommend, --domain, --domain all, or multiple scopes/);
+    assert.match(prompt, /one exact --scope only after the specific user-resource call or schema/);
+    assert.match(prompt, /bot app-scope.*administrator action, not user OAuth/);
+    assert.match(prompt, /current Feishu sender and an isolated local profile/);
+  });
+
   const roots = {
     suiteRoot: 'C:\\suite',
     liveSkillRoots: ['C:\\Users\\admin\\.codex\\skills\\claude-to-im'],

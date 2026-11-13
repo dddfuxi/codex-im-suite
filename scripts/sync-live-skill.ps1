@@ -1,12 +1,35 @@
 param(
     [switch]$NoForceUpdate,
-    [switch]$ControlPanelOnly
+    [switch]$ControlPanelOnly,
+    [switch]$NativeImageArtifactsOnly,
+    [string]$PreparedNativeImages,
+    [switch]$FeishuPresentationOnly,
+    [string]$PreparedFeishuPresentation
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'shared.ps1')
 
 $suiteRoot = Get-SuiteRoot
+if ($FeishuPresentationOnly) {
+    if ($ControlPanelOnly -or $NativeImageArtifactsOnly -or $PreparedNativeImages) { throw 'Select only one narrow deployment mode' }
+    $patchScript = Join-Path $suiteRoot 'scripts\sync-live-feishu-presentation.mjs'
+    if ($PreparedFeishuPresentation) { & node $patchScript apply $PreparedFeishuPresentation }
+    else { & node $patchScript prepare }
+    if ($LASTEXITCODE -ne 0) { throw 'Feishu presentation deployment failed' }
+    return
+}
+if ($PreparedFeishuPresentation) { throw 'PreparedFeishuPresentation requires FeishuPresentationOnly' }
+if ($NativeImageArtifactsOnly) {
+    if ($ControlPanelOnly) { throw 'Select only one narrow deployment mode' }
+    if (-not $PreparedNativeImages) { throw 'NativeImageArtifactsOnly requires a reviewed PreparedNativeImages plan; preparation is not supported' }
+    $patchScript = Join-Path $suiteRoot 'scripts\sync-live-native-images.mjs'
+    & node $patchScript apply $PreparedNativeImages
+    if ($LASTEXITCODE -ne 0) { throw 'Native image artifacts deployment failed' }
+    return
+}
+if ($PreparedNativeImages) { throw 'PreparedNativeImages requires NativeImageArtifactsOnly' }
+
 $userHome = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
 
 $liveCore = Join-Path $userHome '.codex\skills\claude-to-im-core'

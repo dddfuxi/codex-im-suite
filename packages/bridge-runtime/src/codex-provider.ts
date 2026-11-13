@@ -16,6 +16,7 @@ import path from 'node:path';
 
 import { formatPriorityTurnContext, type LLMProvider, type StreamChatParams } from 'claude-to-im/host';
 import { buildProviderInputEvidenceReceipt } from 'claude-to-im/evidence';
+import { getAgentPolicyPromptLines } from 'claude-to-im/architecture';
 import type { PendingPermissions } from './permission-gateway.js';
 import { CTI_HOME } from './config.js';
 import {
@@ -28,6 +29,7 @@ import {
 } from './codex-execution-profile.js';
 import { resolveProviderWorkspace } from './provider-workspace.js';
 import { sseEvent } from './sse-utils.js';
+import { CodexNativeImageArtifacts, appendNativeImagesToFinal, type NativeImageArtifact } from './codex-native-image-artifacts.js';
 
 export type { CodexProviderProfile } from './codex-execution-profile.js';
 
@@ -137,6 +139,9 @@ const CLASSIFIER_FORBIDDEN_ITEM_TYPES = new Set([
   'file_change',
   'mcp_tool_call',
   'web_search',
+  'imageGeneration',
+  'image_generation',
+  'image_generation_call',
 ]);
 
 function shouldResumeThreads(): boolean {
@@ -514,7 +519,21 @@ function truncateText(text: string, maxLen: number): string {
   return normalized.length > maxLen ? `${normalized.slice(0, maxLen - 3)}...` : normalized;
 }
 
-function truncateSystemPromptPreservingProtocols(text: string, maxLen = SYSTEM_PROMPT_CHAR_BUDGET): string {
+function truncateSystemPromptPreservingProtocols(
+  text: string,
+  maxLen = SYSTEM_PROMPT_CHAR_BUDGET,
+  trustedPolicyLines: readonly string[] = [],
+): string {
+  if (trustedPolicyLines.length > 0) {
+    // 只接受由当前 channel metadata 选择的注册表策略；正文里的同名标题或
+    // 模型生成的规则不能进入可信预算。策略和既有协议仍共用原字符上限。
+    const policyBlock = ['Trusted bridge policy (runtime registry):', ...trustedPolicyLines].join('\n');
+    if (policyBlock.length + 2 >= maxLen) return truncateText(policyBlock, maxLen);
+    const policySet = new Set(trustedPolicyLines.map(normalizeText));
+    const ordinaryText = text.split(/\r?\n/).filter(line => !policySet.has(normalizeText(line))).join('\n');
+    const remaining = truncateSystemPromptPreservingProtocols(ordinaryText, maxLen - policyBlock.length - 2);
+    return remaining ? `${policyBlock}\n\n${remaining}` : policyBlock;
+  }
   const normalized = normalizeText(text);
   if (!normalized || normalized.length <= maxLen) return normalized;
 
@@ -676,7 +695,10 @@ function selectHistoryEntries(
 
 export function buildTurnPrompt(params: StreamChatParams): string {
   const sections: string[] = [];
-  const systemPrompt = truncateSystemPromptPreservingProtocols(params.systemPrompt || '');
+  const trustedPolicyLines = params.sourceChannelType === 'feishu'
+    ? getAgentPolicyPromptLines(['policy_registry.feishu_permission_minimization'])
+    : [];
+  const systemPrompt = truncateSystemPromptPreservingProtocols(params.systemPrompt || '', SYSTEM_PROMPT_CHAR_BUDGET, trustedPolicyLines);
   const priorityTurnContext = formatPriorityTurnContext(params.priorityTurnContext);
   const historyEntries = selectHistoryEntries(params.conversationHistory);
   const userPrompt = params.prompt.trim();
@@ -907,6 +929,33 @@ export class CodexProvider implements LLMProvider {
 
               let sawAnyEvent = false;
               try {
+                const nativeImages = !restrictedMode && params.artifactDirectory
+                  ? new CodexNativeImageArtifacts({
+                      codexHome: profile === 'official' ? getOfficialCodexHome()
+                        : profile === 'external' ? getExternalCodexHome()
+                          : profile === 'local_primary' ? getLocalPrimaryCodexHome() : getBridgeCodexHome(),
+                      artifactDirectory: params.artifactDirectory,
+                      attemptStartedAt: Date.now(),
+                    })
+                  : undefined;
+                let capturedResponseText = '';
+                const generatedImagePaths: string[] = [];
+                const pendingNativeArtifacts: NativeImageArtifact[] = [];
+                const emitNativeImages = (artifacts: NativeImageArtifact[]) => {
+                  for (const artifact of artifacts) {
+                    generatedImagePaths.push(artifact.filePath);
+                    controller.enqueue(sseEvent('tool_use', {
+                      id: artifact.callId,
+                      name: 'ImageGeneration',
+                      input: { source: 'codex_native_image_generation' },
+                    }));
+                    controller.enqueue(sseEvent('tool_result', {
+                      tool_use_id: artifact.callId,
+                      content: JSON.stringify({ ok: true, images: [artifact.filePath], artifacts: { images: [artifact.filePath] } }),
+                      is_error: false,
+                    }));
+                  }
+                };
                 const { events } = await thread.runStreamed(input, {
                   ...(params.responseSchema ? { outputSchema: params.responseSchema } : {}),
                   ...(params.abortController?.signal ? { signal: params.abortController.signal } : {}),
@@ -922,6 +971,7 @@ export class CodexProvider implements LLMProvider {
                   switch (event.type) {
                     case 'thread.started': {
                       const threadId = event.thread_id as string;
+                      nativeImages?.bindThread(threadId);
                       if (!restrictedMode) {
                         self.threadBindings.set(params.sessionId, {
                           threadId,
@@ -942,6 +992,9 @@ export class CodexProvider implements LLMProvider {
                         params.abortController?.abort();
                         throw new Error(`classifier attempted forbidden tool item: ${String(item.type || 'unknown')}`);
                       }
+                      if (item.type === 'agent_message' && typeof item.text === 'string') capturedResponseText += `\n${item.text}`;
+                      const nativeArtifact = nativeImages?.acceptItem(item);
+                      if (nativeArtifact) pendingNativeArtifacts.push(nativeArtifact);
                       const emitted = self.handleCompletedItem(controller, item, emittedAgentMessage);
                       if (emitted) {
                         emittedAgentMessage = true;
@@ -960,6 +1013,15 @@ export class CodexProvider implements LLMProvider {
                     }
 
                     case 'turn.completed': {
+                      if (nativeImages) {
+                        const recovered = await nativeImages.recover(Date.now());
+                        const allArtifacts = [...pendingNativeArtifacts, ...recovered.filter((candidate) =>
+                          !pendingNativeArtifacts.some((pending) => pending.callId === candidate.callId))];
+                        emitNativeImages(allArtifacts);
+                        if (generatedImagePaths.length) {
+                          controller.enqueue(sseEvent('text', appendNativeImagesToFinal(capturedResponseText, generatedImagePaths)));
+                        }
+                      }
                       const usage = event.usage as Record<string, unknown> | undefined;
                       const threadId = self.threadBindings.get(params.sessionId)?.threadId;
 

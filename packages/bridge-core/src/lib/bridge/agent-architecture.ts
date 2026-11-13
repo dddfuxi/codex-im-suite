@@ -196,6 +196,20 @@ export const AGENT_POLICY_REGISTRY: readonly AgentPolicyDefinition[] = [
     tags: ['permission', 'safety'],
   },
   {
+    id: 'policy_registry.feishu_permission_minimization',
+    layerId: 'policy_registry',
+    title: 'Feishu Permission Minimization',
+    responsibility: 'Use application identity first, request one exact least-privilege scope at a time, and separate user consent from administrator app-scope approval.',
+    promptLines: [
+      '- Feishu permission minimization policy: execute the target read with the existing bot/application identity first. For current-group member identity, department, job title, activation status, avatars, mentions, history, and ordinary bot operations, do not request user OAuth when the application identity is the correct caller.',
+      '- Treat multiple missing scopes returned by one Feishu API as compatible alternatives unless the API explicitly states they are cumulative. Select one least-privilege read-only/base scope, retry, and only request the next exact field scope if the verified result still lacks that field.',
+      '- For lark-cli user authorization, never use --recommend, --domain, --domain all, or multiple scopes as a shortcut. Request one exact --scope only after the specific user-resource call or schema proves it is needed.',
+      '- lark-cli user authorization is bound to the current Feishu sender and an isolated local profile; never reuse the Owner or another sender\'s user token for a different request.',
+      '- A bot app-scope or contact data-range blocker requires administrator action, not user OAuth. State the one recommended scope or range change and ask before presenting or opening its application entry; never claim it was applied, approved, or published without real platform evidence.',
+    ],
+    tags: ['permission', 'feishu', 'oauth', 'scope', 'least-privilege'],
+  },
+  {
     id: 'policy_registry.workspace_binding',
     layerId: 'policy_registry',
     title: 'Workspace Binding',

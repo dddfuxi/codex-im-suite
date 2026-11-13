@@ -2197,8 +2197,11 @@ describe('FeishuAdapter outbound mentions', () => {
     assert.equal(sent.length, 1);
     assert.equal(sent[0].params.receive_id_type, 'open_id');
     assert.equal(sent[0].data.receive_id, 'ou_sumu');
-    assert.equal(sent[0].data.msg_type, 'text');
-    assert.equal(JSON.parse(sent[0].data.content).text, '暗号是 12345');
+    assert.equal(sent[0].data.msg_type, 'interactive');
+    const card = JSON.parse(sent[0].data.content);
+    assert.equal(card.header.title.content, '消息');
+    assert.equal(card.body.elements[0].content, '暗号是 12345');
+    assert.doesNotMatch(sent[0].data.content, /耗时|Token|Cache|仅文本回复/u);
   });
 
   it('sends a verified direct-message sticker as a native sticker payload', async () => {
@@ -2296,8 +2299,8 @@ describe('FeishuAdapter outbound mentions', () => {
     assert.equal(sent.length, 1);
     assert.equal(sent[0].params.receive_id_type, 'open_id');
     assert.equal(sent[0].data.receive_id, 'ou_sender');
-    assert.equal(sent[0].data.msg_type, 'text');
-    assert.equal(JSON.parse(sent[0].data.content).text, '测试消息');
+    assert.equal(sent[0].data.msg_type, 'interactive');
+    assert.equal(JSON.parse(sent[0].data.content).body.elements[0].content, '测试消息');
   });
 
   it('does not send direct messages when a display name resolves to multiple users', async () => {
@@ -2430,8 +2433,206 @@ describe('FeishuAdapter outbound mentions', () => {
     assert.equal(sent.length, 1);
     assert.equal(sent[0].params.receive_id_type, 'chat_id');
     assert.equal(sent[0].data.receive_id, 'oc_target_group');
-    assert.equal(sent[0].data.msg_type, 'text');
-    assert.equal(JSON.parse(sent[0].data.content).text, '跨群正文');
+    assert.equal(sent[0].data.msg_type, 'interactive');
+    assert.equal(JSON.parse(sent[0].data.content).body.elements[0].content, '跨群正文');
+    assert.doesNotMatch(sent[0].data.content, /耗时|Token|Cache|仅文本回复/u);
+  });
+
+  it('keeps the same user card layout after streaming is unavailable and when sending proactively', async () => {
+    const adapter = new FeishuAdapter() as any;
+    const sent: any[] = [];
+    adapter.restClient = {
+      im: {
+        message: {
+          create: async (payload: any) => {
+            sent.push(payload);
+            return { data: { message_id: `om_layout_${sent.length}` } };
+          },
+        },
+      },
+    };
+    const text = '**连接详情**\n连接已恢复。';
+
+    assert.equal(await adapter.createStreamingCard('oc_group'), false);
+    assert.equal(await adapter.onStreamEnd('oc_group', 'completed', text), false);
+    const ordinary = await adapter.send({
+      address: { channelType: 'feishu', chatId: 'oc_group' },
+      text,
+      parseMode: 'Markdown',
+    });
+    const proactive = await adapter.sendConversationMessage({
+      sourceMessage: {
+        messageId: 'om_source',
+        address: { channelType: 'feishu', chatId: 'oc_source', userId: 'ou_owner' },
+        text: '发送检查结果',
+        timestamp: Date.now(),
+      },
+      target: { kind: 'chat', id: 'oc_target' },
+      text,
+      parseMode: 'Markdown',
+    });
+    const html = await adapter.send({
+      address: { channelType: 'feishu', chatId: 'oc_group' },
+      text: '<b>连接详情</b><br>连接已恢复。',
+      parseMode: 'HTML',
+    });
+
+    assert.equal(ordinary.ok, true);
+    assert.equal(proactive.ok, true);
+    assert.equal(html.ok, true);
+    assert.equal(sent.length, 3);
+    assert.equal(sent[0].data.msg_type, 'interactive');
+    assert.equal(sent[1].data.msg_type, 'interactive');
+    assert.deepEqual(JSON.parse(sent[0].data.content), JSON.parse(sent[1].data.content));
+    assert.deepEqual(JSON.parse(sent[0].data.content), JSON.parse(sent[2].data.content));
+    assert.equal(JSON.parse(sent[0].data.content).header.title.content, '连接详情');
+  });
+
+  it('preserves literal plain text in proactive card bodies', async () => {
+    const adapter = new FeishuAdapter() as any;
+    const sent: any[] = [];
+    adapter.restClient = {
+      im: {
+        message: {
+          create: async (payload: any) => {
+            sent.push(payload);
+            return { data: { message_id: 'om_plain_card' } };
+          },
+        },
+      },
+    };
+
+    const result = await adapter.sendConversationMessage({
+      sourceMessage: {
+        messageId: 'om_source',
+        address: { channelType: 'feishu', chatId: 'oc_source', userId: 'ou_owner' },
+        text: '原样发给她',
+        timestamp: Date.now(),
+      },
+      target: { kind: 'user', id: 'ou_target' },
+      text: '*原文* _key_ [标签](地址) <at id="ou_untrusted"></at>',
+      parseMode: 'plain',
+    });
+
+    assert.equal(result.ok, true);
+    const card = JSON.parse(sent[0].data.content);
+    assert.equal(card.body.elements[0].content, '\\*原文\\* \\_key\\_ \\[标签\\](地址) &lt;at id="ou\\_untrusted"&gt;&lt;/at&gt;');
+    assert.doesNotMatch(card.body.elements[0].content, /<at\b/u);
+    assert.doesNotMatch(card.header.title.content, /\\/u);
+  });
+
+  it('does not consume completion marks or final-looking protocols from caller-owned plain messages', async () => {
+    const adapter = new FeishuAdapter() as any;
+    const sent: any[] = [];
+    adapter.restClient = {
+      im: {
+        message: {
+          create: async (payload: any) => {
+            sent.push(payload);
+            return { data: { message_id: 'om_literal' } };
+          },
+        },
+      },
+    };
+    const messages = [
+      { text: '✅\n❌', expected: '✅\n❌' },
+      {
+        text: '```cti-final\n{"kind":"text","text":"原样转发"}\n```',
+        expected: '\\`\\`\\`cti-final\n{"kind":"text","text":"原样转发"}\n\\`\\`\\`',
+      },
+      {
+        text: '处理思路\n原样保留这段文字\n\n执行结果\n这一段也保留',
+        expected: '处理思路\n原样保留这段文字\n\n执行结果\n这一段也保留',
+      },
+    ];
+
+    for (const message of messages) {
+      const result = await adapter.sendConversationMessage({
+        sourceMessage: {
+          messageId: 'om_source',
+          address: { channelType: 'feishu', chatId: 'oc_source', userId: 'ou_owner' },
+          text: '原样发送',
+          timestamp: Date.now(),
+        },
+        target: { kind: 'chat', id: 'oc_target' },
+        text: message.text,
+      });
+
+      assert.equal(result.ok, true);
+      const card = JSON.parse(sent.at(-1).data.content);
+      assert.equal(card.header.title.content, '消息');
+      assert.equal(card.body.elements[0].content, message.expected);
+      assert.equal(card.body.elements.some((element: { tag: string }) => element.tag === 'collapsible_panel'), false);
+      assert.doesNotMatch(sent.at(-1).data.content, /模型没有返回|耗时|Token|Cache/u);
+    }
+  });
+
+  it('keeps resolved proactive recipients through card and post fallbacks', async () => {
+    for (const target of [
+      { kind: 'chat', id: 'oc_target', receiveIdType: 'chat_id' },
+      { kind: 'user', id: 'ou_target', receiveIdType: 'open_id' },
+      { kind: 'user', id: 'on_target', receiveIdType: 'union_id' },
+    ]) {
+      const adapter = new FeishuAdapter() as any;
+      const sent: any[] = [];
+      adapter.restClient = {
+        im: {
+          message: {
+            create: async (payload: any) => {
+              sent.push(payload);
+              if (payload.data.msg_type !== 'text') throw new Error('Rich messages unavailable');
+              return { data: { message_id: 'om_fallback' } };
+            },
+          },
+        },
+      };
+
+      const result = await adapter.sendConversationMessage({
+        sourceMessage: {
+          messageId: 'om_source',
+          address: { channelType: 'feishu', chatId: 'oc_source', userId: 'ou_owner' },
+          text: '发送检查结果',
+          timestamp: Date.now(),
+        },
+        target: { kind: target.kind, id: target.id },
+        text: '*检查结果* _id_ [标签](地址)',
+      });
+
+      assert.equal(result.ok, true);
+      assert.equal(result.messageId, 'om_fallback');
+      assert.deepEqual(sent.map((payload) => payload.data.msg_type), ['interactive', 'post', 'text']);
+      for (const payload of sent) {
+        assert.equal(payload.params.receive_id_type, target.receiveIdType);
+        assert.equal(payload.data.receive_id, target.id);
+      }
+      assert.equal(JSON.parse(sent[2].data.content).text, '*检查结果* _id_ [标签](地址)');
+    }
+  });
+
+  it('does not rewrap purpose-built interactive cards', async () => {
+    const adapter = new FeishuAdapter() as any;
+    const sent: any[] = [];
+    adapter.restClient = {
+      im: {
+        message: {
+          create: async (payload: any) => {
+            sent.push(payload);
+            return { data: { message_id: 'om_special_card' } };
+          },
+        },
+      },
+    };
+    const cardJson = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: '选择一个工作区' }] } });
+
+    const result = await adapter.send({
+      address: { channelType: 'feishu', chatId: 'oc_group' },
+      text: '选择一个工作区',
+      parseMode: 'Markdown',
+      feishuCardJson: cardJson,
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(sent[0].data.content, cardJson);
   });
 });
 

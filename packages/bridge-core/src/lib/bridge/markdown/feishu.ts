@@ -3,12 +3,8 @@ import type { OutboundMention, RunSummary, ToolCallInfo } from '../types.js';
 /**
  * Feishu-specific Markdown processing.
  *
- * Rendering strategy (aligned with Openclaw):
- * - Code blocks / tables → interactive card (schema 2.0 markdown)
- * - Other text → post (msg_type: 'post') with md tag
- *
- * Schema 2.0 cards render code blocks, tables, bold, italic, links properly.
- * Post messages with md tag render bold, italic, inline code, links.
+ * Ordinary user replies share the final Card 2.0 renderer. Post and plain
+ * text remain transport fallbacks when interactive cards cannot be sent.
  */
 
 /**
@@ -49,25 +45,30 @@ export function preprocessFeishuMarkdown(text: string): string {
 }
 
 /**
- * Build Feishu interactive card content (schema 2.0 markdown).
- * Renders code blocks, tables, bold, italic, links, inline code properly.
- * Aligned with Openclaw's buildMarkdownCard().
+ * Preserve plain-message semantics when placing text inside card Markdown.
  */
-export function buildCardContent(text: string, mentions: OutboundMention[] = []): string {
-  return JSON.stringify({
-    schema: '2.0',
-    config: {
-      wide_screen_mode: true,
-    },
-    body: {
-      elements: [
-        {
-          tag: 'markdown',
-          content: renderFeishuMarkdownMentions(text, mentions),
-        },
-      ],
-    },
-  });
+export function escapeFeishuPlainText(text: string): string {
+  return escapeFeishuInlineMarkdown(text)
+    .replace(/([\\`*_[\]~|])/gu, '\\$1')
+    .replace(/^(\s*)([#>+-]|\d+[.)])(?=\s)/gmu, (_match, indent: string, marker: string) => (
+      `${indent}${marker.replace(/([#>+.\-)])/gu, '\\$1')}`
+    ));
+}
+
+export interface FeishuCardPresentationOptions {
+  /** Caller-owned plain messages are content, not model result formatting. */
+  preserveLiteralText?: boolean;
+  /** Caller-owned Markdown is already message content, not a raw final result. */
+  preserveMessageContent?: boolean;
+}
+
+/** Ordinary replies use the final renderer without invented execution data. */
+export function buildCardContent(
+  text: string,
+  mentions: OutboundMention[] = [],
+  presentation: FeishuCardPresentationOptions = {},
+): string {
+  return buildFinalCardJson(text, [], null, undefined, mentions, { ...presentation, preserveMessageContent: true });
 }
 
 /**
@@ -425,17 +426,36 @@ export function buildFinalCardJson(
   footer: { status: string; elapsed: string } | null,
   summary?: RunSummary,
   mentions: OutboundMention[] = [],
+  presentation: FeishuCardPresentationOptions = {},
 ): string {
   const elements: Array<Record<string, unknown>> = [];
 
   // Main result content stays result-first; detailed rationale is folded below.
-  let content = stripStandaloneCompletionMarkLines(preprocessFeishuMarkdown(extractStreamingFinalResponse(text)));
+  const preserveMessageContent = presentation.preserveLiteralText || presentation.preserveMessageContent;
+  let content = presentation.preserveLiteralText
+    ? text
+    : presentation.preserveMessageContent
+      ? preprocessFeishuMarkdown(text)
+      : stripStandaloneCompletionMarkLines(preprocessFeishuMarkdown(extractStreamingFinalResponse(text)));
   if (!content.trim()) {
     content = '未完成：模型没有返回可展示结果。';
   }
-  const effectiveStatus = inferVisibleFinalCardStatus(footer?.status || '', content);
-  const splitContent = splitFinalCardContentForDisplay(content);
-  const titledContent = extractFinalCardTitleAndBody(splitContent.result || content);
+  const effectiveStatus = preserveMessageContent
+    ? footer?.status || ''
+    : inferVisibleFinalCardStatus(footer?.status || '', content);
+  const splitContent = preserveMessageContent
+    ? { result: content, detail: '' }
+    : splitFinalCardContentForDisplay(content);
+  const titledContent = presentation.preserveLiteralText
+    ? { title: '消息', body: content }
+    : presentation.preserveMessageContent
+      ? {
+        // Keep the caller-owned body intact, but retain the familiar title for
+        // ordinary Markdown. A leading fence is a code example, not a title.
+        title: /^\s*```/u.test(content) ? '消息' : extractFinalCardTitleAndBody(content).title,
+        body: content,
+      }
+      : extractFinalCardTitleAndBody(splitContent.result || content);
 
   elements.push({
     tag: 'markdown',

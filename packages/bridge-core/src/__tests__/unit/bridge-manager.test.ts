@@ -1030,7 +1030,8 @@ describe('bridge-manager lifecycle', () => {
     assert.match(cardUpdates.join('\n'), /核对|整理/);
     assert.doesNotMatch(cardUpdates.join('\n'), /Unity MCP|工具|tool_use|tool_result|正在连接/);
     assert.equal(finalized.length, 1);
-    assert.equal(finalized[0].status, 'completed');
+    assert.equal(finalized[0].status, 'error');
+    assert.match(finalized[0].text, /没有收到可发送的图片或文件/u);
   });
 
   it('finalizes an explicit unfinished result as an error card', async () => {
@@ -1711,6 +1712,62 @@ describe('bridge-manager result block delivery', () => {
     assert.match(sent[0].text, /未完成/);
     assert.match(sent[0].text, /路径不存在/);
     assert.doesNotMatch(sent[0].text, /我已生成一张卡通小猫/);
+  });
+
+  it('requires a delivered image after a successful read-only Bash call for an image creation task', async () => {
+    delete process.env.CTI_STRICT_TOOL_ROUTING;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-drawing-delivery-'));
+    const imagePath = path.join(tempDir, 'drawing.png');
+    fs.writeFileSync(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    try {
+      for (const images of [[], [imagePath]]) {
+        const finalized: Array<{ status: string; text: string }> = [];
+        const sentImages: string[] = [];
+        initBridgeContext({
+          store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+          llm: {
+            streamChat: () => createEventStream([
+              { type: 'tool_use', data: JSON.stringify({ id: 'read-skill', name: 'Bash', input: { command: 'cat SKILL.md' } }) },
+              { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'read-skill', content: 'image generation instructions', is_error: false }) },
+              { type: 'text', data: '```cti-final\n' + JSON.stringify({
+                kind: 'text', text: '图做好啦～', images, files: [], reply_mode: 'plain',
+              }) + '\n```' },
+              { type: 'result', data: '{}' },
+            ]),
+          },
+          permissions: { resolvePendingPermission: () => false },
+          lifecycle: {},
+        });
+        const adapter = createRunningAdapter('feishu', async () => ({ ok: true, messageId: 'om_reply' }));
+        adapter.onStreamText = () => {};
+        adapter.onStreamEnd = async (_chatId, status, responseText) => {
+          finalized.push({ status, text: responseText });
+          return true;
+        };
+        adapter.sendLocalImage = async (_chatId, filePath) => {
+          sentImages.push(filePath);
+          return { ok: true, messageId: 'om_image' };
+        };
+        const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+
+        await _testOnly.handleMessage(adapter, createInboundMessage('帮我画一张海边的小屋'));
+
+        assert.equal(finalized.length, 1);
+        if (images.length === 0) {
+          assert.equal(finalized[0].status, 'error');
+          assert.match(finalized[0].text, /^未完成：没有收到可发送的图片或文件/u);
+          assert.doesNotMatch(finalized[0].text, /图做好啦/u);
+          assert.match(finalized[0].text, /✅$/u);
+          assert.deepEqual(sentImages, []);
+        } else {
+          assert.equal(finalized[0].status, 'completed');
+          assert.match(finalized[0].text, /图做好啦/u);
+          assert.deepEqual(sentImages, [imagePath]);
+        }
+      }
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('executes cti-reminder through the real reminder host and only sends the host result', async () => {

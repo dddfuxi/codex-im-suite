@@ -46,13 +46,17 @@ const TERSE_LOCAL_CONTEXT_QUERY_RE = /^(?:(?:请问|请告诉我|告诉我|查�
 const LOCAL_TARGET_RE = /(本地|工作目录|当前目录|目录|文件夹|文件|项目|仓库|路径|Game|Assets|Packages|ProjectSettings|\.md|\.json|\.txt|\.ts|\.tsx|\.cs|\.prefab|\.unity)/iu;
 const TOOL_REQUIRED_RE = /(unity|unitymcp|unity mcp|mcp|blender|prefab|game\s*view|scene\s*view|powershell|pwsh|cmd\s*\/c|node\s+-|python|py\s+-|npm|npx|dotnet|git\s+|截图|截个图|截一张|场景|节点|运行|执行|命令|启动|停止|重启|安装|导入|导出|生成|创建|新建|写入|保存|删除|移动|复制|修改|替换|提交|发布|编辑|标注|圈出|圈起来|裁剪|压缩|转换|合成|修图|抠图|遮挡|打码)/iu;
 const ARTIFACT_RE = /(生成|创建|导出|保存|截图|截个图|截一张|文件|文档|上传|下载|game\s*view|scene\s*view|编辑|标注|圈出|圈起来|裁剪|压缩|转换|合成|修图|抠图|遮挡|打码)/iu;
+// 通用自然语言的出图动作不一定包含“生成/创建”等工具词；单独识别它们，
+// 但不把“怎么画图”、否定动作或复用已有表情包误判成新产物请求。
+const IMAGE_OUTPUT_REQUEST_RE = /(?:生成|创建|制作|绘制|画|做|出)[^，,。；;！？!?\n]{0,32}(?:图片|图像|插图|插画|海报|漫画|头像|壁纸|示意图|流程图|封面)|(?:生成|创建|制作|做|出)\s*(?:(?:一张|一幅|一个|个)\s*)?图|(?:画图|做图|出图|生图|绘图|做(?:一)?个图|(?:画|绘制)\s*(?:一|几|两|\d+)\s*(?:张|幅))/iu;
+const HOW_TO_IMAGE_QUERY_RE = /(?:(?:怎么|如何|怎样)[^，,。；;！？!?\n]{0,16}(?:生成|创建|制作|绘制|画|做|出)|(?:生成|创建|制作|绘制|画|做|出)(?:图|图片|图像)?[^，,。；;！？!?\n]{0,16}(?:怎么|如何|怎样|原理|方法|教程|步骤))/iu;
 const ACTION_VERB_RE = /(截图|截个图|截一张|运行|执行|命令|启动|停止|重启|安装|导入|导出|生成|创建|新建|写入|保存|删除|移动|复制|修改|替换|提交|发布)/iu;
 const INPUT_ARTIFACT_ACTION_RE = /(生成|创建|导出|保存|截个图|截一张|上传|下载|编辑|标注|圈出|圈起来|裁剪|压缩|转换|合成|修图|抠图|遮挡|打码|写入|修改|替换)/iu;
 const READ_ONLY_IMAGE_ANALYSIS_RE = /(分析|总结|识别|查看|看看|看一下|看一眼|解释|读取|提取|判断|检查|诊断).{0,24}(?:图片|图像|照片|截图|画面|附件)|(?:图片|图像|照片|截图|画面|附件).{0,24}(?:分析|总结|识别|查看|看看|解释|读取|提取|判断|检查|诊断)/iu;
 const EXTERNAL_MUTATION_ACTION_RE = /(?:(?:修复|修一下|修改|改一下|调整(?:一下)?|处理(?:一下)?|重建|创建|删除|运行|执行|启动|停止|重启|导入|导出).{0,32}(?:unity(?:\s*mcp)?|blender|mcp|game\s*view|scene\s*view|当前场景|场景(?:里的|中的)?(?:对象|节点|组件|物体|层级))|(?:unity(?:\s*mcp)?|blender|mcp|game\s*view|scene\s*view|当前场景|场景(?:里的|中的)?(?:对象|节点|组件|物体|层级)).{0,32}(?:修复|修一下|修改|改一下|调整(?:一下)?|处理(?:一下)?|重建|创建|删除|运行|执行|启动|停止|重启|导入|导出))/iu;
 const EXTERNAL_READ_STATE_RE = /(?:(?:分析|诊断|检查|查看|看看|看一下|看一眼|看一看|查询|列出|列一下|读取|获取|扫描|查找|搜索).{0,32}(?:mcp|game\s*view|scene\s*view|当前场景|场景(?:里的|中的)?(?:对象|节点|组件|物体|层级))|(?:mcp|game\s*view|scene\s*view|当前场景|场景(?:里的|中的)?(?:对象|节点|组件|物体|层级)).{0,32}(?:分析|诊断|检查|查看|看看|看一下|看一眼|看一看|查询|列出|列一下|读取|获取|扫描|查找|搜索))/iu;
 const EXPLICIT_EXTERNAL_READ_INVOCATION_RE = /(?:用|使用|通过|调用|连接到?)\s*(?:unity(?:\s*mcp)?|blender|mcp).{0,32}(?:分析|诊断|检查|查看|看看|看一下|看一眼|看一看|查询|列出|列一下|读取|获取|扫描|查找|搜索)|(?:分析|诊断|检查|查看|看看|看一下|看一眼|看一看|查询|列出|列一下|读取|获取|扫描|查找|搜索).{0,32}(?:用|使用|通过|调用|连接到?)\s*(?:unity(?:\s*mcp)?|blender|mcp)/iu;
-const ACTION_SIGNAL_GLOBAL_RE = /(?:使用|通过|调用|连接到?|修复|修一下|修改|改一下|调整(?:一下)?|处理(?:一下)?|重建|创建|删除|运行|执行|启动|停止|重启|导入|导出|生成|保存|编辑|标注|圈出|裁剪|转换|分析|诊断|检查|查看|看看|看一下|看一眼|看一看|查询|列出|列一下|读取|获取|扫描|查找|搜索|用)/giu;
+const ACTION_SIGNAL_GLOBAL_RE = /(?:使用|通过|调用|连接到?|修复|修一下|修改|改一下|调整(?:一下)?|处理(?:一下)?|重建|创建|删除|运行|执行|启动|停止|重启|导入|导出|生成|制作|绘制|绘图|生图|保存|编辑|标注|圈出|裁剪|转换|分析|诊断|检查|查看|看看|看一下|看一眼|看一看|查询|列出|列一下|读取|获取|扫描|查找|搜索|画|做|出|用)/giu;
 const LOCAL_NEGATION_MODAL_RE = /(?:不要|不必|不能|不需要|不想|不打算|不准备|不希望|不考虑|不是|无法|没法|没有必要|不可|不允许|别|无需|无须|禁止|勿)/u;
 const DIRECT_NEGATION_PREFIX_RE = /不(?:\s|再|继续|直接|实际|真的|立即|现在|重新|尝试)*$/u;
 const DOUBLE_NEGATION_SCOPE_RE = /(?:不得不|不能不|不是不|不可能不)/u;
@@ -264,6 +268,14 @@ function hasExplicitExternalToolAction(actionText: string): boolean {
     || EXPLICIT_EXTERNAL_READ_INVOCATION_RE.test(actionText);
 }
 
+function normalizeImageOutputActionText(actionText: string): string {
+  return actionText.split('\n').filter((segment) => {
+    if (!IMAGE_OUTPUT_REQUEST_RE.test(segment)) return true;
+    const request = segment.trim().replace(/^(?:(?:请|请问|帮我|给我|麻烦你|能不能|可以)\s*)+/u, '');
+    return !EXPLANATION_RE.test(request) && !HOW_TO_IMAGE_QUERY_RE.test(request);
+  }).join('\n');
+}
+
 function classifyExecutionRequirementInternal(
   input: ExecutionRequirementInput,
   options: { respectStrictToolRouting: boolean },
@@ -276,7 +288,9 @@ function classifyExecutionRequirementInternal(
 
   const inputEvidence = describeInputEvidence(input.files);
   const imageEvidence = inputEvidence.filter((item) => item.kind === 'image');
-  const affirmativeActionText = normalizeAffirmativeActionText(text);
+  const affirmativeActionText = normalizeImageOutputActionText(normalizeAffirmativeActionText(text));
+  // 图片生成的解释和否定片段不能再从后面的通用工具词分支重新触发。
+  const toolRequestText = IMAGE_OUTPUT_REQUEST_RE.test(text) ? affirmativeActionText : text;
   if (!text && imageEvidence.length === 0) return NONE_REQUIREMENT;
 
   if (imageEvidence.length > 0 && INPUT_ARTIFACT_ACTION_RE.test(affirmativeActionText)) {
@@ -303,7 +317,7 @@ function classifyExecutionRequirementInternal(
     );
   }
 
-  const asksForExternalExecution = TOOL_REQUIRED_RE.test(text) || (TOOL_DOMAIN_RE.test(text) && INSPECTION_ACTION_RE.test(text));
+  const asksForExternalExecution = TOOL_REQUIRED_RE.test(toolRequestText) || (TOOL_DOMAIN_RE.test(toolRequestText) && INSPECTION_ACTION_RE.test(toolRequestText));
   if (imageEvidence.length > 0 && !asksForExternalExecution) {
     return makeExecutionRequirement(
       'input_evidence_required',
@@ -332,6 +346,14 @@ function classifyExecutionRequirementInternal(
     return NONE_REQUIREMENT;
   }
 
+  if (IMAGE_OUTPUT_REQUEST_RE.test(affirmativeActionText)) {
+    return makeExecutionRequirement(
+      'artifact_required',
+      'request asks to create an image output artifact',
+      inferToolFamilies(affirmativeActionText, input.files),
+    );
+  }
+
   if (shouldUseLowRiskLocalProbe(text, input)) {
     return makeExecutionRequirement(
       'local_read_required',
@@ -344,19 +366,19 @@ function classifyExecutionRequirementInternal(
     return NONE_REQUIREMENT;
   }
 
-  const asksForCurrentToolState = TOOL_DOMAIN_RE.test(text) && INSPECTION_ACTION_RE.test(text);
+  const asksForCurrentToolState = TOOL_DOMAIN_RE.test(toolRequestText) && INSPECTION_ACTION_RE.test(toolRequestText);
 
   if (NAME_LOOKUP_RE.test(text) && !hasLocalReadIntent(text) && !ACTION_VERB_RE.test(text) && !asksForCurrentToolState) {
     return NONE_REQUIREMENT;
   }
 
-  if (TOOL_REQUIRED_RE.test(text) || asksForCurrentToolState) {
-    const kind = ARTIFACT_RE.test(text) ? 'artifact_required' : 'tool_required';
-    const families = inferToolFamilies(text, input.files);
+  if (TOOL_REQUIRED_RE.test(toolRequestText) || asksForCurrentToolState) {
+    const kind = ARTIFACT_RE.test(toolRequestText) ? 'artifact_required' : 'tool_required';
+    const families = inferToolFamilies(toolRequestText, input.files);
     if (
       options.respectStrictToolRouting
       && !strictToolRoutingEnabled()
-      && !shouldRequireToolEvidenceByDefault(text, kind, families)
+      && !shouldRequireToolEvidenceByDefault(toolRequestText, kind, families)
     ) {
       return NONE_REQUIREMENT;
     }
@@ -393,7 +415,7 @@ function inferToolFamilies(text: string, files?: FileAttachment[]): string[] {
   if (/unity|unitymcp|unity mcp|prefab|预制体|场景|节点|game\s*(?:view|视角)|scene\s*view/iu.test(text)) families.add('unity-mcp');
   if (/mcp/iu.test(text)) families.add('mcp');
   if (/blender/iu.test(text)) families.add('blender');
-  if (/截图|截个图|截一张|图片|图像/iu.test(text) || (files?.length || 0) > 0) families.add('artifact');
+  if (/截图|截个图|截一张|图片|图像/iu.test(text) || IMAGE_OUTPUT_REQUEST_RE.test(text) || (files?.length || 0) > 0) families.add('artifact');
   if (/文件|文档|目录|文件夹|项目|仓库|路径|读取|查看|列出|搜索|写入|保存|删除|移动|复制|修改|替换/iu.test(text)) families.add('filesystem');
   if (/powershell|pwsh|cmd\s*\/c|node\s+-|python|py\s+-|npm|npx|dotnet|git\s+|运行|执行|命令|启动|停止|重启|安装|发布/iu.test(text)) families.add('shell');
   if (families.size === 0) families.add('tool');

@@ -51,6 +51,21 @@ export interface DeliveryCandidateStatus {
   usedLegacyCompactor: boolean;
 }
 
+/** A successful tool call (including reading a skill) is not an output artifact. */
+export function enforceDeliveryArtifactPresence(
+  payload: DeliveryCandidatePayload,
+  artifactExpected: boolean,
+): DeliveryCandidatePayload {
+  if (!artifactExpected || payload.images.length > 0 || payload.files.length > 0) return payload;
+  if (/^\s*(?:(?:我|当前)(?:现在|目前|还|尚)?\s*)?(?:未完成|失败|无法|不能|没有|尚未|未能|不可用|阻塞|已拦截)/u.test(payload.text)) return payload;
+  return {
+    text: '未完成：没有收到可发送的图片或文件，当前只有文字回复。',
+    parseMode: 'plain',
+    images: [],
+    files: [],
+  };
+}
+
 export function parseDeliveryReplyMode(mode: string | undefined | null): 'plain' | 'Markdown' | 'HTML' {
   switch ((mode || 'plain').trim().toLowerCase()) {
     case 'markdown': return 'Markdown';
@@ -242,7 +257,7 @@ function payloadFromEnvelope(
   workingDirectory: string,
   additionalDirectories: string[],
 ): DeliveryCandidatePayload {
-  return {
+  return enforceDeliveryArtifactPresence({
     text: envelope.text || '',
     parseMode: parseDeliveryReplyMode(envelope.reply_mode),
     images: resolveDeliveryPaths(envelope.images, workingDirectory, additionalDirectories),
@@ -251,7 +266,7 @@ function payloadFromEnvelope(
     mentionTargets: envelope.mention_targets,
     replyTo: envelope.reply_to,
     choicePrompt: envelope.choice_prompt,
-  };
+  }, envelope.kind !== 'text');
 }
 
 export function prepareDeliveryCandidate(

@@ -336,6 +336,7 @@ function buildBridgeScopedPrompt(
     '- Execution posture: you are responsible for solving the task, not coaching the user to do it. Do not turn actionable requests into generic tutorials, manual checklists, placeholder tables, or sample scripts unless the user explicitly asks for instructions.',
     ...getAgentPolicyPromptLines([
       'agent_kernel.proactive_completion',
+      ...(binding.channelType === 'feishu' ? ['policy_registry.feishu_permission_minimization'] : []),
       'capability_router.existing_sticker_delivery',
       'policy_registry.outbound_mention_targets',
       'policy_registry.scheduled_task_actions',

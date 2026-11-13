@@ -425,6 +425,64 @@ describe('execution requirement classifier', () => {
     assert.ok(requirement.requiredToolFamilies.includes('artifact'));
   });
 
+  it('requires artifact evidence for natural-language image creation with strict routing disabled', () => {
+    const previous = process.env.CTI_STRICT_TOOL_ROUTING;
+    process.env.CTI_STRICT_TOOL_ROUTING = 'false';
+    try {
+      for (const userText of [
+        '帮我生成一张可爱猫咪的图片',
+        '帮我画图',
+        '做图，画面是一只举着牌子的小鸟',
+        '请出图',
+        '给我做个图',
+        '画一张海边的小屋',
+        '帮我绘制一幅森林插画',
+        '不要发已有表情包，而是画一张新的',
+      ]) {
+        const requirement = classifyExecutionRequirement({ userText });
+        assert.equal(requirement.kind, 'artifact_required', userText);
+        assert.equal(requirement.strictToolEvidence, true, userText);
+        assert.ok(requirement.requiredToolFamilies.includes('artifact'), userText);
+        assert.equal(isExecutionEvidenceSatisfied(requirement, { successfulToolResultCount: 0 }), false, userText);
+        assert.equal(shouldReplaceWithNoExecutionEvidenceText(
+          requirement,
+          { toolResultCount: 0, successfulToolResultCount: 0 },
+          '图已经做好了。',
+        ), true, userText);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.CTI_STRICT_TOOL_ROUTING;
+      else process.env.CTI_STRICT_TOOL_ROUTING = previous;
+    }
+  });
+
+  it('does not require new image artifacts for explanations, negated creation, or existing stickers', () => {
+    for (const userText of [
+      '怎么画图',
+      '告诉我如何生成图片',
+      '解释一下生成图片的原理',
+      '帮我解释一下做图的步骤',
+      '不要出图',
+      '不要做个图',
+      '不要做一张图',
+      '不需要做新头像',
+      '不要出一张图',
+      '不要生成图片',
+      '无需制作新头像',
+      '不要画一张新图，只分析文字',
+      '发已有表情包',
+      '不要重新生成图片，发已有表情包',
+    ]) {
+      assert.equal(classifyExecutionRequirement({ userText }).kind, 'none', userText);
+    }
+
+    const requirement = classifyExecutionRequirement({
+      userText: '不要生成图片，用 Unity 检查当前场景',
+    });
+    assert.equal(requirement.kind, 'tool_required');
+    assert.ok(requirement.requiredToolFamilies.includes('unity-mcp'));
+  });
+
   it('does not treat an image noun without actual input as an artifact action', () => {
     const requirement = classifyExecutionRequirement({
       userText: '分析一下图片里的关键信息',

@@ -146,6 +146,8 @@ import {
 import { updateFeishuP2pPollAudit, updateFeishuWsAudit } from '../runtime-audit.js';
 import {
   htmlToFeishuMarkdown,
+  escapeFeishuPlainText,
+  type FeishuCardPresentationOptions,
   preprocessFeishuMarkdown,
   hasComplexMarkdown,
   buildCardContent,
@@ -2424,7 +2426,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       return result;
     }
 
-    if (message.parseMode === 'Markdown') {
+    if (message.parseMode === 'Markdown' || message.parseMode === 'HTML') {
       const result = await this.sendAsCard(message.address.chatId, text, message.replyToMessageId, message.mentions);
       if (result.ok) {
         console.log('[feishu-adapter] Markdown send ok:', JSON.stringify({ chatId: message.address.chatId, messageId: result.messageId }));
@@ -2596,15 +2598,18 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   /**
    * Send text as an interactive card (schema 2.0 markdown).
-   * Used for code blocks and tables — card renders them properly.
+   * Ordinary replies share the final renderer; transport failures retain text.
    */
   private async sendAsCard(
     chatId: string,
     text: string,
     replyToMessageId?: string,
     mentions: OutboundMention[] = [],
+    receiveIdType: 'chat_id' | 'open_id' | 'user_id' | 'union_id' = 'chat_id',
+    plainText = text,
+    presentation: FeishuCardPresentationOptions = {},
   ): Promise<SendResult> {
-    const cardContent = buildCardContent(text, mentions);
+    const cardContent = buildCardContent(text, mentions, presentation);
 
     try {
       const res = replyToMessageId
@@ -2613,7 +2618,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
           data: { msg_type: 'interactive', content: cardContent },
         })
         : await this.restClient!.im.message.create({
-          params: { receive_id_type: 'chat_id' },
+          params: { receive_id_type: receiveIdType },
           data: {
             receive_id: chatId,
             msg_type: 'interactive',
@@ -2628,24 +2633,26 @@ export class FeishuAdapter extends BaseChannelAdapter {
     } catch (err) {
       if (replyToMessageId && this.isInvalidReplyTargetError(err)) {
         console.warn('[feishu-adapter] Card reply target missing, retrying as direct chat send');
-        return this.sendAsCard(chatId, text, undefined, mentions);
+        return this.sendAsCard(chatId, text, undefined, mentions, receiveIdType, plainText, presentation);
       }
       console.warn('[feishu-adapter] Card send error, falling back to post:', err instanceof Error ? err.message : err);
     }
 
     // Fallback to post
-    return this.sendAsPost(chatId, text, replyToMessageId, mentions);
+    return this.sendAsPost(chatId, text, replyToMessageId, mentions, receiveIdType, plainText);
   }
 
   /**
    * Send text as a post message (msg_type: 'post') with md tag.
-   * Used for simple text — renders bold, italic, inline code, links.
+   * Retains rich text when the interactive-card transport is unavailable.
    */
   private async sendAsPost(
     chatId: string,
     text: string,
     replyToMessageId?: string,
     mentions: OutboundMention[] = [],
+    receiveIdType: 'chat_id' | 'open_id' | 'user_id' | 'union_id' = 'chat_id',
+    plainText = text,
   ): Promise<SendResult> {
     const postContent = buildPostContent(text, mentions);
 
@@ -2656,7 +2663,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
           data: { msg_type: 'post', content: postContent },
         })
         : await this.restClient!.im.message.create({
-          params: { receive_id_type: 'chat_id' },
+          params: { receive_id_type: receiveIdType },
           data: {
             receive_id: chatId,
             msg_type: 'post',
@@ -2671,7 +2678,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     } catch (err) {
       if (replyToMessageId && this.isInvalidReplyTargetError(err)) {
         console.warn('[feishu-adapter] Post reply target missing, retrying as direct chat send');
-        return this.sendAsPost(chatId, text, undefined, mentions);
+        return this.sendAsPost(chatId, text, undefined, mentions, receiveIdType, plainText);
       }
       console.warn('[feishu-adapter] Post send error, falling back to text:', err instanceof Error ? err.message : err);
     }
@@ -2680,17 +2687,17 @@ export class FeishuAdapter extends BaseChannelAdapter {
     try {
       const fallbackMessage: OutboundMessage = {
         address: { channelType: 'feishu', chatId },
-        text,
+        text: plainText,
         mentions,
       };
-      const content = this.buildFeishuTextPayload(text, fallbackMessage);
+      const content = this.buildFeishuTextPayload(plainText, fallbackMessage);
       const res = replyToMessageId
         ? await this.restClient!.im.message.reply({
           path: { message_id: replyToMessageId },
           data: { msg_type: 'text', content },
         })
         : await this.restClient!.im.message.create({
-          params: { receive_id_type: 'chat_id' },
+          params: { receive_id_type: receiveIdType },
           data: {
             receive_id: chatId,
             msg_type: 'text',
@@ -4205,33 +4212,30 @@ export class FeishuAdapter extends BaseChannelAdapter {
     if (stickerHint && !verifiedStickerKey) {
       return { ok: false, error: '表情包未通过本轮真实附件与精确选择校验，未发送' };
     }
-    const messageText = request.parseMode === 'Markdown'
-      ? preprocessFeishuMarkdown(body)
-      : body;
-    const data = verifiedStickerKey
-      ? {
-        receive_id: resolved.userId,
-        msg_type: 'sticker',
-        content: JSON.stringify({ file_key: verifiedStickerKey }),
-      }
-      : request.parseMode === 'Markdown'
-      ? {
-        receive_id: resolved.userId,
-        msg_type: 'interactive',
-        content: buildCardContent(messageText),
-      }
-      : {
-        receive_id: resolved.userId,
-        msg_type: 'text',
-        content: JSON.stringify({ text: messageText }),
-      };
+    const messageText = request.parseMode === 'HTML'
+      ? htmlToFeishuMarkdown(body)
+      : request.parseMode === 'Markdown' ? preprocessFeishuMarkdown(body) : escapeFeishuPlainText(body);
 
     try {
+      if (!verifiedStickerKey) {
+        const result = await this.sendAsCard(resolved.userId, messageText, undefined, [], receiveIdType, body, {
+          preserveLiteralText: request.parseMode !== 'Markdown' && request.parseMode !== 'HTML',
+        });
+        return result.ok ? {
+          ...result,
+          targetUserId: resolved.userId,
+          targetDisplayName: resolved.name || targetText,
+        } : result;
+      }
       // 官方 im.message.create 支持 receive_id_type=open_id/user_id/union_id；
       // 这里不复用当前群 chat_id，避免“私发”退化成群回复。
       const res = await this.restClient.im.message.create({
         params: { receive_id_type: receiveIdType },
-        data,
+        data: {
+          receive_id: resolved.userId,
+          msg_type: 'sticker',
+          content: JSON.stringify({ file_key: verifiedStickerKey }),
+        },
       });
       if (res?.data?.message_id) {
         if (verifiedStickerKey) this.markStickerUsed(verifiedStickerKey);
@@ -4351,40 +4355,27 @@ export class FeishuAdapter extends BaseChannelAdapter {
       return { ok: false, error: '发送目标或正文为空' };
     }
 
-    const messageText = request.parseMode === 'Markdown'
-      ? preprocessFeishuMarkdown(body)
-      : body;
+    const messageText = request.parseMode === 'HTML'
+      ? htmlToFeishuMarkdown(body)
+      : request.parseMode === 'Markdown' ? preprocessFeishuMarkdown(body) : escapeFeishuPlainText(body);
     const receiveIdType = request.target.kind === 'chat'
       ? 'chat_id'
       : inferDirectMessageReceiveIdType(targetId);
-    const data = request.parseMode === 'Markdown'
-      ? {
-        receive_id: targetId,
-        msg_type: 'interactive',
-        content: buildCardContent(messageText),
-      }
-      : {
-        receive_id: targetId,
-        msg_type: 'text',
-        content: JSON.stringify({ text: messageText }),
-      };
 
     try {
       // 这里使用已确认的目标 ID，不复用 source chat_id，避免跨会话发送误回当前群。
-      const res = await this.restClient.im.message.create({
-        params: { receive_id_type: receiveIdType },
-        data,
+      const result = await this.sendAsCard(targetId, messageText, undefined, [], receiveIdType, body, {
+        preserveLiteralText: request.parseMode !== 'Markdown' && request.parseMode !== 'HTML',
       });
-      if (res?.data?.message_id) {
+      if (result.ok) {
         return {
-          ok: true,
-          messageId: res.data.message_id,
+          ...result,
           targetDisplayName: request.target.displayName,
           targetId,
           targetKind: request.target.kind,
         };
       }
-      return { ok: false, error: res?.msg || 'Feishu cross-conversation message send failed' };
+      return result;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Feishu cross-conversation message send failed' };
     }

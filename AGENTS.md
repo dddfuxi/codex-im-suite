@@ -162,6 +162,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-architecture-docs.ps1
 ## 6. 运行版同步规则
 
 - 开发版是主版本，live skill 是运行副本。
+- 飞书普通回复、流式失败回退、主动私发和跨会话正文必须共用最终卡片 renderer；没有真实运行摘要时不生成耗时、模型、Token 或成功页脚。普通消息正文不得再次经过流式终答抽取、状态行剥离或标题正文拆分，以免破坏代码示例；plain 私发应保持字面文本语义。ID 类型和原权限门禁不因统一格式而改变。CLI 最小权限策略须从 registry 接入飞书 Prompt，并在 Provider 截断后保留；不得只注册规则而不注入，也不得用普通正文中的标记冒充可信策略。
+- 已分叉的飞书呈现/CLI 提示修复使用 `scripts/sync-live-skill.ps1 -FeishuPresentationOnly` 生成固定范围计划，以 `-PreparedFeishuPresentation <plan.json>` 在停机状态应用。校验前像、候选、唯一接线及其它 bundle 字节，失败回滚并保留备份；仅写独立部署回执，禁止全量覆盖或扩成任意文件补丁入口。授权挑战已由 CLI 创建但被交付策略拒绝时，用户文案必须说明未交付，不能声称未发起。
+- Codex 原生图片收集修复使用 `scripts/sync-live-skill.ps1 -NativeImageArtifactsOnly -PreparedNativeImages <plan.json>` 应用已审核计划；此模式只接受固定五文件，核对前像、候选、源码接线及撤销图像注入后 daemon 与前像逐字一致，并在 Bridge/supervisor 停止后原子应用。漂移、重复/未知接线或校验失败必须拒绝，写入失败回滚并保留备份；使用独立 `native-image-deployment-receipt.json`，不得冒充全量同步，也不得扩大为任意 bundle 替换入口。开发版 classifier/Manager 的其他变化不在该模式范围内。
 - 修改开发版后，如果用户要求立即生效，运行 `scripts/sync-live-skill.ps1`，方向固定为“开发版 suite -> live skill”，不要手工复制零散文件。
 - `scripts/sync-live-skill.ps1` 必须在复制前构建 `packages/bridge-core` 和 `packages/bridge-runtime`，确保 live `dist/daemon.mjs` 与开发版源码一致；不要只复制源码后让旧 bundle 继续运行。
 - 截至 2026-05-15，用户已要求 bridge/runtime 相关修复后默认让本机 live 机器人立刻生效；因此涉及 Feishu bridge、`bridge-core`、`bridge-runtime`、provider 路由、MCP 工具链、出站收口、reminder、memory 或控制面板运行行为的开发版修改，在完成构建和验证后，应自动执行 `scripts/sync-live-skill.ps1` 并重启 live bridge，再复核 `status.json`、`bridge-runtime-audit.json` 和 `bridge.log`。纯文档、测试、非运行时脚本或用户明确要求“不同步 live”时除外。
@@ -190,6 +193,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-architecture-docs.ps1
 - agent/model 默认采用主动完成姿态：有安全、低风险、受控的上下文读取、工具调用或目标解析可推进任务时，应先尝试完成，而不是把可执行请求退回成教程、泛泛拒绝或让用户手动排查。确实缺少关键信息时只问最小缺口；只能部分完成时保留已验证进展，说明具体阻塞和下一步确认。该规则不能绕过 Owner/Operator 门禁、平台权限、真实工具证据或事实核验。
 - 普通自然语言内容不得再走 provider 前快捷出口：自然语言扩展/模型/skill 搜索、通用表情包请求、自然语言提醒、`git status`/`git pull` 这类命令式文本都必须进入 agent/provider 先判断意图；只有 slash 命令、权限按钮/数字、平台 callback、owner 二次确认、`/remind` 等明确系统入口可以由 bridge-manager 前置处理，并且仍要复用统一角色和风险门禁。
 - 工具或 MCP 产生图片、文件等本地产物时，最终回复必须通过通用 `cti-final.images/files` 声明真实存在的路径，让飞书发送附件；不要只把路径当普通文本发出。
+- Codex 原生出图必须由 Runtime 基于真实完成事件接入本轮 Turn Storage；CLI 未转出图片事件时，只能读取精确 SDK thread 的 rollout，并复核本次执行时间范围内唯一的 started/completed turn、call ID、线程生成目录、真实格式和大小。禁止扫描历史生成目录猜图，classifier/response-only 禁止收图；读取 skill 等普通工具成功不能替代可发送产物，空附件的图片成功声明必须在交付前拦截。
 - Markdown 默认走 Feishu card。
 - 结果块解析失败时，不允许蠢裁剪成半截废话；应走可读兜底。
 - 记忆回捞命中结构化键值时，必须保留原始键和值，不能只发概括词。

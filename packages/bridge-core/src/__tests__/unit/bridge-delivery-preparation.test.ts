@@ -4,11 +4,41 @@ import { describe, it } from 'node:test';
 
 import {
   compactBridgeReplyForDelivery,
+  enforceDeliveryArtifactPresence,
   prepareDeliveryCandidate,
   stripDeliveryProtocolArtifacts,
 } from '../../lib/bridge/application/delivery-preparation.js';
 
 describe('bridge delivery preparation', () => {
+  it('rejects image, file, and mixed success envelopes with no deliverable artifacts', () => {
+    for (const kind of ['image', 'file', 'mixed']) {
+      const result = prepareDeliveryCandidate('```cti-final\n' + JSON.stringify({
+        kind, text: '图片做好啦，文件已经生成。', images: [], files: [], reply_mode: 'plain',
+      }) + '\n```', 'C:/workspace');
+      assert.match(result.payload.text, /^未完成：/u);
+      assert.doesNotMatch(result.payload.text, /做好啦|已经生成/u);
+      assert.deepEqual(result.payload.images, []);
+      assert.deepEqual(result.payload.files, []);
+    }
+  });
+
+  it('requires a deliverable for an artifact task even if the model labels its reply as text', () => {
+    const result = prepareDeliveryCandidate('```cti-final\n' + JSON.stringify({
+      kind: 'text', text: '图做好啦～头像先留空，之后可以替换。', images: [], files: [], reply_mode: 'plain',
+    }) + '\n```', 'C:/workspace');
+    const checked = enforceDeliveryArtifactPresence(result.payload, true);
+    assert.match(checked.text, /^未完成：/u);
+    assert.match(checked.text, /没有收到可发送的图片或文件/u);
+    assert.equal(enforceDeliveryArtifactPresence(result.payload, false), result.payload);
+  });
+
+  it('preserves a concrete incomplete explanation and deliverable partial results', () => {
+    const failed = { text: '未完成：图片生成工具不可用。', images: [], files: [], parseMode: 'plain' as const };
+    assert.equal(enforceDeliveryArtifactPresence(failed, true), failed);
+    const partial = { ...failed, images: ['C:/workspace/result.png'] };
+    assert.equal(enforceDeliveryArtifactPresence(partial, true), partial);
+  });
+
   it('parses the last cti-final envelope with normalized mode, paths, mentions, and reply target', () => {
     const cwd = path.resolve('C:/workspace/project');
     const result = prepareDeliveryCandidate([
