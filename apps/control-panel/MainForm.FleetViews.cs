@@ -92,7 +92,6 @@ internal sealed partial class MainForm
             }
             next.LoadConfig();
             next.LoadManifests();
-            next.RenderMcpList();
             await next.InitializeWebViewAsync(forSwitch: true);
             if (IsDisposed || source.IsDisposed || next.IsDisposed || source != (_selectedChild ?? this))
                 throw new InvalidOperationException("窗口已关闭。");

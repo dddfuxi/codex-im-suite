@@ -151,7 +151,7 @@ function RuntimeRow({ state, unit, selectedUnitId, setSelectedUnitId, pending, i
     try {
       const result = await invokeAction(unit, action);
       if (action.id === 'logs') { navigate('logs'); return; }
-      if (['check','status'].includes(action.id) && typeof result === 'string' && result.trim())
+      if (['check','status','update'].includes(action.id) && typeof result === 'string' && result.trim())
         setReceipt(result.slice(0, 4000));
       else if (action.id !== 'openLocation') setNotice('已收到操作回执，请核对最新状态。');
     } catch (error) {

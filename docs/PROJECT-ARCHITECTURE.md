@@ -65,6 +65,10 @@ flowchart LR
 
 `agent_kernel.bot_behavior` 只接收当轮适配器名称和当前 Agent Home 的身份、安全、工具文档。按文档分配字符预算，过长时保留首尾；压缩上下文时补足缺失段。分类器无此上下文，纯文字路径不追加工具准则，MCode 0.8 仍只收原文。主记忆根不得与子实例树重叠。
 
+3.7 不再创建隐藏的 WinForms 工具栏、服务卡、会话查看器和设置窗。状态由各视图字段持有，日志只保留脱敏活动流。两套 MCP 命令共用当次目标和返回值，移除 mcp.selectedId、runtimeStatus、details。主机进程账本用 VersionedJsonFile 按前像写入，停止前核对 PID、进程创建时间、启动器和工作目录；旧记录缺创建信息不能直接结束进程。回复预设仅改风格键。
+
+服务清单只计算本地更新资格，工具健康不取决于更新权限。显式更新经 RuntimeUpdateCandidate 与 RuntimeCliProcess 按参数、取消、超时和输出预算执行，跳过已最新版本。禁工具群聊不注入普通会话历史、项目工作档案、工具准则或工作区计划，保留本人设定的机器人身份、安全规则和当轮许可的文档证据。旧工作流执行重试的冻结输入不重写。
+
 3.6.2 首次接入由 `FeishuOwnerPicker` 保管窗口内候选。查询前后按同一机器人重验配置版本、停机与应用唯一性，网络请求不持保存锁。仅向飞书固定 HTTPS 地址请求自建应用令牌和 `application/v6/applications/me`，指定 `open_id`；总限时 12 秒，单份回包上限 256 KiB，禁重定向。应用 ID 一致、类型为自建应用且当前所有者为企业成员时才展示候选；姓名只作显示。切换模式、改凭据或关闭窗口即撤销候选和未完成请求。确认时复核凭据绑定，再走 `BotFleet.Configure`、权限快照和配置保存；不新增 Web 命令，不把令牌或原始应用回包写入状态。
 
 新机器人或主动换后端的主机器人固定默认执行器。只有主面板的原生机器人管理可更换这一绑定，已启用的其他执行器可按会话或合规的单轮指令选择。Windows supervisor 的互斥、PID 及启动标记同时约束安装路径和状态根；旧版无根标记只兼容默认实例。更新中心切换共享程序前检查子实例，3.4.0 的 supervisor 和语音 CLI 限定唯一前后像并与 daemon 和面板一并回退。语音设置写入只变更语音白名单键，保留各机器人身份与路由；首次接入复用原生权限快照，启动前核对 Owner、允许名单和后端。配置与权限各自核验，不声称跨文件事务。
@@ -1992,10 +1996,10 @@ Unity AIBridge 作为本机桌面工具显示在统一服务页；`tool.aibridge
 - 会话详情读取旧本地消息时仍保留显示层 mojibake 修复；需要改写历史 JSON 或记忆索引时走 `scripts/repair-history-mojibake.ps1 -Apply`，由备份 manifest 承担回滚。
 - 会话详情会按 `sessionId` / `chatId` 关联 `workflow-runs.json`，展示 executor、阶段状态、prompt 摘要、prompt profile、recovery / retry 状态、模型来源、模型名、token / cache 汇总和事件时间线，方便回溯一次飞书请求从接收、路由、执行、重试到交付或失败的运行历程。
 - 执行器页的“最近 Workflow”与会话详情的“运行历程”都只消费 run 顶层摘要字段，不再反向解析 `events[].data` 拼模型、token 或证据信息，避免前端与运行时事件细节耦合。run 顶层 `execution` 会展示 `requiredEvidenceKind`、`evidenceSatisfied`、`noEvidenceRetryAttempted` 和 `requiredToolFamilies`，用于定位模型是否按要求调用了工具。
-- 执行器页的“最近 Workflow”默认展示最近 40 条 run，并直接显示开始时间与耗时；会话详情“运行历程”额外展示开始、结束和耗时，用来快速判断一条 run 是瞬时失败、正常完成还是仍在执行。
-- 执行器页和会话详情的重试入口通过 `WorkflowGateway -> workflow-control-cli -> Runtime` 提交命令，宿主不直接改写 `workflow-runs.json`。已有生成结果时显示“重试投递”和分项确认数，Runtime 只允许投递路径；未知发送结果提示可能重复。执行重试在输入不完整或副作用不明确时拒绝，Runtime 离线返回不可用；按钮可见不等于已获准执行。
+- 执行器页的“最近执行记录”展示最近 5 条带执行器的任务，并直接显示开始时间与耗时；会话详情“运行历程”额外展示开始、结束和耗时，用来快速判断一条 run 是瞬时失败、正常完成还是仍在执行。
+- 工作台和会话详情的重试入口通过 `WorkflowGateway -> workflow-control-cli -> Runtime` 提交命令，宿主不直接改写 `workflow-runs.json`。已有生成结果时显示“重试投递”和分项确认数，Runtime 只允许投递路径；未知发送结果提示可能重复。执行重试在输入不完整或副作用不明确时拒绝，Runtime 离线返回不可用；按钮可见不等于已获准执行。
 - `RuntimeCliProcess` 为 Workflow、计划任务、活动回复和模型目录 Gateway 提供共用进程生命周期：参数使用 ArgumentList、禁用 shell、stdin 关闭、stdout/stderr 按 UTF-8 解码并各限 1 Mi 字符、超时终止仍在运行的进程树。该层只治理 CLI 生命周期，不声明为操作系统隔离沙箱。面板 .NET 默认扫描排除 `web/node_modules`，WebView 资源仍由显式 `wwwroot` 内容项发布。
-- 顶部栏显示 live skill 同步状态；宿主在 `state.refresh` 中读取 live `.suite-release.json.generatedAt`、suite/live commit 与关键内容 hash，必要时通过 `live.sync` 只执行 `scripts/sync-live-skill.ps1`，不打包、不提交、不推送、不重启 bridge。
+- 顶栏显示受管摘要或面板构建版本；开发差异通过目标诊断脚本核对。
 - `scripts/sync-live-skill.ps1 -ControlPanelOnly` 默认只构建和部署 `apps/control-panel/web` 与 `CodexImSuiteControlPanel.exe`，成功后才处理 `dist/control-panel` 进程锁。预制候选须核对新旧面板哈希；显式提供已审阅的配套哈希时，可同时安装固定文件 `dist/mcp-credential-status-cli.mjs`，发现不同的现存文件即拒绝覆盖。失败时恢复旧面板并移除本次创建且哈希仍匹配的配套文件。旧面板回退副本位于系统临时目录，`control-panel-deployment-receipt.json` 记录独立部署哈希、回退路径和配套文件信息。此入口不更新全量 `.suite-release.json`、常驻 Bridge、Core、凭证录入 CLI 或 WebView2 用户数据。
 - 面板部署状态由发布目录、实际 exe/Web 资源与独立回执核对；Bridge/core 的内容差异和全量同步时间独立保留。commit 不同仅表示来源不同，不能单独推断 Live 落后；面板内容已更新而 Bridge/core 存在差异时展示版本分叉，不能靠重写旧指纹伪造整套已同步。
 - 控制面板唯一正式 exe 入口是 `CodexImSuiteControlPanel.exe`；live 同步、doctor、fingerprint 和内容 hash 都只认该入口。旧 `ClaudeToImControlPanel.exe` 不再发布，若 live 目录仍残留会在同步时清理。
@@ -2006,7 +2010,7 @@ Unity AIBridge 作为本机桌面工具显示在统一服务页；`tool.aibridge
 - Git 提交、推送和发布预检由开发者在面板外执行。
 - Ollama 状态卡只展示当前 daemon 生命周期内的最近路由；bridge 重启时会清掉旧的 fallback / refusal 瞬时状态，避免把历史 `usage limit` 或旧兜底信息当成当前异常。
 - bridge 启动时会立即写入 `executor-status.json` 的 executor 基线状态；即使还没有新的飞书请求进入 provider，控制面板也能看到执行器目录、全局默认 executor 和兼容的会话默认 executor，不再把缺失状态文件误解为辅助器异常。
-- “节点”页通过 `nodes.list` 读取本机 node snapshot。第一阶段固定展示 `local` runtime node 和可关闭的 `fake-remote` node，用于验证多节点控制面模型、capability inventory、heartbeat 和可管理状态；当前页面只读，不向远端 node 下发动作。
+- `nodes.list` 报告真实本机节点，区分本机快照、Bridge 进程和飞书连接，不创建模拟远端节点。
 - “专业 → 运行 → 系统蓝图”只用“正常 / 需要处理 / 未启用”展示用户入口、Bridge 收发、AI 执行、MCP/记忆/提醒辅助和最终回复链路；AI 执行节点按“Codex agent + 模型来源/自动切换链”口径解释当前状态，不再把本地 API 展示成独立兜底执行器。当前蓝图已重构为“主链路 / 辅助能力 / 处理面板”的两段式导航：上半部分负责快速定位节点状态与入口，下半部分集中承载主动作、跳转和不可用原因，仍复用 `runtime.invokeAction` 和现有页面跳转来检查状态、启动/重启服务、处理 MCP、刷新记忆或进入设置，避免普通用户先看到内部协议字段。
 - “记忆索引”页第一屏优先展示关系树，左侧按来源展示 v2 用户记忆、群聊记忆、长期记忆和索引引用；右侧展开对应内容、相关对象、提醒关系、冲突和来源文件。原始知识单元表、相关对象表、联系表、路径、权重和答案审查 warning 保留在默认收起的高级诊断里。
 - “记忆索引”页只保留知识/事实、会话/历史、Skill 元数据引用、关系、搜索、来源打开和表情包资产管理；知识单元行不再提供归档动作，Skill 索引固定不含正文。
@@ -2044,7 +2048,7 @@ HostBridge 命令协议：
 当前核心白名单命令分组：
 
 - 状态与服务：`state.refresh`、`panel.*`、`bridge.*`、`codex.*`、`localLlm.*`、`ollama.*`
-- 更新与开发同步：`live.openUpdateCenter` 仅本机安装版 WebView2，无参数；`live.sync` 是独立的开发同步入口。
+- 运行版更新：`live.openUpdateCenter` 仅本机主安装版 WebView2，无参数。
 - Workflow 和执行器：`workflow.listRuns`、`workflow.getRun`、`workflow.getEvents`、`workflow.retryRun`、`workflow.cancelActiveReply`、`workflow.desktopLink`、`workflow.desktopOpen`、`executor.list`、`executor.check`、`executor.setSessionDefault`。重试/补交与桌面 `workflow.inspectWorkspaceReview` 共用隔离自检的发行目录定位，目标 CLI 缺失时不跨版本回退；定位结果只表明调用的 CLI 来自哪个版本，不代表已识别 daemon 版本。
 - 节点：`nodes.list`
 - 权限：`permissions.list`、`permissions.upsert`、`permissions.remove`、`permissions.syncFromConfig`、`permissions.applyAndRestart`、`permissions.groups.get`、`permissions.groups.save`
@@ -2052,7 +2056,7 @@ HostBridge 命令协议：
 - 扩展：`extension.enable`、`extension.disable`、`extension.remove`、`extension.install`
 - 扩展导入：`extension.detectImport`、`extension.importFromFolder`
 - 在线扩展目录：`extension.catalog.list`、`extension.catalog.refresh`、`extension.remote.preview`、`extension.remote.install`、`extension.remote.remove`
-- 会话：`history.listSessions`、`history.getSessionDetail`、`history.recallBotMessage`、`history.openConversationViewer`
+- 会话：`history.listSessions`、`history.getSessionDetail`、`history.recallBotMessage`
 - 记忆：`memory.status`、`memory.search`、`memory.openSource`、`memory.reminders`、`memory.checkReminders`、`memory.testReminder`、`memory.restoreArchive`、`memory.optimizeStatus`、`memory.optimizePreview`、`memory.optimizeApply`、`memory.optimizeUndo`、`memory.optimizeDiscard`、`memory.optimizeSchedule`
 - 设置与路径：`settings.read`、`settings.save`、`settings.listReplyPresets`、`settings.applyReplyPreset`、`settings.summarizeReplyStyle`、`path.pickFolder`、`path.pickFile`、`path.openAny`
 - 共享设置快照的 `runtimeBackend` 对应 `CTI_RUNTIME`。旧客户端缺字段时保留原值；旧 `auto` 仍优先 Claude。未固定机器人在本机显式编辑列表或默认值时，设置页按默认执行器同步提交兼容引擎（Claude CLI 用 `claude`，其余用 `codex`），不是把其他执行器的任务交给 Codex。固定机器人的默认值由主面板维护。模型和语音单独保存不切换引擎。是否准备本地 API 还须核验已启用 Codex 及其模型来源。

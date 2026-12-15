@@ -5839,6 +5839,60 @@ describe('bridge-manager policy helpers', () => {
     assert.equal(calls[1].groupTextOnly, undefined);
   });
 
+  it('keeps only current bot guidance and allowed evidence in a group without tools', async () => {
+    const calls: StreamChatParams[] = [];
+    const reads: { query?: string; workingDirectory?: string }[] = [];
+    const store = createStatefulStore({ remote_bridge_enabled: 'true' });
+    const session = store.getSession.bind(store);
+    store.getSession = id => {
+      const current = session(id);
+      return current && { ...current, system_prompt: 'PRIVATE_SESSION_POLICY' };
+    };
+    initBridgeContext({
+      store,
+      feishuGroupLimits: chatId => chatId === 'oc_text' ? new Set(['tools']) : new Set(),
+      agentHome: { readPromptSections: async input => {
+        reads.push(input);
+        return [
+          { id: 'agent-home.identity', kind: 'identity', source: 'home', priority: 11, content: 'BOT_IDENTITY' },
+          { id: 'agent-home.safety-rules', kind: 'policy', source: 'home', priority: 12, content: 'BOT_SAFETY' },
+          { id: 'agent-home.tool-rules', kind: 'skills', source: 'home', priority: 13, content: 'PRIVATE_TOOLS' },
+          { id: 'agent-home.work-profile', kind: 'memory', source: 'home', priority: 14, content: 'PRIVATE_PROFILE', selectedForQuery: true },
+          { id: 'other-policy', kind: 'policy', source: 'home', priority: 15, content: 'PRIVATE_OTHER' },
+        ];
+      } },
+      feishuCloudDocuments: { resolveFeishuCloudLinks: async () => ({ status: 'resolved', systemPrompt: 'ADMITTED_CLOUD' }) },
+      llm: { streamChat: params => { calls.push(params); return createTextStream('一段文字说明。'); } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+    });
+    const adapter = createRunningAdapter('feishu', async () => ({ ok: true, messageId: 'om_out' }));
+    adapter.getAssistantIdentity = () => ({ displayName: '群内助理', platform: 'Feishu' });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const send = (text: string, chatId = 'oc_text') => _testOnly.handleMessage(adapter, {
+      ...createInboundMessage(text, 'ou_user', chatId, Date.now()), messageId: 'om_input_' + calls.length,
+      address: { channelType: 'feishu', chatType: 'group', chatId, userId: 'ou_user' },
+    });
+    await send('请解释云计算。');
+    await send('请总结 https://example.feishu.cn/docx/testdoc');
+    assert.equal(calls.length, 2);
+    for (const [index, params] of calls.entries()) {
+      assert.equal(reads[index].workingDirectory, undefined);
+      assert.equal(reads[index].query, undefined);
+      assert.equal(params.groupTextOnly, true);
+      assert.equal(params.workingDirectory, undefined);
+      assert.equal(params.selectedWorkProfile, undefined);
+      assert.deepEqual(params.conversationHistory, []);
+      assert.match(params.systemPrompt || '', /群内助理[\s\S]*BOT_IDENTITY[\s\S]*BOT_SAFETY/);
+      assert.doesNotMatch(JSON.stringify(params), /PRIVATE_|cti-bridge-control|Workspace plan/iu);
+    }
+    assert.doesNotMatch(calls[0].systemPrompt || '', /ADMITTED_CLOUD/);
+    assert.match(calls[1].systemPrompt || '', /ADMITTED_CLOUD/);
+    await send('请解释云计算。', 'oc_normal');
+    assert.ok(reads[2].workingDirectory);
+    assert.ok(calls[2].workspacePlan);
+    assert.match(calls[2].systemPrompt || '', /PRIVATE_TOOLS[\s\S]*PRIVATE_PROFILE[\s\S]*PRIVATE_SESSION_POLICY/);
+  });
+
   it('rechecks group ceilings after restoring choices, preparing evidence and resolving cloud links', async () => {
     const sent: OutboundMessage[] = [];
     let denied = false, model = 0, reads = 0;

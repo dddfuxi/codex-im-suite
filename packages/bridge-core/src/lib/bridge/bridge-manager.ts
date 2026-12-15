@@ -6894,7 +6894,8 @@ async function handleInboundMessage(
       storedUserText,
       historyLimit: standaloneAdvice ? 0 : fastPathOptions.historyLimit,
       memoryMode: providerMemoryMode,
-      priorityTurnContext: standaloneAdvice ? undefined : priorityTurnContext,
+      priorityTurnContext: standaloneAdvice ? undefined : groupAccess.tools ? priorityTurnContext
+        : [structuredTurnContextPrompt, inboundActorContextPrompt].filter(Boolean).join('\n\n'),
       assistantDisplayName: adapterIdentity?.displayName,
       extraSystemPrompt: standaloneAdvice ? standaloneAdviceIdentity(adapterIdentity?.displayName) : [
         // Sticker receive/annotation rules must stay at the retained prefix so
@@ -6933,6 +6934,7 @@ async function handleInboundMessage(
       memoryIntentHandled: memoryOnlyTurn,
       responseOnly: memoryOnlyTurn || standaloneAdvice || !groupAccess.tools,
       groupTextOnly: !groupAccess.tools,
+      groupDocumentEvidence: !groupAccess.tools && groupAccess.documents ? feishuCloudSystemPrompt : undefined,
       ownerProject: boundOwner,
       standaloneAdvice,
       memoryUserId: msg.address.userId,

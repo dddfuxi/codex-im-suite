@@ -899,9 +899,6 @@ export type PanelState = ControlPanelStateContract<{
     total: number;
     running: number;
     items: McpItem[];
-    selectedId?: string;
-    runtimeStatus: string;
-    details: string;
   };
   liveSync: LiveSyncState;
   settings: SettingsState;
@@ -956,7 +953,7 @@ const fallbackState: PanelState = {
     },
   },
   scheduledTasks: { available: false, error: '计划任务状态尚未加载', status: {}, items: [] },
-  mcp: { total: 0, running: 0, items: [], runtimeStatus: '', details: '' },
+  mcp: { total: 0, running: 0, items: [] },
   liveSync: { status: 'unavailable', lastSyncedAt: '', suiteCommit: '', liveCommit: '', summary: 'Live 同步状态不可用', canSync: false, detail: '' },
   settings: {
     defaultWorkDir: '',
@@ -1070,7 +1067,6 @@ const fallbackState: PanelState = {
 
 const themeStorageKey = 'codex-im-suite-control-panel-theme';
 const commandLabels: Record<string, string> = {
-  'live.sync': 'Live 同步',
   'live.openUpdateCenter': '打开更新中心',
   'history.recallBotMessage': '撤回消息',
   'scheduledTasks.pause': '暂停计划任务',
@@ -3424,7 +3420,6 @@ function SessionsPage({
       <div className="command-band">
         <CommandButton label="同步全部历史" command="history.syncAll" icon={<RefreshCw size={16} />} run={run} pending={pending} />
         <CommandButton label="刷新同步状态" command="history.status" icon={<ListChecks size={16} />} run={run} pending={pending} />
-        <CommandButton label="旧查看器" command="history.openConversationViewer" icon={<ExternalLink size={16} />} run={run} pending={pending} />
         <CommandButton label="打开记忆仓库" command="path.openMemoryRepo" icon={<FolderOpen size={16} />} run={run} pending={pending} />
       </div>
         <section className="panel">

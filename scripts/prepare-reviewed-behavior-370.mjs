@@ -14,7 +14,7 @@ const esbuild = createRequire(path.join(runtime, 'scripts/build.js'))('esbuild')
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const read = file => fs.readFileSync(path.join(root, file));
 const expectedSha256 = 'd12b78f5c2f7d9b394c99f155e4f29f84c5bd067cd6dba15f3606a44284dfa9e';
-const built = 'c4fb921e16ffaabdfbd9c1122bb5eea7d35842fd3ddf08a7183636e6ac3cea65';
+const built = 'a02a2720756cde8a4e150ec06542db3a89bc61c589109730f2d6c3df41ff6173';
 const baseline = fs.readFileSync(archiveInput(root, 'suite361/candidate/dist/daemon.mjs'), 'utf8');
 const dev = read('packages/bridge-runtime/dist/daemon.mjs').toString('utf8');
 if (hash(dev) !== built || hash(baseline) !== expectedSha256 || esbuild.version !== '0.25.12') {
@@ -23,7 +23,7 @@ if (hash(dev) !== built || hash(baseline) !== expectedSha256 || esbuild.version 
 const sources = [
   {
     "path": "packages/bridge-core/src/lib/bridge/agent-architecture.ts",
-    "sha256": "f550ffc7672e5ec46df672c7b365624f36522c4506606d32ae8a2d39e311a7f7"
+    "sha256": "30194a7a5ade64e1806ddc5e8f0a7794f788c9b91aa783eb65a0a48e3e98c5f2"
   },
   {
     "path": "packages/bridge-core/src/lib/bridge/application/standalone-advice.ts",
@@ -31,11 +31,11 @@ const sources = [
   },
   {
     "path": "packages/bridge-core/src/lib/bridge/bridge-manager.ts",
-    "sha256": "1dc49d85c7fee42fa0e90488f07d8501a814a0966b1f484828d14896396d4000"
+    "sha256": "6eeb4c4a016499ab281d9938560464b4b0fa9d7fd4d037c9b6ec03fd3fd071e6"
   },
   {
     "path": "packages/bridge-core/src/lib/bridge/conversation-engine.ts",
-    "sha256": "c4168a89feac51b05660a492a68deaad1c956b3b954b5c29603a30b1fd0a2353"
+    "sha256": "f528f025034e28082cc6ed03ab5b5aa36ebf09d5ee56359e18f7058a4d06df5d"
   },
   {
     "path": "packages/bridge-core/src/lib/bridge/host.ts",
@@ -81,27 +81,32 @@ for (const file of sources) if (hash(read(file.path)) !== file.sha256) throw new
 const regions = [
   ['behavior.project', 173369, 173372, 174578, 174612],
   ['behavior.policy', 173587, 173590, 174827, 174840],
-  ['memory.fleet', 178295, 178298, 178763, 178770, {path24: 'path18'}],
-  ['codex.advice', 182523, 182526, 183719, 183723, {style2: 'style'}],
-  ['codex.turn', 182540, 182543, 183737, 183742],
-  ['local.light', 238388, 238391, 189664, 189668, {identity5: 'identity2'}],
-  ['tools.dsh', 196588, 196596, 198227, 198239],
-  ['tools.direct', 196598, 196602, 198241, 198245],
-  ['tools.api', 196622, 196630, 198265, 198272],
-  ['tools.oss', 196683, 196688, 198325, 198329],
-  ['advice.identity', 174820, 174824, 212746, 212750, {name2: 'name'}],
-  ['conversation.home', 211839, 211842, 214349, 214353],
-  ['conversation.pass', 211939, 211942, 214450, 214454],
-  ['adapter.name', 221802, 221809, 223550, 223557, {identity5: 'identity2'}],
-  ['adapter.pass', 225686, 225689, 227436, 227440],
-  ['memory.budget', 230068, 230080, 233405, 233418],
-  ['claude.turn', 235162, 235167, 238307, 238313],
-  ['mavis.turn', 243387, 243393, 246034, 246041],
-  ['local.text', 254288, 254292, 255568, 255575],
-  ['home.read', 257214, 257217, 256938, 256948, {settings2: 'settings'}],
-  ['schedule.read', 257319, 257322, 257050, 257054],
-  ['schedule.pass', 257332, 257336, 257064, 257070],
-  ['home.chat', 257555, 257565, 257290, 257294],
+  ['group.policy', 173690, 173693, 174948, 174961],
+  ['memory.fleet', 178295, 178298, 178773, 178780, {path24: 'path18'}],
+  ['codex.advice', 182523, 182526, 183729, 183733, {style2: 'style'}],
+  ['codex.turn', 182540, 182543, 183747, 183752],
+  ['local.light', 238388, 238391, 189674, 189678, {identity5: 'identity2'}],
+  ['tools.dsh', 196588, 196596, 198237, 198249],
+  ['tools.direct', 196598, 196602, 198251, 198255],
+  ['tools.api', 196622, 196630, 198275, 198282],
+  ['tools.oss', 196683, 196688, 198335, 198339],
+  ['advice.identity', 174820, 174824, 212756, 212760, {name2: 'name'}],
+  ['group.history', 211771, 211775, 214291, 214296],
+  ['group.mode', 211789, 211794, 214310, 214315],
+  ['conversation.home', 211832, 211843, 214353, 214365, {binding2: 'binding'}],
+  ['group.prompt', 211894, 211898, 214416, 214442],
+  ['conversation.pass', 211939, 211946, 214483, 214491, {binding2: 'binding'}],
+  ['adapter.name', 221802, 221809, 223583, 223590, {identity5: 'identity2'}],
+  ['adapter.pass', 225685, 225689, 227468, 227473],
+  ['adapter.group', 225723, 225726, 227507, 227511],
+  ['memory.budget', 230068, 230080, 233439, 233452],
+  ['claude.turn', 235162, 235167, 238341, 238347],
+  ['mavis.turn', 243387, 243393, 246068, 246075],
+  ['local.text', 254288, 254292, 255602, 255609],
+  ['home.read', 257214, 257217, 256972, 256982, {settings2: 'settings'}],
+  ['schedule.read', 257319, 257322, 257084, 257088],
+  ['schedule.pass', 257332, 257336, 257098, 257104],
+  ['home.chat', 257555, 257565, 257324, 257328],
 ];
 const prior = baseline.split('\n'), compiled = dev.split('\n');
 const span = (lines, first, last) => lines.slice(first - 1, last).join('\n');
@@ -109,16 +114,17 @@ const changes = regions.map(([id, a, b, c, d, bindings = {}]) => {
   const before = span(prior, a, b);
   let after = span(compiled, c, d).replace(/\b[A-Za-z_$][\w$]*\b/gu, name =>
     Object.hasOwn(bindings, name) ? bindings[name] : name);
-  if (id === 'adapter.pass') after = after.replace(/^  /gmu, '');
+  if (id === 'adapter.pass' || id === 'adapter.group') after = after.replace(/^  /gmu, '');
   return { id, before, after };
 });
 const { code, review } = createReviewedDaemonCandidate({
   baseline, expectedSha256, changes, sources, toolchain: { esbuild: esbuild.version },
 });
-if (review.candidate !== '262521c0fad0d98b6ac232a7bcd3d9abe703cfb5cee37993aeeb76054503492b' ||
+if (review.candidate !== '01f81f9f4e6b6a772c513d65be968b9378a40e057c5e2732e10109bbf8e7c8af' ||
     JSON.stringify(review.relativeImports) !== '["./mcp-credential-maintenance-host.mjs"]') {
   throw new Error('Review bundle or companion: ' + review.candidate);
 }
-putArchive(root, 'suite370/candidate/dist/daemon.mjs', code);
-putArchive(root, 'suite370/daemon-review.json', JSON.stringify({ version: '3.7.0', built, ...review }, null, 2) + '\n');
+// Preserve the first reviewed 3.7.0 bundle and its decision record.
+putArchive(root, 'suite370-group/candidate/dist/daemon.mjs', code);
+putArchive(root, 'suite370-group/daemon-review.json', JSON.stringify({ version: '3.7.0', built, ...review }, null, 2) + '\n');
 console.log(JSON.stringify({ before: expectedSha256, after: review.candidate, changes: changes.length }));

@@ -36,7 +36,7 @@ internal sealed partial class MainForm
             _bridgeStatusPushPending = true;
             try
             {
-                _bridgeStatus.Text = snapshot.Text;
+                _bridgeStatus = snapshot.Text;
                 await PushWebStateAsync();
                 _lastBridgeStatusChangeKey = snapshot.ChangeKey;
             }

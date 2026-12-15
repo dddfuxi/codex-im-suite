@@ -48,7 +48,7 @@ import {
   shouldReplaceWithNoExecutionEvidenceText,
   type ExecutionRequirement,
 } from './execution-requirement.js';
-import { getAgentPolicyPromptLines, projectBotBehavior } from './agent-architecture.js';
+import { getAgentPolicyPromptLines, projectBotBehavior, renderBotBehavior } from './agent-architecture.js';
 import { standaloneAdviceReply } from './application/standalone-advice.js';
 import { ownerAccessBlocker } from './application/owner-development.js';
 import { createBridgeMemoryArtifactStore } from './memory-artifact-store.js';
@@ -159,6 +159,8 @@ export interface ConversationProcessOptions {
   responseOnly?: boolean;
   /** A current group/member ceiling requires a fresh, non-executable, text-only reply. */
   groupTextOnly?: boolean;
+  /** Only the group-authorized cloud reader's result, never the general channel prompt. */
+  groupDocumentEvidence?: string;
   standaloneAdvice?: boolean;
   memoryIntentHandled?: boolean;
   memoryUserId?: string;
@@ -860,7 +862,8 @@ export async function processMessage(
     }
 
     // Load conversation history for context
-    const historyLimit = typeof options?.historyLimit === 'number'
+    const groupTextOnly = options?.groupTextOnly === true;
+    const historyLimit = groupTextOnly ? 0 : typeof options?.historyLimit === 'number'
       ? Math.max(0, Math.floor(options.historyLimit))
       : DEFAULT_HISTORY_LIMIT;
     const recentMsgs = historyLimit > 0
@@ -894,9 +897,9 @@ export async function processMessage(
       messageKind: options?.messageKind,
       hasPreResolvedEvidence: options?.hasPreResolvedEvidence,
     });
-    const standaloneAdvice = options?.standaloneAdvice === true && options.responseOnly === true
+    const standaloneAdvice = !groupTextOnly && options?.standaloneAdvice === true && options.responseOnly === true
       && executionRequirement.kind === 'none' && !providerFiles?.length && !options.cloudDocumentEvidence;
-    const textOnly = standaloneAdvice || options?.groupTextOnly === true;
+    const textOnly = standaloneAdvice || groupTextOnly;
     // Only the native request may affect mounts; retrieved history and injected evidence never grant access.
     const workspaceText = options?.storedUserText || text;
     const ownerProject = options?.ownerProject;
@@ -931,15 +934,15 @@ export async function processMessage(
       return notifyBlocked(ownerAccessBlocker(ownerAccess));
     }
     const agentHomeSections = await loadAgentHomePromptSections({
-      query: workspaceText,
+      query: groupTextOnly ? undefined : workspaceText,
       sessionId,
       channelType: binding.channelType,
       chatId: binding.chatId,
       userId: options?.memoryUserId,
-      workingDirectory: workspacePlan.primaryWorkspace.path,
+      workingDirectory: groupTextOnly ? undefined : workspacePlan.primaryWorkspace.path,
     });
     const botBehavior = projectBotBehavior(agentHomeSections, options?.assistantDisplayName, textOnly || options?.responseOnly);
-    const shouldRetrieveMemory = shouldRetrieveMemoryForTurn(
+    const shouldRetrieveMemory = !groupTextOnly && shouldRetrieveMemoryForTurn(
       options?.memoryMode || 'auto',
       executionRequirement,
       options?.memoryPlan,
@@ -998,7 +1001,16 @@ export async function processMessage(
         }
       }
       const retryPrompt = attempt === 'no_evidence_retry' ? buildNoEvidenceRetryPrompt(executionRequirement) : '';
-      const composedPrompt = standaloneAdvice ? composePromptSections([
+      // Never reuse the ordinary channel/session prompt in a group without tools.
+      // It may describe a workspace even when the provider has no actual mounts.
+      const composedPrompt = groupTextOnly ? composePromptSections([
+        { id: 'bridge.group-text', kind: 'policy', source: 'agent-architecture', priority: 5,
+          content: getAgentPolicyPromptLines(['capability_router.group_text_only']).join('\n') },
+        { id: 'group.behavior', kind: 'identity', source: 'agent-home', priority: 10,
+          content: renderBotBehavior({ botBehavior }, '', true) },
+        { id: 'group.document', kind: 'memory', source: 'channel.cloud_document', priority: 20,
+          content: options?.cloudDocumentEvidence ? options.groupDocumentEvidence || '' : '' },
+      ]) : standaloneAdvice ? composePromptSections([
         { id: 'channel.extra', kind: 'identity', source: 'channel.extra_system_prompt', priority: 10, content: options?.extraSystemPrompt || '' },
         ...agentHomeSections.filter(section => section.kind === 'identity' || section.kind === 'policy'),
         { id: 'session.base', kind: 'base', source: 'session.system_prompt', priority: 40, content: session?.system_prompt || '' },
@@ -1047,7 +1059,7 @@ export async function processMessage(
         ? agentHomeSections.find(section => section.id === 'agent-home.work-profile'
           && section.kind === 'memory' && section.selectedForQuery && section.content.length <= 700)?.content
         : undefined,
-      workingDirectory: workspacePlan.primaryWorkspace.path,
+      workingDirectory: groupTextOnly ? undefined : workspacePlan.primaryWorkspace.path,
       additionalDirectories: textOnly ? [] : additionalDirectories,
       workspacePlan: textOnly ? undefined : workspacePlan,
       abortController,

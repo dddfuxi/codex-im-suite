@@ -52,7 +52,6 @@ internal sealed partial class MainForm : Form
     private readonly CancellationTokenSource _panelCommandLifetime = new();
     private const string MediaHostName = "control-panel-media.local";
     private const string OfficialControlPanelExeName = "CodexImSuiteControlPanel.exe";
-    private const string LegacyControlPanelExeName = "ClaudeToImControlPanel.exe";
     private const string ModelReplyStyleCommand = "settings.summarizeReplyStyle";
     private const string MemoryV2Schema = "codex-im-suite/memory/v2";
     private const uint CodePageGb2312 = 936;
@@ -84,7 +83,6 @@ internal sealed partial class MainForm : Form
     private readonly object _extensionInstallJobLock = new();
     private readonly Dictionary<string, ExtensionInstallJobState> _extensionInstallJobs = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _suiteRoot;
-    private readonly string _syncLiveSkillScript;
     private readonly string _localLlmStartScript;
     private readonly string _localLlmStopScript;
     private readonly string _localLlmHealthcheckScript;
@@ -109,23 +107,17 @@ internal sealed partial class MainForm : Form
     private readonly string _permissionsPath;
     private readonly PermissionSnapshotFile _permissionFile;
     private readonly object _permissionFileLock = new();
-    private FileSystemWatcher? _manifestWatcher;
     private readonly List<FileSystemWatcher> _manifestWatchers = [];
     private System.Windows.Forms.Timer? _manifestReloadTimer;
     private string _pendingManifestReloadReason = "初始化";
 
-    private readonly TextBox _memoryRepo = new();
-
-    private readonly TextBox _bridgeStatus = CreateStatusBox();
-    private readonly TextBox _codexStatus = CreateStatusBox();
-    private readonly TextBox _mcpStatus = CreateStatusBox();
-    private readonly TextBox _localLlmStatus = CreateStatusBox();
-    private readonly TextBox _buildStatus = CreateStatusBox();
-    private readonly ListBox _mcpList = new();
-    private readonly TextBox _mcpRuntimeStatus = new();
-    private readonly TextBox _mcpDetails = new();
-    private readonly TextBox _log = new();
-    private readonly TextBox _historySyncStatus = new();
+    // These are per-view values, not controls on an invisible second UI.
+    private string _memoryRepo = "";
+    private string _bridgeStatus = "";
+    private string _codexStatus = "";
+    private string _mcpStatus = "";
+    private string _localLlmStatus = "";
+    private string _buildStatus = "";
     private WebView2 _webView = new();
     private readonly Panel _webShell = new() { Dock = DockStyle.Fill, BackColor = Color.FromArgb(247, 248, 250) };
     private readonly Panel _webFallback = new();
@@ -184,7 +176,6 @@ internal sealed partial class MainForm : Form
         _extensionCatalogSeedPath = _catalogTarget is null ? "" : Path.Combine(_catalogTarget.ConfigRoot, "extension-catalog.json");
         _extensionCatalogDynamicCachePath = Path.Combine(_ctiHome, "runtime", "extension-catalog-dynamic-cache.json");
         _extensionLockPath = Path.Combine(_userExtensionRoot, "installed-lock.json");
-        _syncLiveSkillScript = string.IsNullOrWhiteSpace(_suiteRoot) ? "" : Path.Combine(_suiteRoot, "scripts", "sync-live-skill.ps1");
         var localLlmScriptRoot = string.IsNullOrWhiteSpace(_suiteRoot)
             ? Path.Combine(_skillDir, "scripts", "local-llm")
             : Path.Combine(_suiteRoot, "scripts", "local-llm");
@@ -221,15 +212,6 @@ internal sealed partial class MainForm : Form
         MinimumSize = new Size(760, 640);
         Font = new Font("Microsoft YaHei UI", 9F);
 
-        var legacyRoot = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(12), Visible = false };
-        legacyRoot.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        legacyRoot.RowStyles.Add(new RowStyle(SizeType.Absolute, 282));
-        legacyRoot.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        Controls.Add(legacyRoot);
-
-        legacyRoot.Controls.Add(BuildToolbarPanel(), 0, 0);
-        legacyRoot.Controls.Add(BuildStatusPanel(), 0, 1);
-        legacyRoot.Controls.Add(BuildWorkspacePanel(), 0, 2);
         Controls.Add(BuildWebShellPanel());
 
         Disposed += (_, _) => StopViewResources();
@@ -255,7 +237,6 @@ internal sealed partial class MainForm : Form
             return;
         }
         LoadManifests();
-        RenderMcpList();
         InitializeManifestWatcher();
         await StartControlApiAsync();
         await InitializeWebViewAsync();
@@ -876,7 +857,7 @@ internal sealed partial class MainForm : Form
     {
         if (command.StartsWith("botFleet.", StringComparison.Ordinal))
             return await ExecuteFleetAsync(command, payload, localWebView);
-        if (_fleet.IsChild && command is "live.sync" or "live.openUpdateCenter")
+        if (_fleet.IsChild && command == "live.openUpdateCenter")
             throw new InvalidOperationException("请在主面板管理套件更新。");
         switch (command)
         {
@@ -889,10 +870,10 @@ internal sealed partial class MainForm : Form
                     var services = new[]
                     {
                         CurrentBridgeService(),
-                        BuildServiceItem("codex", "Codex CLI", _codexStatus.Text),
-                        BuildServiceItem("localLlm", "本地模型 API", _localLlmStatus.Text),
-                        BuildServiceItem("mcp", "MCP 清单", _mcpStatus.Text),
-                        BuildServiceItem("version", "版本 / 扩展", _buildStatus.Text),
+                        BuildServiceItem("codex", "Codex CLI", _codexStatus),
+                        BuildServiceItem("localLlm", "本地模型 API", _localLlmStatus),
+                        BuildServiceItem("mcp", "MCP 清单", _mcpStatus),
+                        BuildServiceItem("version", "版本 / 扩展", _buildStatus),
                     };
                     return BuildNodeSnapshot(suite.Version, services, BuildMcpItems(), ReadExtensionStatus());
                 }
@@ -903,10 +884,6 @@ internal sealed partial class MainForm : Form
                     throw new InvalidOperationException("更新中心仅接受本机面板的无参数请求。");
                 await SuiteUpdateLauncher.LaunchAsync(true, AppContext.BaseDirectory, _skillDir, _ctiHome);
                 return "started";
-            case "live.sync":
-                if (SuiteUpdateLauncher.IsTarget(AppContext.BaseDirectory, _skillDir, _ctiHome))
-                    throw new InvalidOperationException("请使用更新中心安装已验证的版本。");
-                return await SyncLiveSkillAsync();
             case "bridge.start":
                 await RunDaemonAsync("start");
                 return "bridge start requested";
@@ -921,57 +898,45 @@ internal sealed partial class MainForm : Form
                 return "bridge logs loaded";
             case "bridge.status":
                 await CheckBridgeAsync();
-                return _bridgeStatus.Text;
+                return _bridgeStatus;
             case "codex.check":
                 await CheckCodexAsync();
-                return _codexStatus.Text;
+                return _codexStatus;
             case "codex.setRouterMode":
                 await SetRouterModeAsync(ReadPayloadString(payload, "mode", "hybrid"));
-                return _codexStatus.Text;
+                return _codexStatus;
             case "localLlm.start":
                 await StartLocalLlmAsync();
-                return _localLlmStatus.Text;
+                return _localLlmStatus;
             case "localLlm.stop":
                 await StopLocalLlmAsync();
-                return _localLlmStatus.Text;
+                return _localLlmStatus;
             case "localLlm.check":
                 await CheckLocalLlmAsync();
-                return _localLlmStatus.Text;
+                return _localLlmStatus;
             case "localLlm.probeTools":
                 return await RunLocalApiSettingsProbeAsync("tools", payload, requestCancellation);
             case "ollama.start":
                 await StartLocalLlmAsync();
-                return _localLlmStatus.Text;
+                return _localLlmStatus;
             case "ollama.stop":
                 await StopLocalLlmAsync();
-                return _localLlmStatus.Text;
+                return _localLlmStatus;
             case "ollama.check":
                 await CheckLocalLlmAsync();
-                return _localLlmStatus.Text;
+                return _localLlmStatus;
             case "mcp.list":
                 LoadManifests();
                 await UpdateMcpManifestStatesAsync();
-                RenderMcpList();
                 return BuildMcpItems();
             case "mcp.start":
-                SelectMcpById(ReadPayloadString(payload, "id", ""));
-                await StartSelectedMcpAsync();
-                return _mcpRuntimeStatus.Text;
             case "mcp.stop":
-                SelectMcpById(ReadPayloadString(payload, "id", ""));
-                await StopSelectedMcpAsync();
-                return _mcpRuntimeStatus.Text;
             case "mcp.check":
-                SelectMcpById(ReadPayloadString(payload, "id", ""));
-                await CheckSelectedMcpAsync();
-                return _mcpRuntimeStatus.Text;
+            case "mcp.openLocation":
+                return await InvokeMcpActionAsync(ResolveMcpTarget(_manifests, ReadPayloadString(payload, "id", "")), command[4..]);
             case "mcp.registerAll":
                 await RegisterAllMcpsAsync();
-                return _mcpStatus.Text;
-            case "mcp.openLocation":
-                SelectMcpById(ReadPayloadString(payload, "id", ""));
-                OpenSelectedMcpPath();
-                return "opened";
+                return _mcpStatus;
             case "settings.read":
                 return GetSettingsSnapshot();
             case "settings.save":
@@ -1017,7 +982,7 @@ internal sealed partial class MainForm : Form
                 return BuildKnowledgeIndexStatus();
             case AgentHomeDocuments.Preview:
             case AgentHomeDocuments.Open:
-                return AgentHomeDocuments.Execute(command, payload, localWebView, _fleet, GetDefaultMemoryRepoPath(), _memoryRepo.Text.Trim(), OpenPath);
+                return AgentHomeDocuments.Execute(command, payload, localWebView, _fleet, GetDefaultMemoryRepoPath(), _memoryRepo.Trim(), OpenPath);
             case "memory.search":
                 return SearchKnowledgeIndex(payload);
             case "memory.feishuStickers":
@@ -1115,9 +1080,6 @@ internal sealed partial class MainForm : Form
                 SyncPermissionSnapshotToConfig(LoadPermissionSnapshot(syncFromConfig: true));
                 await RestartBridgeAsync();
                 return PermissionView(LoadPermissionSnapshot(syncFromConfig: false));
-            case "history.openConversationViewer":
-                await ShowConversationViewerAsync();
-                return "opened";
             case "path.openConfig":
                 OpenPath(_configPath);
                 return "opened";
@@ -1125,7 +1087,7 @@ internal sealed partial class MainForm : Form
                 OpenPath(string.IsNullOrEmpty(_manifestDir) ? _userMcpManifestDir : _manifestDir);
                 return "opened";
             case "path.openMemoryRepo":
-                OpenPath(_memoryRepo.Text);
+                OpenPath(_memoryRepo);
                 return "opened";
             case "path.openAny":
                 OpenPath(ReadPayloadString(payload, "path", ""));
@@ -1172,7 +1134,7 @@ internal sealed partial class MainForm : Form
                     using var unityCancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token);
                     return await CheckAIBridgeUnitAsync(payload, unityCancellation.Token);
                 }
-                return await InvokeRuntimeUnitActionAsync(payload);
+                return await InvokeRuntimeUnitActionAsync(payload, requestCancellation);
             case "skill.registry.snapshot":
                 return await RunSkillLifecycleCommandAsync("snapshot", payload, includePanelActor: false);
             case "skill.catalog.search":
@@ -1344,10 +1306,10 @@ internal sealed partial class MainForm : Form
         var services = new[]
         {
             CurrentBridgeService(),
-            BuildServiceItem("codex", "Codex CLI", _codexStatus.Text),
-            BuildServiceItem("localLlm", "本地模型 API", _localLlmStatus.Text),
-            BuildServiceItem("mcp", "MCP 清单", _mcpStatus.Text),
-            BuildServiceItem("version", "版本 / 扩展", _buildStatus.Text),
+            BuildServiceItem("codex", "Codex CLI", _codexStatus),
+            BuildServiceItem("localLlm", "本地模型 API", _localLlmStatus),
+            BuildServiceItem("mcp", "MCP 清单", _mcpStatus),
+            BuildServiceItem("version", "版本 / 扩展", _buildStatus),
         };
         return new ControlPanelStateContract(
             Schema: ControlApiContracts.PanelStateSchema,
@@ -1379,9 +1341,6 @@ internal sealed partial class MainForm : Form
                 total = mcpItems.Length,
                 running = mcpItems.Count(item => item.IsRunning),
                 items = mcpItems,
-                selectedId = (_mcpList.SelectedItem as McpManifest)?.Id,
-                runtimeStatus = _mcpRuntimeStatus.Text,
-                details = _mcpDetails.Text,
             },
             LiveSync: BuildLiveSyncStatus(commit),
             Settings: GetSettingsSnapshot(),
@@ -1401,7 +1360,7 @@ internal sealed partial class MainForm : Form
             {
                 config = _configPath,
                 manifestDir = _manifestDir,
-                memoryRepo = _memoryRepo.Text,
+                memoryRepo = _memoryRepo,
                 logs = Path.Combine(_ctiHome, "logs"),
             },
             Activities: _activities.TakeLast(220).ToArray(),
@@ -1419,176 +1378,8 @@ internal sealed partial class MainForm : Form
             return new WebLiveSyncStatus("unavailable", "", suiteCommit, "", "由主面板统一更新", false, "请在主面板打开更新中心。");
         if (SuiteUpdateLauncher.IsTarget(AppContext.BaseDirectory, _skillDir, _ctiHome))
             return SuiteUpdateLauncher.GetSummary(suiteCommit);
-        var canSync = !string.IsNullOrWhiteSpace(_suiteRoot) && File.Exists(_syncLiveSkillScript);
-        var legacyPanelPath = Path.Combine(_skillDir, "dist", "control-panel", LegacyControlPanelExeName);
-        var legacyEntryPresent = File.Exists(legacyPanelPath);
-        if (string.IsNullOrWhiteSpace(_suiteRoot) || !Directory.Exists(_suiteRoot) || string.IsNullOrWhiteSpace(_skillDir))
-        {
-            return new WebLiveSyncStatus("unavailable", "", suiteCommit, "", "Live 同步状态不可用", canSync, "未找到开发版 suiteRoot 或 live skill 路径。");
-        }
-
-        var fingerprintPath = Path.Combine(_skillDir, ".suite-release.json");
-        if (!File.Exists(fingerprintPath))
-        {
-            return new WebLiveSyncStatus("missing", "", suiteCommit, "", "Live 未记录同步时间", canSync, fingerprintPath, legacyEntryPresent, legacyPanelPath);
-        }
-
-        try
-        {
-            using var stream = new FileStream(fingerprintPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var doc = JsonDocument.Parse(stream);
-            var root = doc.RootElement;
-            var lastSyncedAt = ReadJsonString(root, "generatedAt");
-            var liveCommit = "";
-            if (root.TryGetProperty("suite", out var suiteElement))
-            {
-                liveCommit = ReadJsonString(suiteElement, "commit");
-            }
-            if (string.IsNullOrWhiteSpace(lastSyncedAt))
-            {
-                return new WebLiveSyncStatus("missing", "", suiteCommit, liveCommit, "Live 未记录同步时间", canSync, fingerprintPath, legacyEntryPresent, legacyPanelPath);
-            }
-
-            var reasons = new List<string>();
-            if (string.IsNullOrWhiteSpace(liveCommit))
-            {
-                reasons.Add("live commit 缺失");
-            }
-            else if (!string.IsNullOrWhiteSpace(suiteCommit)
-                && !string.Equals(suiteCommit, liveCommit, StringComparison.OrdinalIgnoreCase))
-            {
-                reasons.Add($"commit {liveCommit} != {suiteCommit}");
-            }
-            HasLiveRuntimeMismatch(reasons);
-            var bridgeMismatch = reasons.Count > 0;
-            var panelMismatch = HasLivePanelMismatch(reasons);
-            var receipt = ControlPanelDeploymentReceipt.Inspect(
-                Path.Combine(_suiteRoot, "release", "artifacts", "control-panel"),
-                Path.Combine(_skillDir, "dist", "control-panel"));
-            if (!string.IsNullOrWhiteSpace(receipt.Error))
-            {
-                reasons.Add(receipt.Error);
-            }
-            var syncStatus = ControlPanelDeploymentReceipt.ResolveStatus(panelMismatch, bridgeMismatch, receipt);
-            if (syncStatus is "outdated" or "error")
-            {
-                var summary = syncStatus == "error" ? "面板部署校验失败"
-                    : string.IsNullOrWhiteSpace(lastSyncedAt)
-                    ? "Live 落后 · 未记录同步时间"
-                    : $"Live 落后 · 上次同步 {FormatSyncTime(lastSyncedAt)}";
-                return new WebLiveSyncStatus(syncStatus, lastSyncedAt, suiteCommit, liveCommit, summary, canSync, string.Join("；", reasons.Take(6)), legacyEntryPresent, legacyPanelPath);
-            }
-
-            if (syncStatus == "diverged")
-            {
-                var detail = string.Join("；", reasons.Take(6));
-                detail += $"；Bridge 全量同步 {FormatSyncTime(lastSyncedAt)}";
-                if (!string.IsNullOrWhiteSpace(receipt.GeneratedAt))
-                    detail = string.IsNullOrWhiteSpace(detail) ? $"控制面板部署 {FormatSyncTime(receipt.GeneratedAt)}" : $"{detail}；控制面板部署 {FormatSyncTime(receipt.GeneratedAt)}";
-                var summary = "面板已更新 · Bridge 与开发版不同";
-                return new WebLiveSyncStatus("diverged", lastSyncedAt, suiteCommit, liveCommit, summary, canSync, detail, legacyEntryPresent, legacyPanelPath);
-            }
-
-            var currentSummary = string.IsNullOrWhiteSpace(lastSyncedAt)
-                ? "Live 已同步"
-                : $"Live 已同步 · 上次同步 {FormatSyncTime(lastSyncedAt)}";
-            return new WebLiveSyncStatus("current", lastSyncedAt, suiteCommit, liveCommit, currentSummary, canSync, "", legacyEntryPresent, legacyPanelPath);
-        }
-        catch (Exception ex)
-        {
-            return new WebLiveSyncStatus("error", "", suiteCommit, "", $"Live 状态读取失败：{TrimForStatus(ex.Message, 80)}", canSync, ex.Message);
-        }
-    }
-
-    private bool HasLiveRuntimeMismatch(List<string> reasons)
-    {
-        var liveCoreDir = ResolveLiveCoreDir();
-        CompareFileHash("runtime src", Path.Combine(_suiteRoot, "packages", "bridge-runtime", "src", "main.ts"), Path.Combine(_skillDir, "src", "main.ts"), reasons);
-        CompareFileHash("core bridge", Path.Combine(_suiteRoot, "packages", "bridge-core", "src", "lib", "bridge", "bridge-manager.ts"), Path.Combine(liveCoreDir, "src", "lib", "bridge", "bridge-manager.ts"), reasons);
-        return reasons.Any(reason => reason.StartsWith("runtime src", StringComparison.OrdinalIgnoreCase) || reason.StartsWith("core bridge", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private bool HasLivePanelMismatch(List<string> reasons)
-    {
-        CompareFileHash("panel exe", Path.Combine(_suiteRoot, "release", "artifacts", "control-panel", OfficialControlPanelExeName), Path.Combine(_skillDir, "dist", "control-panel", OfficialControlPanelExeName), reasons);
-        CompareDirectoryHash("panel wwwroot", Path.Combine(_suiteRoot, "release", "artifacts", "control-panel", "wwwroot"), Path.Combine(_skillDir, "dist", "control-panel", "wwwroot"), reasons);
-        return reasons.Any(reason => reason.StartsWith("panel ", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private string ResolveLiveCoreDir()
-    {
-        var parent = Directory.GetParent(_skillDir)?.FullName;
-        return string.IsNullOrWhiteSpace(parent) ? "" : Path.Combine(parent, "claude-to-im-core");
-    }
-
-    private static void CompareFileHash(string label, string suitePath, string livePath, List<string> reasons)
-    {
-        if (!File.Exists(suitePath))
-        {
-            reasons.Add($"{label} 开发版缺失");
-            return;
-        }
-        if (!File.Exists(livePath))
-        {
-            reasons.Add($"{label} live 缺失");
-            return;
-        }
-        var suiteHash = ComputeFileSha256(suitePath);
-        var liveHash = ComputeFileSha256(livePath);
-        if (!string.Equals(suiteHash, liveHash, StringComparison.OrdinalIgnoreCase))
-        {
-            reasons.Add($"{label} hash 不一致");
-        }
-    }
-
-    private static void CompareDirectoryHash(string label, string suiteDir, string liveDir, List<string> reasons)
-    {
-        if (!Directory.Exists(suiteDir))
-        {
-            reasons.Add($"{label} 开发版缺失");
-            return;
-        }
-        if (!Directory.Exists(liveDir))
-        {
-            reasons.Add($"{label} live 缺失");
-            return;
-        }
-        var suiteHash = ComputeDirectorySha256(suiteDir);
-        var liveHash = ComputeDirectorySha256(liveDir);
-        if (!string.Equals(suiteHash, liveHash, StringComparison.OrdinalIgnoreCase))
-        {
-            reasons.Add($"{label} hash 不一致");
-        }
-    }
-
-    private static string ComputeFileSha256(string path)
-    {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
-    }
-
-    private static string ComputeDirectorySha256(string root)
-    {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
-        {
-            var relative = Path.GetRelativePath(root, file).Replace('\\', '/').ToLowerInvariant();
-            var nameBytes = Encoding.UTF8.GetBytes(relative);
-            hash.AppendData(nameBytes);
-            hash.AppendData(new byte[] { 0 });
-            hash.AppendData(File.ReadAllBytes(file));
-            hash.AppendData(new byte[] { 0 });
-        }
-        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
-    }
-
-    private static string FormatSyncTime(string value)
-    {
-        if (DateTimeOffset.TryParse(value, out var parsed))
-        {
-            return parsed.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
-        }
-        return value;
+        return new WebLiveSyncStatus("unavailable", "", suiteCommit, "", "未使用受管安装版", false,
+            "当前面板不提供源码同步。请在安装版主机器人打开更新中心。");
     }
 
     private WebServiceItem CurrentBridgeService()
@@ -1777,24 +1568,14 @@ internal sealed partial class MainForm : Form
         return "deleted";
     }
 
-    private bool SelectMcpById(string id)
+    // A command must never inherit the last selected tool, even if its ID
+    // was removed by the manifest watcher while the page was open.
+    internal static McpManifest ResolveMcpTarget(IEnumerable<McpManifest> manifests, string id)
     {
-        if (string.IsNullOrWhiteSpace(id)) return false;
-        for (var i = 0; i < _mcpList.Items.Count; i++)
-        {
-            if (_mcpList.Items[i] is McpManifest manifest && string.Equals(manifest.Id, id, StringComparison.OrdinalIgnoreCase))
-            {
-                _mcpList.SelectedIndex = i;
-                return true;
-            }
-        }
-        return false;
+        if (string.IsNullOrWhiteSpace(id)) throw new InvalidOperationException("未指定 MCP 清单。");
+        var matches = manifests.Where(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : throw new InvalidOperationException("MCP 清单不存在或名称有冲突，请刷新。");
     }
-
-    private McpManifest? FindMcpManifestById(string id)
-        => string.IsNullOrWhiteSpace(id)
-            ? null
-            : _manifests.FirstOrDefault(manifest => string.Equals(manifest.Id, id, StringComparison.OrdinalIgnoreCase));
 
     private static string ReadPayloadString(JsonElement payload, string name, string fallback)
     {
@@ -2789,37 +2570,39 @@ internal sealed partial class MainForm : Form
             throw new InvalidOperationException("未找到对应的回复风格预设。");
         }
 
-        var current = GetSettingsSnapshot();
-        SaveSettingsFromDialog(current with { ReplyStyleHint = value });
+        var current = _fleet.Read(_fleet.CurrentId);
+        SetUniqueEnv(current.Lines, "CTI_REPLY_STYLE_HINT", value);
+        _fleet.SaveCurrent(current);
+        LoadConfig();
         return new { name, value, settings = GetSettingsSnapshot() };
     }
 
     private string GetKnowledgeIndexPath()
-        => Path.Combine(_memoryRepo.Text.Trim(), ".cti-index", "knowledge.json");
+        => Path.Combine(_memoryRepo.Trim(), ".cti-index", "knowledge.json");
 
     private string GetKnowledgeStatusPath()
-        => Path.Combine(_memoryRepo.Text.Trim(), ".cti-index", "status.json");
+        => Path.Combine(_memoryRepo.Trim(), ".cti-index", "status.json");
 
     private string GetMemoryGraphIndexPath()
-        => Path.Combine(_memoryRepo.Text.Trim(), ".cti-index", "memory-graph.json");
+        => Path.Combine(_memoryRepo.Trim(), ".cti-index", "memory-graph.json");
 
     private string GetAnswerReviewAuditPath()
         => Path.Combine(_dataDir, "answer-review-audit.json");
 
     private string GetTodoReminderIndexPath()
-        => Path.Combine(_memoryRepo.Text.Trim(), ".cti-index", "reminders.json");
+        => Path.Combine(_memoryRepo.Trim(), ".cti-index", "reminders.json");
 
     private string GetTodoReminderStatePath()
-        => Path.Combine(_memoryRepo.Text.Trim(), ".cti-index", "reminder-state.json");
+        => Path.Combine(_memoryRepo.Trim(), ".cti-index", "reminder-state.json");
 
     private string GetMemoryOptimizerStatePath()
-        => Path.Combine(_memoryRepo.Text.Trim(), ".cti-index", "memory-optimizer-state.json");
+        => Path.Combine(_memoryRepo.Trim(), ".cti-index", "memory-optimizer-state.json");
 
     private string GetMemoryOptimizationDraftsDir()
-        => Path.Combine(_memoryRepo.Text.Trim(), ".cti-index", "memory-optimization-drafts");
+        => Path.Combine(_memoryRepo.Trim(), ".cti-index", "memory-optimization-drafts");
 
     private string GetKnowledgeArchiveRoot()
-        => Path.Combine(_memoryRepo.Text.Trim(), "archive", "knowledge-units");
+        => Path.Combine(_memoryRepo.Trim(), "archive", "knowledge-units");
 
     private static string MemoryPartitionSegment(string value)
     {
@@ -2878,10 +2661,10 @@ internal sealed partial class MainForm : Form
         => MemorySourceLayoutClassifier.Classify(root, sourcePath, metadata).SourceGroup;
 
     private bool IsIndexableMemorySourceFile(string filePath)
-        => !string.IsNullOrWhiteSpace(ClassifyMemoryV2SourceGroup(_memoryRepo.Text.Trim(), filePath, ReadMarkdownMetadataFile(filePath)));
+        => !string.IsNullOrWhiteSpace(ClassifyMemoryV2SourceGroup(_memoryRepo.Trim(), filePath, ReadMarkdownMetadataFile(filePath)));
 
     private bool IsIndexableMemorySourceItem(string sourcePath, JsonElement source)
-        => !string.IsNullOrWhiteSpace(ClassifyMemoryV2SourceGroup(_memoryRepo.Text.Trim(), sourcePath, ReadSourceMetadata(source)));
+        => !string.IsNullOrWhiteSpace(ClassifyMemoryV2SourceGroup(_memoryRepo.Trim(), sourcePath, ReadSourceMetadata(source)));
 
     private sealed class SourceCoverageAccumulator
     {
@@ -2927,7 +2710,7 @@ internal sealed partial class MainForm : Form
     private string ClassifyMemorySourceGroup(string sourcePath)
     {
         if (string.IsNullOrWhiteSpace(sourcePath)) return "other";
-        var root = Path.GetFullPath(_memoryRepo.Text.Trim());
+        var root = Path.GetFullPath(_memoryRepo.Trim());
         var fullPath = string.IsNullOrWhiteSpace(sourcePath) ? sourcePath : Path.GetFullPath(sourcePath);
         var metadata = ReadMarkdownMetadataFile(fullPath);
         var memoryGroup = ClassifyMemoryV2SourceGroup(root, fullPath, metadata);
@@ -2989,7 +2772,7 @@ internal sealed partial class MainForm : Form
 
     private object BuildKnowledgeIndexStatus()
     {
-        var root = _memoryRepo.Text.Trim();
+        var root = _memoryRepo.Trim();
         var indexPath = GetKnowledgeIndexPath();
         var statusPath = GetKnowledgeStatusPath();
         var markdownCount = EnumerateKnowledgeMarkdownFiles(root).Take(2001).Count();
@@ -3158,7 +2941,7 @@ internal sealed partial class MainForm : Form
 
     private object BuildMemoryOptimizationStatusSnapshot()
     {
-        var root = _memoryRepo.Text.Trim();
+        var root = _memoryRepo.Trim();
         var statePath = GetMemoryOptimizerStatePath();
         var draftsDir = GetMemoryOptimizationDraftsDir();
         var state = ReadJsonObjectFile(statePath);
@@ -3212,7 +2995,7 @@ internal sealed partial class MainForm : Form
         {
             var sourcePath = sourcePathElement.GetString() ?? "";
             if (string.IsNullOrWhiteSpace(sourcePath)) return false;
-            var group = ClassifyMemoryV2SourceGroup(_memoryRepo.Text.Trim(), sourcePath, ReadMarkdownMetadataFile(sourcePath));
+            var group = ClassifyMemoryV2SourceGroup(_memoryRepo.Trim(), sourcePath, ReadMarkdownMetadataFile(sourcePath));
             if (string.IsNullOrWhiteSpace(group)) return false;
             seen = true;
         }
@@ -3500,7 +3283,7 @@ internal sealed partial class MainForm : Form
             ? sourceElement
             : default;
         var sourcePath = source.ValueKind == JsonValueKind.Object ? ReadJsonString(source, "path") : "";
-        var root = _memoryRepo.Text.Trim();
+        var root = _memoryRepo.Trim();
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
             throw new InvalidOperationException("知识单元源文件不存在。");
@@ -3583,7 +3366,7 @@ internal sealed partial class MainForm : Form
 
     private object BuildTodoReminderSnapshot()
     {
-        var root = _memoryRepo.Text.Trim();
+        var root = _memoryRepo.Trim();
         var indexPath = GetTodoReminderIndexPath();
         var statePath = GetTodoReminderStatePath();
         var pushEnabled = string.Equals(GetConfig("CTI_TODO_PUSH_ENABLED", "false"), "true", StringComparison.OrdinalIgnoreCase);
@@ -3886,7 +3669,7 @@ internal sealed partial class MainForm : Form
 
     private async Task<object> RunMemoryOptimizerCliAsync(string command, JsonElement payload)
     {
-        var root = _memoryRepo.Text.Trim();
+        var root = _memoryRepo.Trim();
         if (string.IsNullOrWhiteSpace(root))
         {
             throw new InvalidOperationException("记忆仓库路径为空。");
@@ -4054,7 +3837,7 @@ internal sealed partial class MainForm : Form
             ? sourceElement
             : default;
         var sourcePath = source.ValueKind == JsonValueKind.Object ? ReadJsonString(source, "path") : "";
-        var root = _memoryRepo.Text.Trim();
+        var root = _memoryRepo.Trim();
         if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
         {
             completionError = "源文件不存在。";
@@ -4265,7 +4048,7 @@ internal sealed partial class MainForm : Form
             };
             if (updatePlan is not null)
             {
-                actions.Add(new RuntimeActionContract("update", "更新", updatePlan.CanUpdate, updatePlan.Reason ?? ""));
+                actions.Add(new RuntimeActionContract("update", "检查并更新", updatePlan.CanUpdate, updatePlan.Reason));
             }
             actions.Add(new RuntimeActionContract("register", "注册", !credentialManaged, credentialOnlyReason));
             if (string.Equals(manifest.Id, "unityMCP", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(manifest.ManifestPath))
@@ -4302,7 +4085,7 @@ internal sealed partial class MainForm : Form
             };
             if (updatePlan is not null)
             {
-                actions.Add(new RuntimeActionContract("update", "更新", updatePlan.CanUpdate, updatePlan.Reason ?? ""));
+                actions.Add(new RuntimeActionContract("update", "检查并更新", updatePlan.CanUpdate, updatePlan.Reason));
             }
             actions.Add(new RuntimeActionContract("remove", "移除记录", item.CanRemove));
             actions.Add(new RuntimeActionContract("openManifest", "Manifest", true));
@@ -6005,7 +5788,7 @@ exit $LASTEXITCODE
     private static string EscapePowerShellSingleQuoted(string value)
         => value.Replace("'", "''");
 
-    private async Task<object?> InvokeRuntimeUnitActionAsync(JsonElement payload)
+    private async Task<object?> InvokeRuntimeUnitActionAsync(JsonElement payload, CancellationToken requestCancellation)
     {
         var unitId = ReadPayloadString(payload, "unitId", "");
         var action = ReadPayloadString(payload, "action", "");
@@ -6020,19 +5803,18 @@ exit $LASTEXITCODE
             {
                 case "status":
                     await CheckBridgeAsync();
-                    return _bridgeStatus.Text;
+                    return _bridgeStatus;
                 case "logs":
-                    await RunDaemonAsync("logs 120");
-                    return _log.Text;
+                    return await RunDaemonAsync("logs 120");
                 case "start":
                     await RunDaemonAsync("start");
-                    return _bridgeStatus.Text;
+                    return _bridgeStatus;
                 case "stop":
                     await RunDaemonAsync("stop");
-                    return _bridgeStatus.Text;
+                    return _bridgeStatus;
                 case "restart":
                     await RestartBridgeAsync();
-                    return _bridgeStatus.Text;
+                    return _bridgeStatus;
                 case "openLocation":
                     OpenPath(_skillDir);
                     return "opened";
@@ -6046,17 +5828,14 @@ exit $LASTEXITCODE
             {
                 case "check":
                     await CheckCodexAsync();
-                    return _codexStatus.Text;
+                    return _codexStatus;
                 case "update":
                     if (manifest?.Update is null)
                     {
                         throw new InvalidOperationException("Codex CLI 未声明更新策略。");
                     }
                     var codexPlan = ResolveRuntimeUpdatePlan(manifest) ?? throw new InvalidOperationException("Codex CLI 当前不可自动更新。");
-                    if (!codexPlan.CanUpdate) throw new InvalidOperationException(codexPlan.Reason);
-                    _codexStatus.Text = "正在更新 Codex CLI...";
-                    await RunUpdatePlanAsync(codexPlan);
-                    return _codexStatus.Text;
+                    return await RunUpdatePlanAsync(codexPlan, requestCancellation);
                 case "openLocation":
                     OpenPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm"));
                     return "opened";
@@ -6075,9 +5854,7 @@ exit $LASTEXITCODE
                     return await BuildManagedToolCheckDetailAsync(managedManifest);
                 case "update":
                     var managedPlan = ResolveRuntimeUpdatePlan(managedManifest) ?? throw new InvalidOperationException($"{managedManifest.DisplayName} 当前不可自动更新。");
-                    if (!managedPlan.CanUpdate) throw new InvalidOperationException(managedPlan.Reason);
-                    await RunUpdatePlanAsync(managedPlan);
-                    return await BuildManagedToolCheckDetailAsync(managedManifest);
+                    return await RunUpdatePlanAsync(managedPlan, requestCancellation);
                 case "openLocation":
                     OpenPath(ExpandManifestValue(string.IsNullOrWhiteSpace(managedManifest.Cwd) ? managedManifest.Source : managedManifest.Cwd));
                     return "opened";
@@ -6090,13 +5867,13 @@ exit $LASTEXITCODE
             {
                 case "check":
                     await CheckLocalLlmAsync();
-                    return _localLlmStatus.Text;
+                    return _localLlmStatus;
                 case "start":
                     await StartLocalLlmAsync();
-                    return _localLlmStatus.Text;
+                    return _localLlmStatus;
                 case "stop":
                     await StopLocalLlmAsync();
-                    return _localLlmStatus.Text;
+                    return _localLlmStatus;
                 case "openLocation":
                     OpenPath(Path.GetDirectoryName(_localLlmStartScript) ?? "");
                     return "opened";
@@ -6106,20 +5883,14 @@ exit $LASTEXITCODE
         if (unitId.StartsWith("mcp.", StringComparison.OrdinalIgnoreCase))
         {
             var id = unitId["mcp.".Length..];
-            var manifest = FindMcpManifestById(id)
-                ?? throw new InvalidOperationException($"未找到 MCP 清单：{id}");
-            SelectMcpById(id);
+            var manifest = ResolveMcpTarget(_manifests, id);
             switch (action)
             {
                 case "check":
-                    await CheckMcpAsync(manifest, appendLog: true);
-                    return _mcpRuntimeStatus.Text;
                 case "start":
-                    await StartMcpAsync(manifest);
-                    return _mcpRuntimeStatus.Text;
                 case "stop":
-                    await StopMcpAsync(manifest);
-                    return _mcpRuntimeStatus.Text;
+                case "openLocation":
+                    return await InvokeMcpActionAsync(manifest, action);
                 case "disable" when string.Equals(id, "unityMCP", StringComparison.OrdinalIgnoreCase):
                     if (string.IsNullOrWhiteSpace(manifest.ManifestPath)) throw new InvalidOperationException("Unity MCP 清单不可写。");
                     await SetExtensionEnabledAsync(manifest.ManifestPath, false);
@@ -6132,10 +5903,7 @@ exit $LASTEXITCODE
                 case "register":
                     if (manifest.RuntimeManagedCredential) throw new InvalidOperationException("该 MCP 由 Bridge Agent 按需调用，无需全局注册。");
                     await RegisterAllMcpsAsync();
-                    return _mcpStatus.Text;
-                case "openLocation":
-                    OpenMcpPath(manifest);
-                    return "opened";
+                    return _mcpStatus;
                 case "install":
                     if (string.IsNullOrWhiteSpace(manifest.ManifestPath))
                     {
@@ -6149,9 +5917,7 @@ exit $LASTEXITCODE
                         ResolveManifestDirectory(manifest.Cwd, manifest),
                         FormatManifestSource(manifest.Source, manifest))
                         ?? throw new InvalidOperationException("当前 MCP 未声明更新策略。");
-                    if (!mcpPlan.CanUpdate) throw new InvalidOperationException(mcpPlan.Reason);
-                    await RunUpdatePlanAsync(mcpPlan);
-                    return "updated";
+                    return await RunUpdatePlanAsync(mcpPlan, requestCancellation);
             }
         }
 
@@ -6193,9 +5959,7 @@ exit $LASTEXITCODE
                             : "",
                         BuildExtensionItems().FirstOrDefault(candidate => string.Equals(candidate.ManifestPath, manifestPath, StringComparison.OrdinalIgnoreCase))?.Source ?? "")
                         ?? throw new InvalidOperationException("当前扩展未声明更新策略。");
-                    if (!updatePlan.CanUpdate) throw new InvalidOperationException(updatePlan.Reason);
-                    await RunUpdatePlanAsync(updatePlan);
-                    return "updated";
+                    return await RunUpdatePlanAsync(updatePlan, requestCancellation);
                 case "openManifest":
                     OpenPath(manifestPath);
                     return "opened";
@@ -6284,14 +6048,7 @@ exit $LASTEXITCODE
     private static string? GetOfficialControlPanelPath()
     {
         var officialPath = Path.Combine(AppContext.BaseDirectory, OfficialControlPanelExeName);
-        if (File.Exists(officialPath)) return officialPath;
-        var processPath = Environment.ProcessPath;
-        if (!string.IsNullOrWhiteSpace(processPath)
-            && string.Equals(Path.GetFileName(processPath), LegacyControlPanelExeName, StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-        return processPath;
+        return File.Exists(officialPath) ? officialPath : null;
     }
 
     private async Task SetExtensionEnabledAsync(string manifestPath, bool enabled)
@@ -6473,223 +6230,6 @@ exit $LASTEXITCODE
         PostWebMessage(new { type = "activity", level = record.Level, title = record.Title, message = record.Message, timestamp = record.Timestamp });
     }
 
-    private Control BuildStatusPanel()
-    {
-        var group = new GroupBox { Text = "服务总览", Dock = DockStyle.Fill };
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, Padding = new Padding(8) };
-        for (var i = 0; i < 5; i++) layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20F));
-        group.Controls.Add(layout);
-        AddStatusCard(layout, "飞书桥接", _bridgeStatus, 0,
-            CreateCardButton("启动", async () => await RunDaemonAsync("start")),
-            CreateCardButton("停止", async () => await RunDaemonAsync("stop")),
-            CreateCardButton("重启", async () => await RestartBridgeAsync()),
-            CreateCardButton("日志", async () => await RunDaemonAsync("logs 120")));
-        AddStatusCard(layout, "Codex CLI", _codexStatus, 1,
-            CreateCardButton("检查", async () => await CheckCodexAsync()),
-            CreateCardButton("更新", async () => await InvokeRuntimeUnitActionAsync("service.codex", "update")),
-            CreateCardButton("混合模式", async () => await SetRouterModeAsync("hybrid")),
-            CreateCardButton("仅本地", async () => await SetRouterModeAsync("local_only")),
-            CreateCardButton("仅 Codex", async () => await SetRouterModeAsync("codex_only")),
-            CreateCardButton("路由摘要", ShowLocalRouterSummary));
-        AddStatusCard(layout, "MCP 清单", _mcpStatus, 2,
-            CreateCardButton("注册全部", async () => await RegisterAllMcpsAsync()),
-            CreateCardButton("刷新", async () => await RefreshAllAsync()));
-        AddStatusCard(layout, "本地模型 API", _localLlmStatus, 3,
-            CreateCardButton("启动", async () => await StartLocalLlmAsync()),
-            CreateCardButton("停止", async () => await StopLocalLlmAsync()),
-            CreateCardButton("检查", async () => await CheckLocalLlmAsync()),
-            CreateCardButton("说明", OpenLocalLlmDocs),
-            CreateCardButton("路由摘要", ShowLocalRouterSummary));
-        AddStatusCard(layout, "版本 / 扩展", _buildStatus, 4);
-        return group;
-    }
-
-    private Control BuildToolbarPanel()
-    {
-        var host = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0) };
-        var strip = new ToolStrip
-        {
-            Dock = DockStyle.Fill,
-            GripStyle = ToolStripGripStyle.Hidden,
-            RenderMode = ToolStripRenderMode.System,
-            Padding = new Padding(4, 2, 4, 2),
-            CanOverflow = true,
-            Stretch = true,
-        };
-        host.Controls.Add(strip);
-
-        AddToolAction(strip, "刷新状态", async () => await RefreshAllAsync());
-        AddToolAction(strip, "设置", ShowSettingsDialog);
-        AddToolAction(strip, "查看会话", async () => await ShowConversationViewerAsync());
-        AddToolAction(strip, "同步全部历史", async () => await SyncAllFeishuHistoryAsync());
-        AddToolAction(strip, "查看同步状态", ShowFeishuHistorySyncStatus);
-        AddToolAction(strip, "帮助", ShowHelp);
-        strip.Items.Add(new ToolStripSeparator());
-        AddToolAction(strip, "打开配置", () => OpenPath(_configPath));
-        AddToolAction(strip, "打开 mcp.d", () => OpenPath(_manifestDir));
-        AddToolAction(strip, "打开记忆仓库", () => OpenPath(_memoryRepo.Text));
-        if (!string.IsNullOrWhiteSpace(_suiteRoot))
-        {
-            AddToolAction(strip, "打开 Suite", () => OpenPath(_suiteRoot));
-        }
-        return host;
-    }
-
-    private Control BuildWorkspacePanel()
-    {
-        var workspace = new SplitContainer
-        {
-            Dock = DockStyle.Fill,
-            Orientation = Orientation.Horizontal,
-            SplitterWidth = 8,
-            FixedPanel = FixedPanel.None,
-        };
-        workspace.Panel1.Controls.Add(BuildMcpPanel());
-        workspace.Panel2.Controls.Add(BuildLogPanel());
-        return workspace;
-    }
-
-    private Control BuildMcpPanel()
-    {
-        var group = new GroupBox { Text = "MCP 列表", Dock = DockStyle.Fill };
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, Padding = new Padding(8) };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 340));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        group.Controls.Add(layout);
-
-        _mcpList.Dock = DockStyle.Fill;
-        _mcpList.HorizontalScrollbar = true;
-        _mcpList.SelectedIndexChanged += async (_, _) => await RenderSelectedMcpAsync();
-        layout.Controls.Add(_mcpList, 0, 0);
-
-        var right = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-        right.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));
-        right.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.Controls.Add(right, 1, 0);
-
-        var buttonBar = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true };
-        AddAction(buttonBar, "启动", async () => await StartSelectedMcpAsync());
-        AddAction(buttonBar, "停止", async () => await StopSelectedMcpAsync());
-        AddAction(buttonBar, "检查", async () => await CheckSelectedMcpAsync());
-        AddAction(buttonBar, "注册", async () => await RegisterSelectedMcpAsync());
-        AddAction(buttonBar, "打开目录", OpenSelectedMcpPath);
-        right.Controls.Add(buttonBar, 0, 0);
-
-        _mcpRuntimeStatus.Dock = DockStyle.Fill;
-        _mcpRuntimeStatus.Multiline = true;
-        _mcpRuntimeStatus.ReadOnly = true;
-        _mcpRuntimeStatus.ScrollBars = ScrollBars.Vertical;
-        _mcpRuntimeStatus.Font = new Font("Consolas", 9F);
-        right.Controls.Add(_mcpRuntimeStatus, 0, 1);
-
-        _mcpDetails.Dock = DockStyle.Fill;
-        _mcpDetails.Multiline = true;
-        _mcpDetails.ReadOnly = true;
-        _mcpDetails.ScrollBars = ScrollBars.Vertical;
-        _mcpDetails.Font = new Font("Consolas", 9F);
-        right.Controls.Add(_mcpDetails, 0, 2);
-        return group;
-    }
-
-    private Control BuildLogPanel()
-    {
-        var group = new GroupBox { Text = "面板记录 / 执行过程", Dock = DockStyle.Fill };
-        _log.Dock = DockStyle.Fill;
-        _log.Multiline = true;
-        _log.ScrollBars = ScrollBars.Vertical;
-        _log.ReadOnly = true;
-        _log.Font = new Font("Consolas", 9F);
-        group.Controls.Add(_log);
-        return group;
-    }
-
-    private static TextBox CreateStatusBox() => new()
-    {
-        BorderStyle = BorderStyle.None,
-        Multiline = true,
-        ReadOnly = true,
-        ScrollBars = ScrollBars.Vertical,
-        WordWrap = true,
-        BackColor = SystemColors.Control,
-        Font = new Font("Microsoft YaHei UI", 9F),
-        Text = "未检测",
-    };
-
-    private static void AddStatusCard(TableLayoutPanel parent, string title, TextBox value, int col, params Button[] actions)
-    {
-        var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(8), BackColor = Color.WhiteSmoke };
-        var titleLabel = new Label { Text = title, Dock = DockStyle.Top, Height = 24, Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
-        value.Dock = DockStyle.Fill;
-        panel.Controls.Add(value);
-        if (actions.Length > 0)
-        {
-            var actionPanel = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Top,
-                WrapContents = true,
-                AutoScroll = false,
-                AutoSize = false,
-                Height = 86,
-                Margin = new Padding(0),
-                Padding = new Padding(0),
-                FlowDirection = FlowDirection.LeftToRight,
-            };
-            foreach (var button in actions) actionPanel.Controls.Add(button);
-            panel.Controls.Add(actionPanel);
-        }
-        panel.Controls.Add(titleLabel);
-        parent.Controls.Add(panel, col, 0);
-    }
-
-    private static Button CreateCardButton(string text, Action action)
-    {
-        var button = new Button { Text = text, AutoSize = true, Height = 26, Margin = new Padding(0, 0, 6, 0) };
-        button.Click += (_, _) => action();
-        return button;
-    }
-
-    private static Button CreateCardButton(string text, Func<Task> action)
-    {
-        var button = new Button { Text = text, AutoSize = true, Height = 26, Margin = new Padding(0, 0, 6, 0) };
-        button.Click += async (_, _) => await action();
-        return button;
-    }
-
-    private static void AddAction(FlowLayoutPanel layout, string text, Func<Task> action)
-    {
-        var button = new Button { Text = text, Width = 118, Height = 34 };
-        button.Click += async (_, _) =>
-        {
-            button.Enabled = false;
-            try { await action(); }
-            finally { button.Enabled = true; }
-        };
-        layout.Controls.Add(button);
-    }
-
-    private static void AddAction(FlowLayoutPanel layout, string text, Action action)
-        => AddAction(layout, text, () => { action(); return Task.CompletedTask; });
-
-    private static void AddToolAction(ToolStrip strip, string text, Func<Task> action)
-    {
-        var button = new ToolStripButton(text)
-        {
-            DisplayStyle = ToolStripItemDisplayStyle.Text,
-            AutoSize = true,
-        };
-        button.Click += async (_, _) =>
-        {
-            button.Enabled = false;
-            try { await action(); }
-            finally { button.Enabled = true; }
-        };
-        strip.Items.Add(button);
-    }
-
-    private static void AddToolAction(ToolStrip strip, string text, Action action)
-        => AddToolAction(strip, text, () => { action(); return Task.CompletedTask; });
-
     private void LoadConfig()
     {
         try
@@ -6706,7 +6246,7 @@ exit $LASTEXITCODE
             AppendLog($"配置文件访问被拒绝，面板将使用当前内存配置或默认值继续启动：{ex.Message}");
             if (_config.Count == 0) _config = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
-        _memoryRepo.Text = ResolveEffectiveMemoryRepoPath(
+        _memoryRepo = ResolveEffectiveMemoryRepoPath(
             GetConfig("CTI_MEMORY_REPO_DIR", GetDefaultMemoryRepoPath()),
             GetConfig("CTI_DEFAULT_WORKDIR", GetDefaultWorkDirPath()),
             appendLog: true);
@@ -6743,43 +6283,13 @@ exit $LASTEXITCODE
         _manifests = manifestsById.Values.OrderBy(item => item.DisplayName ?? item.Id, StringComparer.OrdinalIgnoreCase).ToList();
         var states = LoadMcpServiceStates();
         var running = _manifests.Count(m => TryGetRunningServiceState(m, states, out _));
-        _mcpStatus.Text = $"发现 {_manifests.Count} 个清单{Environment.NewLine}启用 {_manifests.Count(m => m.Enabled != false)} 个{Environment.NewLine}运行 {running} 个";
-    }
-
-    private void RenderMcpList()
-    {
-        var selectedId = (_mcpList.SelectedItem as McpManifest)?.Id;
-        _mcpList.BeginUpdate();
-        _mcpList.Items.Clear();
-        foreach (var manifest in _manifests) _mcpList.Items.Add(manifest);
-        _mcpList.EndUpdate();
-        if (_mcpList.Items.Count == 0)
-        {
-            _mcpDetails.Text = "暂无 MCP 清单。";
-            _mcpRuntimeStatus.Text = "未选择 MCP。";
-            return;
-        }
-
-        var selectedIndex = 0;
-        if (!string.IsNullOrWhiteSpace(selectedId))
-        {
-            for (var i = 0; i < _mcpList.Items.Count; i++)
-            {
-                if (_mcpList.Items[i] is McpManifest item && string.Equals(item.Id, selectedId, StringComparison.OrdinalIgnoreCase))
-                {
-                    selectedIndex = i;
-                    break;
-                }
-            }
-        }
-        _mcpList.SelectedIndex = selectedIndex;
+        _mcpStatus = $"发现 {_manifests.Count} 个清单{Environment.NewLine}启用 {_manifests.Count(m => m.Enabled != false)} 个{Environment.NewLine}运行 {running} 个";
     }
 
     private void InitializeManifestWatcher()
     {
         _manifestReloadTimer?.Stop();
         _manifestReloadTimer?.Dispose();
-        _manifestWatcher?.Dispose();
         foreach (var watcher in _manifestWatchers) watcher.Dispose();
         _manifestWatchers.Clear();
 
@@ -6806,7 +6316,6 @@ exit $LASTEXITCODE
             watcher.Deleted += (_, e) => QueueManifestReload($"删除: {Path.GetFileName(e.FullPath)}");
             watcher.Renamed += (_, e) => QueueManifestReload($"重命名: {Path.GetFileName(e.OldFullPath)} -> {Path.GetFileName(e.FullPath)}");
             _manifestWatchers.Add(watcher);
-            _manifestWatcher ??= watcher;
         }
 
         AppendLog($"已监听 MCP 清单目录：{string.Join(", ", GetMcpManifestDirs())}");
@@ -6832,7 +6341,6 @@ exit $LASTEXITCODE
         try
         {
             LoadManifests();
-            RenderMcpList();
             AppendLog($"自动导入 MCP 清单完成：{_pendingManifestReloadReason}");
         }
         catch (Exception ex)
@@ -6841,37 +6349,6 @@ exit $LASTEXITCODE
         }
     }
 
-    private async Task RenderSelectedMcpAsync()
-    {
-        if (_mcpList.SelectedItem is not McpManifest manifest)
-        {
-            _mcpDetails.Text = "未选择 MCP。";
-            _mcpRuntimeStatus.Text = "未选择 MCP。";
-            return;
-        }
-        _mcpDetails.Text = string.Join(Environment.NewLine, new[]
-        {
-            $"名称: {manifest.DisplayName}",
-            $"ID: {manifest.Id}",
-            $"类型: {manifest.Type}",
-            $"协议版本: {manifest.Compatibility?.Protocol ?? "-"}",
-            $"扩展版本: {manifest.Version ?? "-"}",
-            $"分类: {manifest.Category ?? "-"}",
-            $"安装状态: {manifest.InstallState ?? "-"}",
-            $"可选: {(manifest.Optional == true ? "是" : "否")}",
-            $"启用: {manifest.Enabled != false}",
-            $"Source: {FormatManifestSource(manifest.Source, manifest)}",
-            $"Aliases: {string.Join(", ", manifest.Aliases ?? [])}",
-            $"Launcher: {ResolveManifestPath(manifest.Launcher, manifest)}",
-            $"StopLauncher: {ResolveManifestPath(manifest.StopLauncher, manifest)}",
-            $"CWD: {ResolveManifestDirectory(manifest.Cwd, manifest)}",
-            $"RegisterName: {manifest.RegisterName}",
-            $"Manifest: {manifest.ManifestPath}",
-            "",
-            manifest.Description ?? "",
-        });
-        await RefreshSelectedMcpRuntimeStatusAsync(manifest);
-    }
     private string GetConfig(string key, string fallback)
         => _config.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value) ? value : fallback;
 
@@ -6946,17 +6423,6 @@ exit $LASTEXITCODE
         return string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
     }
 
-    private void ShowSettingsDialog()
-    {
-        using var form = new SettingsForm(
-            GetSettingsSnapshot(),
-            ReplyStylePresets,
-            SummarizeReplyStyleAsync,
-            SaveSettingsFromDialog,
-            OpenPath);
-        form.ShowDialog(this);
-    }
-
     private SettingsSnapshot SaveSettingsFromPayload(JsonElement payload, bool local)
     {
         var values = UnwrapSettingsPayload(payload);
@@ -6969,8 +6435,6 @@ exit $LASTEXITCODE
         SaveSettings(settings, values, local);
         return GetSettingsSnapshot();
     }
-
-    private void SaveSettingsFromDialog(SettingsSnapshot settings) => SaveSettings(settings, default, true);
 
     private void SaveSettings(SettingsSnapshot settings, JsonElement values, bool local)
     {
@@ -7162,9 +6626,6 @@ exit $LASTEXITCODE
         if (action == "clear") return "";
         return GetConfig(envKey, "");
     }
-
-    private Task<string> SummarizeReplyStyleAsync(string requestText)
-        => SummarizeReplyStyleAsync(requestText, CancellationToken.None);
 
     private async Task<string> SummarizeReplyStyleAsync(string requestText, CancellationToken requestCancellation)
     {
@@ -7449,19 +6910,16 @@ exit $LASTEXITCODE
         LoadConfig();
         LoadManifests();
         await UpdateMcpManifestStatesAsync();
-        RenderMcpList();
         await CheckBridgeAsync();
         await CheckCodexAsync(true);
         await CheckLocalLlmAsync(true);
         await RefreshBuildInfoAsync();
-        RefreshFeishuHistorySyncStatusPanel();
-        if (_mcpList.SelectedItem is McpManifest selected) await RefreshSelectedMcpRuntimeStatusAsync(selected);
     }
 
     private async Task CheckBridgeAsync()
     {
         var result = await RunBridgeLifecycleCommandAsync("status", 60000);
-        _bridgeStatus.Text = ReadCurrentBridgePanelStatus().Text;
+        _bridgeStatus = ReadCurrentBridgePanelStatus().Text;
         AppendCommand("bridge status", result);
     }
 
@@ -7481,7 +6939,7 @@ exit $LASTEXITCODE
         }
     }
 
-    private async Task RunDaemonAsync(string action)
+    private async Task<string> RunDaemonAsync(string action)
     {
         var result = await RunBridgeLifecycleCommandAsync(action, 90000);
         AppendCommand($"daemon {action}", result);
@@ -7491,6 +6949,7 @@ exit $LASTEXITCODE
             throw new InvalidOperationException($"Bridge {action} 失败：{detail}".Trim());
         }
         await CheckBridgeAsync();
+        return MaskSecrets(result.Stdout);
     }
 
     private Task<ProcessResult> RunBridgeLifecycleCommandAsync(string action, int timeoutMs)
@@ -7539,18 +6998,18 @@ exit $LASTEXITCODE
             if (bot.Harness == "deepseek")
             {
                 var selected = DeepSeek.Label(bot) ?? "DeepSeek";
-                _codexStatus.Text = $"Codex · 旧模型来源 {selected}\n" + (DeepSeek.Blocker(bot) ?? "已配置，模型可用性以实际任务回执为准。");
+                _codexStatus = $"Codex · 旧模型来源 {selected}\n" + (DeepSeek.Blocker(bot) ?? "已配置，模型可用性以实际任务回执为准。");
                 return;
             }
             if (bot.Harness == "deepseek-harness" && !bot.Get(ExecutorSettings.EnabledKey).Split(',').Contains("codex"))
             {
-                _codexStatus.Text = "默认执行器：DeepSeek Harness\n" + (DshModelAccess.Blocker(bot) ?? "已检测到本机 CLI，模型可用性以实际任务回执为准。");
+                _codexStatus = "默认执行器：DeepSeek Harness\n" + (DshModelAccess.Blocker(bot) ?? "已检测到本机 CLI，模型可用性以实际任务回执为准。");
                 return;
             }
             if ((bot.Harness is "minimax" or "claude") && !bot.Get(ExecutorSettings.EnabledKey).Split(',').Contains("codex"))
             {
                 var label = bot.Harness == "minimax" ? "MiniMax Code" : "Claude";
-                _codexStatus.Text = $"当前机器人绑定 {label}，未使用 Codex。\n执行后端状态以实际任务回执为准。";
+                _codexStatus = $"当前机器人绑定 {label}，未使用 Codex。\n执行后端状态以实际任务回执为准。";
                 return;
             }
         }
@@ -7563,7 +7022,7 @@ exit $LASTEXITCODE
         var degradation = result.ExitCode == 0
             ? "降级: 正常"
             : (routerMode == "local_only" ? "降级: 已固定仅本地" : "降级: Codex 不可用，将回退本地");
-        _codexStatus.Text = string.Join(Environment.NewLine, new[]
+        _codexStatus = string.Join(Environment.NewLine, new[]
         {
             version,
             $"模式: {RouterModeToLabel(routerMode)}",
@@ -7582,7 +7041,7 @@ exit $LASTEXITCODE
         if (enabledExecutors.Length > 0 ? !enabledExecutors.Split(',').Contains("codex")
             : GetConfig("CTI_DEFAULT_EXECUTOR_ID", "") is "deepseek" or "deepseek-harness")
         {
-            _localLlmStatus.Text = "当前机器人未启用 Codex 本地模型。";
+            _localLlmStatus = "当前机器人未启用 Codex 本地模型。";
             return;
         }
         var kind = NormalizeLocalAiKind(GetConfig("CTI_LOCAL_AI_KIND", "ollama"));
@@ -7591,7 +7050,7 @@ exit $LASTEXITCODE
 
         if (!IsLocalAiModelSourceActive())
         {
-            _localLlmStatus.Text = string.Join(Environment.NewLine, new[]
+            _localLlmStatus = string.Join(Environment.NewLine, new[]
             {
                 "未启用",
                 model,
@@ -7604,14 +7063,14 @@ exit $LASTEXITCODE
         var enabled = !string.Equals(GetConfig("CTI_OLLAMA_ENABLED", GetConfig("CTI_LOCAL_LLM_ENABLED", "true")), "false", StringComparison.OrdinalIgnoreCase);
         if (!enabled)
         {
-            _localLlmStatus.Text = $"未启用{Environment.NewLine}{model}";
+            _localLlmStatus = $"未启用{Environment.NewLine}{model}";
             if (!updateOnly) AppendLog("本地模型 API 未启用。");
             return;
         }
 
         var (ok, message) = await ProbeLocalLlmAsync(baseUrl, model, kind);
         var stats = ReadLocalLlmStatus();
-        _localLlmStatus.Text = string.Join(Environment.NewLine, new[]
+        _localLlmStatus = string.Join(Environment.NewLine, new[]
         {
             ok ? "在线" : "离线",
             model,
@@ -7658,7 +7117,7 @@ exit $LASTEXITCODE
         var suite = ReadSuiteVersionInfo();
         var extensions = ReadExtensionStatus();
         var localOverrides = CountLocalConfigOverrides();
-        _buildStatus.Text = string.Join(Environment.NewLine, new[]
+        _buildStatus = string.Join(Environment.NewLine, new[]
         {
             $"Suite: {suite.Version}",
             $"扩展协议: {suite.Protocol}",
@@ -7882,15 +7341,6 @@ exit $LASTEXITCODE
         if (result.ExitCode != 0) throw new InvalidOperationException("MCP 注册失败，请查看面板日志。");
         LoadManifests();
         await UpdateMcpManifestStatesAsync();
-        RenderMcpList();
-        if (_mcpList.SelectedItem is McpManifest selected) await RefreshSelectedMcpRuntimeStatusAsync(selected);
-    }
-
-    private async Task RegisterSelectedMcpAsync()
-    {
-        if (_mcpList.SelectedItem is McpManifest { RuntimeManagedCredential: true })
-            throw new InvalidOperationException("该 MCP 由 Bridge Agent 按需调用，无需全局注册。");
-        await RegisterAllMcpsAsync();
     }
 
     private async Task StartLocalLlmAsync()
@@ -7917,11 +7367,6 @@ exit $LASTEXITCODE
         await CheckLocalLlmAsync(true);
     }
 
-    private void OpenLocalLlmDocs()
-    {
-        if (File.Exists(_localLlmReadmePath)) OpenPath(_localLlmReadmePath);
-    }
-
     private async Task SetRouterModeAsync(string mode)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
@@ -7939,89 +7384,6 @@ exit $LASTEXITCODE
         await RestartBridgeAsync();
     }
 
-    private void ShowLocalRouterSummary()
-    {
-        var status = ReadLocalLlmStatus();
-        var lines = new List<string>
-        {
-            $"当前模型来源: {NormalizeCodexModelSource(GetConfig("CTI_CODEX_MODEL_SOURCE", InferCodexModelSource()))}",
-            $"当前路由: {CodexRoutingModeToLabel(NormalizeCodexRoutingMode(GetConfig("CTI_CODEX_ROUTING_MODE", "manual")))}",
-            $"最近本地模型路由: {status.RouteHits}",
-            $"最近升级 Codex: {status.EscalationCount}",
-            $"最近本地工具执行: {status.ExecutionCount}",
-            $"最近执行失败: {status.ExecutionFailures}",
-            $"最近本地轻量模型记录: {Math.Max(status.LocalProfileHits, status.LocalOnlyAnswers)}",
-            $"最近本地拒答: {status.LocalRefusals}",
-            "",
-            "最近路由摘要:",
-        };
-
-        var routes = status.RecentRoutes ?? [];
-        if (routes.Count == 0)
-        {
-            lines.Add("暂无路由记录。");
-        }
-        else
-        {
-            foreach (var route in routes.TakeLast(12).Reverse())
-            {
-                lines.Add($"[{route.Timestamp}] {FormatRouteLabel(route)} | {route.TaskKind}");
-                lines.Add($"  原因: {route.Reason}");
-                lines.Add($"  压缩: prompt={route.CompressedPromptChars}, history={route.CompressedHistoryChars}");
-                if (!string.IsNullOrWhiteSpace(route.FallbackReason))
-                {
-                    lines.Add($"  回退: {route.FallbackReason}");
-                }
-            }
-        }
-
-        lines.Add("");
-        lines.Add("最近本地工具执行摘要:");
-        var executions = status.RecentExecutions ?? [];
-        if (executions.Count == 0)
-        {
-            lines.Add("暂无执行记录。");
-        }
-        else
-        {
-            foreach (var execution in executions.TakeLast(12).Reverse())
-            {
-                lines.Add($"[{execution.Timestamp}] {(execution.Success ? "success" : "failed")} | {execution.Action} | steps={execution.StepCount}");
-                lines.Add($"  原因: {execution.Reason}");
-                lines.Add($"  摘要: {execution.Summary}");
-            }
-        }
-
-        using var dialog = new Form
-        {
-            Text = "本地模型路由",
-            Width = 920,
-            Height = 620,
-            StartPosition = FormStartPosition.CenterParent,
-            Font = new Font("Microsoft YaHei UI", 9F),
-        };
-        var box = new TextBox
-        {
-            Dock = DockStyle.Fill,
-            Multiline = true,
-            ReadOnly = true,
-            ScrollBars = ScrollBars.Both,
-            WordWrap = false,
-            Font = new Font("Consolas", 9F),
-            Text = string.Join(Environment.NewLine, lines),
-        };
-        dialog.Controls.Add(box);
-        dialog.ShowDialog(this);
-    }
-
-
-
-    private void OpenSelectedMcpPath()
-    {
-        if (_mcpList.SelectedItem is not McpManifest manifest) return;
-        OpenMcpPath(manifest);
-    }
-
     private void OpenMcpPath(McpManifest manifest)
     {
         var cwd = ResolveManifestDirectory(manifest.Cwd, manifest);
@@ -8037,36 +7399,39 @@ exit $LASTEXITCODE
         }
     }
 
-    private async Task StartSelectedMcpAsync()
+    private async Task<string> InvokeMcpActionAsync(McpManifest manifest, string action)
     {
-        if (_mcpList.SelectedItem is not McpManifest manifest) return;
-        await StartMcpAsync(manifest);
+        switch (action)
+        {
+            case "start": return await StartMcpAsync(manifest);
+            case "stop": return await StopMcpAsync(manifest);
+            case "check": return await ReadMcpStatusAsync(manifest, appendLog: true);
+            case "openLocation": OpenMcpPath(manifest); return "opened";
+            default: throw new InvalidOperationException("未知的 MCP 操作。");
+        }
     }
 
-    private async Task StartMcpAsync(McpManifest manifest)
+    private async Task<string> StartMcpAsync(McpManifest manifest)
     {
         if (manifest.RuntimeManagedCredential)
             throw new InvalidOperationException("该 MCP 由 Bridge Agent 按需调用，不能通过面板后台启动。");
         if (manifest.Enabled == false)
         {
-            AppendLog($"MCP 未启用，跳过启动：{manifest.DisplayName}");
-            return;
+            throw new InvalidOperationException("请先启用该 MCP。");
         }
 
-        var states = LoadMcpServiceStates();
+        var ledger = OpenMcpLedger(_mcpServiceStatePath);
+        var states = ledger.Read(() => new());
         if (TryGetRunningServiceState(manifest, states, out var running))
         {
             AppendLog($"MCP 已在运行：{manifest.DisplayName} PID={running!.ProcessId}");
-            await RefreshSelectedMcpRuntimeStatusAsync(manifest);
-            return;
+            return await ReadMcpStatusAsync(manifest);
         }
 
         var launcher = ResolveManifestPath(manifest.Launcher, manifest);
         if (string.IsNullOrWhiteSpace(launcher) || !File.Exists(launcher))
         {
-            AppendLog($"MCP 启动失败，launcher 不存在：{manifest.DisplayName} -> {launcher}");
-            await RefreshSelectedMcpRuntimeStatusAsync(manifest);
-            return;
+            throw new InvalidOperationException("未找到 MCP 启动脚本。");
         }
 
         var cwd = ResolveManifestDirectory(manifest.Cwd, manifest);
@@ -8090,8 +7455,7 @@ exit $LASTEXITCODE
         using var process = Process.Start(startInfo);
         if (process is null)
         {
-            AppendLog($"MCP 启动失败：{manifest.DisplayName}");
-            return;
+            throw new InvalidOperationException("未能启动 MCP。");
         }
 
         await Task.Delay(1200);
@@ -8115,54 +7479,54 @@ exit $LASTEXITCODE
                 Id = manifest.Id,
                 DisplayName = manifest.DisplayName,
                 ProcessId = process.Id,
+                StartedUtcTicks = process.StartTime.ToUniversalTime().Ticks,
                 Launcher = launcher,
                 WorkingDirectory = cwd,
                 StartedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
             };
-            SaveMcpServiceStates(states);
+            ledger.Write(states);
             AppendLog($"MCP 已启动：{manifest.DisplayName} PID={process.Id}");
         }
 
         LoadManifests();
         await UpdateMcpManifestStatesAsync();
-        RenderMcpList();
-        await RefreshSelectedMcpRuntimeStatusAsync(manifest);
+        return await ReadMcpStatusAsync(manifest);
     }
 
-    private async Task StopSelectedMcpAsync()
+    private async Task<string> StopMcpAsync(McpManifest manifest)
     {
-        if (_mcpList.SelectedItem is not McpManifest manifest) return;
-        await StopMcpAsync(manifest);
-    }
-
-    private async Task StopMcpAsync(McpManifest manifest)
-    {
-        var states = LoadMcpServiceStates();
+        var ledger = OpenMcpLedger(_mcpServiceStatePath);
+        var states = ledger.Read(() => new());
         var key = manifest.Id ?? manifest.DisplayName ?? "";
 
         if (TryGetRunningServiceState(manifest, states, out var running))
         {
             try
             {
-                var process = Process.GetProcessById(running!.ProcessId);
+                using var process = Process.GetProcessById(running!.ProcessId);
+                // Hold the same process handle across verification and termination.
+                _ = process.SafeHandle;
+                if (!running.Owns(manifest, process, ResolveManifestPath(manifest.Launcher, manifest),
+                        ResolveManifestDirectory(manifest.Cwd, manifest)))
+                    throw new InvalidOperationException("无法核实此进程属于当前 MCP，请在原启动工具中核对。");
                 process.Kill(entireProcessTree: true);
-                process.WaitForExit(5000);
+                if (!await Task.Run(() => process.WaitForExit(5000)))
+                    throw new InvalidOperationException("未确认进程退出，请稍后刷新。");
                 AppendLog($"MCP 已停止：{manifest.DisplayName} PID={running.ProcessId}");
             }
             catch (Exception ex)
             {
                 AppendLog($"MCP 停止失败：{manifest.DisplayName} {ex.Message}");
+                throw new InvalidOperationException("未确认 MCP 已停止，已保留进程记录。请核对原启动工具。", ex);
             }
             states.Remove(key);
-            SaveMcpServiceStates(states);
+            ledger.Write(states);
             LoadManifests();
             await UpdateMcpManifestStatesAsync();
-            RenderMcpList();
-            await RefreshSelectedMcpRuntimeStatusAsync(manifest);
-            return;
+            return await ReadMcpStatusAsync(manifest);
         }
 
-        if (manifest.RuntimeManagedCredential) return;
+        if (manifest.RuntimeManagedCredential) return "该 MCP 由 Bridge 按需调用，无需停止。";
         var stopLauncher = ResolveManifestPath(manifest.StopLauncher, manifest);
         if (!string.IsNullOrWhiteSpace(stopLauncher) && File.Exists(stopLauncher))
         {
@@ -8181,31 +7545,17 @@ exit $LASTEXITCODE
         }
 
         states.Remove(key);
-        SaveMcpServiceStates(states);
+        ledger.Write(states);
         LoadManifests();
         await UpdateMcpManifestStatesAsync();
-        RenderMcpList();
-        await RefreshSelectedMcpRuntimeStatusAsync(manifest);
+        return await ReadMcpStatusAsync(manifest);
     }
 
-    private async Task CheckSelectedMcpAsync()
-    {
-        if (_mcpList.SelectedItem is not McpManifest manifest) return;
-        await CheckMcpAsync(manifest, appendLog: true);
-    }
-
-    private async Task CheckMcpAsync(McpManifest manifest, bool appendLog = false)
-    {
-        await RefreshSelectedMcpRuntimeStatusAsync(manifest, appendLog);
-        RenderMcpList();
-    }
-
-    private async Task RefreshSelectedMcpRuntimeStatusAsync(McpManifest manifest, bool appendLog = false)
+    private async Task<string> ReadMcpStatusAsync(McpManifest manifest, bool appendLog = false)
     {
         if (manifest.RuntimeManagedCredential)
         {
-            _mcpRuntimeStatus.Text = "由 Bridge Agent 按需调用。面板凭证状态不代表 MCP 已连通。";
-            return;
+            return "由 Bridge Agent 按需调用。面板凭证状态不代表 MCP 已连通。";
         }
         var lines = new List<string>();
         var states = LoadMcpServiceStates();
@@ -8229,11 +7579,11 @@ exit $LASTEXITCODE
         lines.Add(health.Message);
         manifest.StatusBadge = BuildManifestStatusBadge(manifest);
 
-        _mcpRuntimeStatus.Text = string.Join(Environment.NewLine, lines);
         if (appendLog)
         {
             AppendLog($"MCP 检查：{manifest.DisplayName} -> {(health.Success ? "通过" : "失败")} | {health.Message}");
         }
+        return string.Join(Environment.NewLine, lines);
     }
 
     private async Task UpdateMcpManifestStatesAsync()
@@ -8385,46 +7735,42 @@ exit $LASTEXITCODE
 
         try
         {
-            var process = Process.GetProcessById(candidate.ProcessId);
-            if (process.HasExited)
-            {
-                states.Remove(key);
-                SaveMcpServiceStates(states);
-                return false;
-            }
+            using var process = Process.GetProcessById(candidate.ProcessId);
+            if (process.HasExited) return false;
             state = candidate;
             return true;
         }
-        catch
-        {
-            states.Remove(key);
-            SaveMcpServiceStates(states);
-            return false;
-        }
+        catch (ArgumentException) { return false; }
+        catch { throw new InvalidOperationException("无法核实 MCP 进程状态，已保留原记录。"); }
     }
+
+    internal static VersionedJsonFile<Dictionary<string, McpServiceState>> OpenMcpLedger(string path)
+        => new(path, JsonOptions, root =>
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            foreach (var row in root.EnumerateObject())
+            {
+                if (string.IsNullOrWhiteSpace(row.Name) || !names.Add(row.Name) || row.Value.ValueKind != JsonValueKind.Object)
+                    return false;
+                var fields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (row.Value.EnumerateObject().Any(field => !fields.Add(field.Name))) return false;
+                var state = row.Value.Deserialize<McpServiceState>(JsonOptions);
+                if (state == null || state.ProcessId <= 0 || state.Id != row.Name) return false;
+            }
+            return true;
+        });
 
     private Dictionary<string, McpServiceState> LoadMcpServiceStates()
     {
-        try
+        try { return OpenMcpLedger(_mcpServiceStatePath).Read(() => new()); }
+        catch (VersionedJsonFileException)
         {
-            if (!File.Exists(_mcpServiceStatePath))
-            {
-                return new Dictionary<string, McpServiceState>(StringComparer.OrdinalIgnoreCase);
-            }
-            var raw = File.ReadAllText(_mcpServiceStatePath, Encoding.UTF8);
-            return JsonSerializer.Deserialize<Dictionary<string, McpServiceState>>(raw, JsonOptions)
-                   ?? new Dictionary<string, McpServiceState>(StringComparer.OrdinalIgnoreCase);
+            // A broken process ledger must not block unrelated panel pages.
+            // Start/stop always reread it strictly and cannot overwrite it.
+            AddWebActivity("warning", "MCP 进程记录不可读", "无法核实托管进程；修复前暂停启停。");
+            return new();
         }
-        catch
-        {
-            return new Dictionary<string, McpServiceState>(StringComparer.OrdinalIgnoreCase);
-        }
-    }
-
-    private void SaveMcpServiceStates(Dictionary<string, McpServiceState> states)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(_mcpServiceStatePath)!);
-        File.WriteAllText(_mcpServiceStatePath, JsonSerializer.Serialize(states, JsonOptions), new UTF8Encoding(false));
     }
 
     private Dictionary<string, string?> BuildManifestEnvironment(McpManifest manifest)
@@ -8485,90 +7831,6 @@ exit $LASTEXITCODE
         var baseDir = manifest.ManifestPath is not null ? Path.GetDirectoryName(manifest.ManifestPath)! : GetManifestResourceRoot();
         if (string.IsNullOrEmpty(baseDir) || expanded.Contains("${SUITE_ROOT}", StringComparison.Ordinal)) return "";
         return Path.GetFullPath(Path.Combine(baseDir, expanded));
-    }
-
-    private async Task<WebLiveSyncStatus> SyncLiveSkillAsync()
-    {
-        if (string.IsNullOrWhiteSpace(_syncLiveSkillScript) || !File.Exists(_syncLiveSkillScript))
-        {
-            throw new InvalidOperationException("未找到 sync-live-skill.ps1。");
-        }
-
-        var preflight = await ValidatePowerShellScriptAsync(_syncLiveSkillScript);
-        if (!preflight.Success)
-        {
-            AppendLog($"live 同步脚本语法失败：{preflight.Message}");
-            throw new InvalidOperationException($"live 同步脚本语法失败：{preflight.Message}");
-        }
-
-        var result = await RunPowerShellFileAsync(_syncLiveSkillScript, "", _suiteRoot, 900000);
-        AppendCommand("同步 live skill", result);
-        await RefreshBuildInfoAsync();
-        if (result.ExitCode != 0)
-        {
-            var error = string.IsNullOrWhiteSpace(result.Stderr) ? result.Stdout : result.Stderr;
-            throw new InvalidOperationException($"同步 live skill 失败 exit={result.ExitCode}: {TrimForStatus(error, 240)}");
-        }
-
-        AddWebActivity("success", "Live 同步完成", "已执行开发版 suite -> live skill 同步；未提交、推送、打包或重启 bridge。");
-        var commit = !string.IsNullOrWhiteSpace(_suiteRoot) ? await RunGitTextAsync("rev-parse --short HEAD") : "unknown";
-        return BuildLiveSyncStatus(commit);
-    }
-
-    private async Task<(bool Success, string Message)> ValidatePowerShellScriptAsync(string scriptPath)
-    {
-        var escaped = scriptPath.Replace("'", "''");
-        var command = "$tokens=$null; $errors=$null; [System.Management.Automation.Language.Parser]::ParseFile('" + escaped + "', [ref]$tokens, [ref]$errors) | Out-Null; if ($errors.Count -eq 0) { 'PARSE_OK'; exit 0 } else { $errors | Select-Object -First 8 | ForEach-Object { $_.Message }; exit 1 }";
-        var result = await RunProcessAsync("powershell.exe", $"-NoLogo -NoProfile -Command \"{command}\"", _suiteRoot);
-        if (result.ExitCode == 0)
-        {
-            return (true, "PARSE_OK");
-        }
-
-        var details = FirstNonEmptyLine(result.Stdout)
-            ?? FirstNonEmptyLine(result.Stderr)
-            ?? "Unknown PowerShell parse error.";
-        return (false, details);
-    }
-
-    private void ShowHelp()
-    {
-        var helpText = string.Join(Environment.NewLine, new[]
-        {
-            "常用操作",
-            "1. 启动飞书后，先点刷新状态，确认飞书桥接为运行中。",
-            "2. 改路径后先保存配置，再重启飞书。",
-            "3. 注册全部 MCP 用于重新加载外部 MCP。",
-            "4. 查看会话优先读取飞书远端会话，再叠加本地 session / 工作目录 / 记忆信息。",
-        });
-        MessageBox.Show(this, helpText, "中控面板帮助", MessageBoxButtons.OK, MessageBoxIcon.Information);
-    }
-
-    private async Task ShowConversationViewerAsync()
-    {
-        try
-        {
-            var localEntries = LoadConversationEntries();
-            var entries = await LoadRemoteConversationEntriesAsync(localEntries);
-            using var form = new ConversationViewerForm(
-                entries,
-                _dataDir,
-                LoadConversationDetailAsync,
-                SearchHistory,
-                FormatHistorySearchResults,
-                GetFeishuHistorySyncStatusText,
-                async () =>
-                {
-                    await SyncAllFeishuHistoryAsync();
-                    return GetFeishuHistorySyncStatusText(full: true);
-                });
-            form.ShowDialog(this);
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"打开会话查看器失败：{ex}");
-            MessageBox.Show(this, ex.Message, "会话查看失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
     }
 
     private List<ConversationEntry> LoadConversationEntries()
@@ -9109,7 +8371,6 @@ exit $LASTEXITCODE
             AppendLog($"已同步飞书历史：{chat.DisplayName} ({chat.ChatId})");
         }
         AppendLog($"飞书全历史同步完成，共 {synced} 个会话。");
-        RefreshFeishuHistorySyncStatusPanel();
     }
 
     private async Task SyncFeishuChatHistoryAsync(string chatId, string? displayName, string? chatType, bool full)
@@ -9172,7 +8433,6 @@ exit $LASTEXITCODE
         {
             ReviveDeletedSessionAfterFullSync(chatId, ordered.LastOrDefault()?.CreateTime, displayName);
         }
-        RefreshFeishuHistorySyncStatusPanel();
     }
 
     private void ReviveDeletedSessionAfterFullSync(string chatId, string? latestMessageTime, string? displayName)
@@ -9497,9 +8757,6 @@ exit $LASTEXITCODE
         }
     }
 
-    private void RefreshFeishuHistorySyncStatusPanel()
-        => _historySyncStatus.Text = GetFeishuHistorySyncStatusText();
-
     private string GetFeishuHistorySyncStatusText(bool full = false)
     {
         var index = LoadFeishuHistoryIndex()
@@ -9598,46 +8855,6 @@ exit $LASTEXITCODE
             .ToList();
 
         return ordered;
-    }
-
-    private static string FormatHistorySearchResults(List<HistorySearchHit> ordered)
-    {
-        if (ordered.Count == 0)
-        {
-            return "没有命中本地历史索引。";
-        }
-
-        var builder = new StringBuilder();
-        builder.AppendLine($"命中 {ordered.Count} 条");
-        builder.AppendLine();
-        for (var index = 0; index < ordered.Count; index++)
-        {
-            var hit = ordered[index];
-            builder.AppendLine($"[{index + 1}] {hit.DisplayName} | {hit.CreatedAt:yyyy-MM-dd HH:mm:ss} | {hit.SenderName ?? hit.SenderId ?? "-"} | score={hit.Score}");
-            builder.AppendLine(TrimForSummary(hit.Text, 280));
-            builder.AppendLine();
-        }
-        return builder.ToString().TrimEnd();
-    }
-
-    private void ShowFeishuHistorySyncStatus()
-    {
-        var index = LoadFeishuHistoryIndex();
-        RefreshFeishuHistorySyncStatusPanel();
-        if (index.Count == 0)
-        {
-            AppendLog("飞书历史索引为空。");
-            MessageBox.Show(this, "飞书历史索引为空。", "同步状态", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var lines = index.Values
-            .OrderByDescending(item => ParseDateTime(item.LastSyncAt) ?? ParseUnixMsOrIso(item.LatestMessageTime) ?? DateTime.MinValue)
-            .Select(item => $"{item.DisplayName} | {item.ChatId} | {item.MessageCount} 条 | 最近同步 {item.LastSyncAt}")
-            .ToArray();
-        var text = string.Join(Environment.NewLine, lines);
-        AppendLog(text);
-        MessageBox.Show(this, text, "飞书历史同步状态", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private static string InferFeishuRole(JsonElement item)
@@ -10057,7 +9274,7 @@ exit $LASTEXITCODE
             _suiteRoot,
             _skillDir,
             _ctiHome,
-            _memoryRepo.Text.Trim(),
+            _memoryRepo.Trim(),
             nodeExecutable: GetConfig("CTI_NODE_EXE", "node"));
 
     private StickerSemanticGateway CreateStickerSemanticGateway()
@@ -10065,7 +9282,7 @@ exit $LASTEXITCODE
             _suiteRoot,
             _skillDir,
             _ctiHome,
-            _memoryRepo.Text.Trim(),
+            _memoryRepo.Trim(),
             nodeExecutable: GetConfig("CTI_NODE_EXE", "node"));
 
     private async Task<JsonElement> RunMemoryItemCliAsync(string cliCommand, JsonElement payload)
@@ -10418,9 +9635,6 @@ exit $LASTEXITCODE
     {
         if (InvokeRequired) { BeginInvoke(() => AppendLog(text)); return; }
         AddWebActivity("info", "日志", text);
-        _log.AppendText(text + Environment.NewLine);
-        _log.SelectionStart = _log.TextLength;
-        _log.ScrollToCaret();
     }
 
     private static string MaskSecrets(string text)
@@ -11043,9 +10257,18 @@ internal sealed class McpServiceState
     public string? Id { get; set; }
     public string? DisplayName { get; set; }
     public int ProcessId { get; set; }
+    public long StartedUtcTicks { get; set; }
     public string? Launcher { get; set; }
     public string? WorkingDirectory { get; set; }
     public string? StartedAt { get; set; }
+
+    internal bool Owns(McpManifest manifest, Process process, string launcher, string cwd)
+        => StartedUtcTicks > 0 && !process.HasExited && process.Id == ProcessId
+            && StartedUtcTicks == process.StartTime.ToUniversalTime().Ticks
+            && !string.IsNullOrWhiteSpace(Id) && string.Equals(Id, manifest.Id, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(launcher) && string.Equals(launcher, Launcher, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(cwd) && string.Equals(cwd, WorkingDirectory, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(process.MainModule?.FileName, McpPanelProcessEnvironment.PowerShellPath, StringComparison.OrdinalIgnoreCase);
 }
 
 internal sealed class BridgeRuntimeStatus
@@ -11791,430 +11014,3 @@ internal sealed record HistorySearchQuery(
     string Speaker,
     string Start,
     string End);
-
-internal sealed class SettingsForm : Form
-{
-    private readonly SettingsSnapshot _initialSettings;
-    private readonly TextBox _workdir = new();
-    private readonly TextBox _allowedRoots = new();
-    private readonly TextBox _memoryRepo = new();
-    private readonly TextBox _additionalDirs = new();
-    private readonly ComboBox _replyStylePreset = new();
-    private readonly TextBox _replyStyleRequest = new();
-    private string _safetyPolicyProfile = "balanced";
-    private readonly TextBox _replyStyleHint = new();
-    private readonly IReadOnlyDictionary<string, string> _presets;
-    private readonly Func<string, Task<string>> _summarizeReplyStyleAsync;
-    private readonly Action<SettingsSnapshot> _saveSettings;
-    private readonly Action<string> _openPath;
-    private string _defaultExecutorId = "";
-
-    public SettingsForm(
-        SettingsSnapshot settings,
-        IReadOnlyDictionary<string, string> presets,
-        Func<string, Task<string>> summarizeReplyStyleAsync,
-        Action<SettingsSnapshot> saveSettings,
-        Action<string> openPath)
-    {
-        _initialSettings = settings;
-        _presets = presets;
-        _summarizeReplyStyleAsync = summarizeReplyStyleAsync;
-        _saveSettings = saveSettings;
-        _openPath = openPath;
-
-        Text = "设置";
-        Width = 920;
-        Height = 640;
-        MinimumSize = new Size(820, 560);
-        StartPosition = FormStartPosition.CenterParent;
-        Font = new Font("Microsoft YaHei UI", 9F);
-
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(10) };
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 220));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
-        Controls.Add(root);
-
-        root.Controls.Add(BuildPathGroup(), 0, 0);
-        root.Controls.Add(BuildReplyStyleGroup(), 0, 1);
-
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
-        var save = new Button { Text = "保存配置", Width = 110, Height = 30 };
-        save.Click += (_, _) =>
-        {
-            try
-            {
-                _saveSettings(ReadSnapshot());
-                MessageBox.Show(this, "配置已保存。回复风格将在重启飞书桥接后生效。", "设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                Close();
-            }
-            catch (IOException ex)
-            {
-                MessageBox.Show(this, $"配置文件正在被其他进程占用，暂时无法保存。\n\n{ex.Message}", "设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                MessageBox.Show(this, $"配置文件访问被拒绝，暂时无法保存。\n\n{ex.Message}", "设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        };
-        var cancel = new Button { Text = "取消", Width = 88, Height = 30 };
-        cancel.Click += (_, _) => Close();
-        buttons.Controls.Add(save);
-        buttons.Controls.Add(cancel);
-        root.Controls.Add(buttons, 0, 2);
-
-        LoadSnapshot(settings);
-    }
-
-    private Control BuildPathGroup()
-    {
-        var group = new GroupBox { Text = "路径配置", Dock = DockStyle.Fill };
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 4, Padding = new Padding(8) };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
-        for (var i = 0; i < 4; i++) layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-        group.Controls.Add(layout);
-
-        AddPathRow(layout, 0, "默认工作目录", _workdir, true);
-        AddPathRow(layout, 1, "允许仓库根目录", _allowedRoots, false);
-        AddPathRow(layout, 2, "聊天记忆仓库", _memoryRepo, true);
-        _additionalDirs.ReadOnly = true;
-        _additionalDirs.BackColor = SystemColors.Control;
-        AddPathRow(layout, 3, "旧附加目录（诊断）", _additionalDirs, false);
-        return group;
-    }
-
-    private Control BuildReplyStyleGroup()
-    {
-        var group = new GroupBox { Text = "回复风格", Dock = DockStyle.Fill };
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 5, Padding = new Padding(8) };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-        group.Controls.Add(layout);
-
-        layout.Controls.Add(new Label { Text = "风格预设", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 0, 0);
-        _replyStylePreset.Dock = DockStyle.Fill;
-        _replyStylePreset.DropDownStyle = ComboBoxStyle.DropDownList;
-        _replyStylePreset.Items.Add("自定义");
-        foreach (var key in _presets.Keys) _replyStylePreset.Items.Add(key);
-        _replyStylePreset.SelectedIndexChanged += (_, _) =>
-        {
-            var selected = _replyStylePreset.SelectedItem as string;
-            if (string.IsNullOrWhiteSpace(selected) || selected == "自定义") return;
-            if (_presets.TryGetValue(selected, out var preset)) _replyStyleHint.Text = preset;
-        };
-        layout.Controls.Add(_replyStylePreset, 1, 0);
-
-        layout.Controls.Add(new Label { Text = "风格要求", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 0, 1);
-        _replyStyleRequest.Dock = DockStyle.Fill;
-        _replyStyleRequest.Multiline = true;
-        _replyStyleRequest.ScrollBars = ScrollBars.Vertical;
-        _replyStyleRequest.MaxLength = 2000;
-        _replyStyleRequest.PlaceholderText = "例如：回复像项目助理，先说结果，再说一句影响，不要解释思考过程。";
-        layout.Controls.Add(_replyStyleRequest, 1, 1);
-
-        var summarize = new Button { Text = "本地AI整理", Dock = DockStyle.Fill };
-        summarize.Click += async (_, _) =>
-        {
-            try
-            {
-                summarize.Enabled = false;
-                _replyStyleHint.Text = await _summarizeReplyStyleAsync(_replyStyleRequest.Text);
-                _replyStylePreset.SelectedItem = "自定义";
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, ex.Message, "本地AI整理", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            finally
-            {
-                summarize.Enabled = true;
-            }
-        };
-        layout.Controls.Add(summarize, 2, 1);
-
-        layout.Controls.Add(new Label { Text = "当前风格", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 0, 2);
-        _replyStyleHint.Dock = DockStyle.Fill;
-        _replyStyleHint.Multiline = true;
-        _replyStyleHint.ScrollBars = ScrollBars.Vertical;
-        _replyStyleHint.PlaceholderText = "例如：回复像项目助理，先说结果，再说一句影响，不要解释思考过程。";
-        layout.Controls.Add(_replyStyleHint, 1, 2);
-
-        var hint = new Label { Text = "将要求发送给已保存的本地模型；草稿需保存并重启后生效。", Dock = DockStyle.Fill, ForeColor = Color.DimGray, TextAlign = ContentAlignment.MiddleLeft };
-        layout.SetColumnSpan(hint, 2);
-        layout.Controls.Add(hint, 1, 3);
-        return group;
-    }
-
-    private void AddPathRow(TableLayoutPanel layout, int row, string label, TextBox box, bool browseFolder)
-    {
-        layout.Controls.Add(new Label { Text = label, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 0, row);
-        box.Dock = DockStyle.Fill;
-        layout.Controls.Add(box, 1, row);
-        var browse = new Button { Text = browseFolder ? "浏览" : "打开", Dock = DockStyle.Fill };
-        browse.Click += (_, _) =>
-        {
-            if (browseFolder)
-            {
-                using var dialog = new FolderBrowserDialog { SelectedPath = Directory.Exists(box.Text) ? box.Text : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) };
-                if (dialog.ShowDialog(this) == DialogResult.OK) box.Text = dialog.SelectedPath;
-                return;
-            }
-            var first = box.Text.Split(';', ',').Select(s => s.Trim()).FirstOrDefault(p => File.Exists(p) || Directory.Exists(p));
-            if (!string.IsNullOrWhiteSpace(first)) _openPath(first);
-        };
-        layout.Controls.Add(browse, 2, row);
-    }
-
-    private void LoadSnapshot(SettingsSnapshot settings)
-    {
-        _workdir.Text = settings.DefaultWorkDir;
-        _allowedRoots.Text = settings.AllowedRoots;
-        _memoryRepo.Text = settings.MemoryRepo;
-        _additionalDirs.Text = settings.AdditionalDirs;
-        _replyStyleHint.Text = settings.ReplyStyleHint;
-        _defaultExecutorId = settings.DefaultExecutorId;
-        _safetyPolicyProfile = settings.SafetyPolicyProfile;
-        _replyStylePreset.SelectedItem = ResolveReplyStylePreset(settings.ReplyStyleHint);
-    }
-
-    private SettingsSnapshot ReadSnapshot() => _initialSettings with
-    {
-        DefaultWorkDir = _workdir.Text,
-        AllowedRoots = _allowedRoots.Text,
-        MemoryRepo = _memoryRepo.Text,
-        ReplyStyleHint = _replyStyleHint.Text,
-        DefaultExecutorId = _defaultExecutorId,
-        SafetyPolicyProfile = _safetyPolicyProfile,
-    };
-
-    private string ResolveReplyStylePreset(string value)
-    {
-        foreach (var pair in _presets)
-        {
-            if (string.Equals(pair.Value, value, StringComparison.Ordinal)) return pair.Key;
-        }
-        return "自定义";
-    }
-}
-
-internal sealed class ConversationViewerForm : Form
-{
-    public ConversationViewerForm(
-        List<ConversationEntry> entries,
-        string dataDir,
-        Func<ConversationEntry, Task<ConversationEntry>>? detailLoader,
-        Func<HistorySearchQuery, List<HistorySearchHit>> searchHistory,
-        Func<List<HistorySearchHit>, string> formatHistoryResults,
-        Func<bool, string> getSyncStatusText,
-        Func<Task<string>> syncAllHistoryAsync)
-    {
-        Text = "会话记录查看";
-        Width = 1220;
-        Height = 820;
-        StartPosition = FormStartPosition.CenterParent;
-        Font = new Font("Microsoft YaHei UI", 9F);
-
-        var tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(12, 4) };
-        Controls.Add(tabs);
-
-        var header = new Label { Dock = DockStyle.Fill, Text = $"远端飞书会话优先，本地存档为辅：{dataDir}", TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.DimGray };
-        var conversationPage = new TabPage("会话记录");
-        var conversationRoot = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(10) };
-        conversationRoot.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        conversationRoot.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        conversationPage.Controls.Add(conversationRoot);
-        conversationRoot.Controls.Add(header, 0, 0);
-
-        var contentLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
-        contentLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 380));
-        contentLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        conversationRoot.Controls.Add(contentLayout, 0, 1);
-
-        var list = new ListBox { Dock = DockStyle.Fill, HorizontalScrollbar = true, DataSource = entries };
-        contentLayout.Controls.Add(list, 0, 0);
-
-        var rightPanel = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
-        rightPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 120));
-        rightPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        contentLayout.Controls.Add(rightPanel, 1, 0);
-
-        var metaBox = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 9F) };
-        rightPanel.Controls.Add(metaBox, 0, 0);
-
-        var contentBox = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Font = new Font("Consolas", 9F) };
-        rightPanel.Controls.Add(contentBox, 0, 1);
-
-        void RenderSync(ConversationEntry? entry)
-        {
-            if (entry is null)
-            {
-                metaBox.Text = "未选择会话";
-                contentBox.Text = "";
-                return;
-            }
-            metaBox.Text = string.Join(Environment.NewLine, new[]
-            {
-                $"名称: {entry.DisplayName}",
-                $"Channel: {entry.ChannelType}",
-                $"ChatType: {entry.ChatType}",
-                $"ChatId: {entry.ChatId}",
-                $"来源: {entry.Source}",
-                $"本地绑定: {(entry.HasLocalBinding ? "是" : "否")}",
-                $"Session: {entry.SessionId}",
-                $"SDK Session: {entry.SdkSessionId}",
-                $"CWD: {entry.WorkingDirectory}",
-                $"本地消息数: {entry.LocalMessageCount}",
-                $"Updated: {entry.LastUpdatedAt:yyyy-MM-dd HH:mm:ss}",
-                $"Summary: {entry.Summary}",
-            });
-            var builder = new StringBuilder();
-            foreach (var message in entry.Messages)
-            {
-                builder.AppendLine($"[{message.Index}] {message.Role} {message.CreatedAt:yyyy-MM-dd HH:mm:ss}");
-                builder.AppendLine(message.Content);
-                builder.AppendLine();
-            }
-            contentBox.Text = builder.ToString().TrimEnd();
-        }
-
-        async Task RenderAsync(ConversationEntry? entry)
-        {
-            if (entry is null)
-            {
-                RenderSync(null);
-                return;
-            }
-
-            if (!entry.RemoteLoaded && detailLoader is not null && string.Equals(entry.ChannelType, "feishu", StringComparison.OrdinalIgnoreCase) && !entry.Source.StartsWith("仅本地", StringComparison.OrdinalIgnoreCase))
-            {
-                metaBox.Text = $"正在读取远端飞书消息：{entry.DisplayName} ({entry.ChatId})";
-                contentBox.Text = "";
-                try
-                {
-                    await detailLoader(entry);
-                }
-                catch (Exception ex)
-                {
-                    entry.RemoteLoaded = true;
-                    entry.Messages = [new ConversationMessageView { Index = 1, Role = "system", Content = $"读取远端消息失败：{ex.Message}" }];
-                }
-            }
-
-            RenderSync(entry);
-        }
-
-        list.SelectedIndexChanged += async (_, _) => await RenderAsync(list.SelectedItem as ConversationEntry);
-        Shown += async (_, _) =>
-        {
-            if (entries.Count > 0) await RenderAsync(entries[0]);
-            else RenderSync(null);
-        };
-
-        tabs.TabPages.Add(conversationPage);
-        tabs.TabPages.Add(BuildHistorySearchPage(searchHistory, formatHistoryResults));
-        tabs.TabPages.Add(BuildSyncStatusPage(getSyncStatusText, syncAllHistoryAsync));
-    }
-
-    private static TabPage BuildHistorySearchPage(Func<HistorySearchQuery, List<HistorySearchHit>> searchHistory, Func<List<HistorySearchHit>, string> formatHistoryResults)
-    {
-        var page = new TabPage("历史索引");
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 4, Padding = new Padding(10) };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 78));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        page.Controls.Add(layout);
-
-        var chat = new TextBox { Dock = DockStyle.Fill };
-        var keyword = new TextBox { Dock = DockStyle.Fill };
-        var speaker = new TextBox { Dock = DockStyle.Fill };
-        var start = new TextBox { Dock = DockStyle.Fill, PlaceholderText = "2026-04-15 09:00" };
-        var end = new TextBox { Dock = DockStyle.Fill, PlaceholderText = "2026-04-15 18:00" };
-        var results = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Font = new Font("Consolas", 9F) };
-
-        layout.Controls.Add(new Label { Text = "群名/Chat", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 0, 0);
-        layout.Controls.Add(chat, 1, 0);
-        layout.Controls.Add(new Label { Text = "关键词", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 2, 0);
-        layout.Controls.Add(keyword, 3, 0);
-        layout.Controls.Add(new Label { Text = "发言人", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 4, 0);
-        layout.Controls.Add(speaker, 5, 0);
-        layout.Controls.Add(new Label { Text = "开始时间", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 0, 1);
-        layout.Controls.Add(start, 1, 1);
-        layout.Controls.Add(new Label { Text = "结束时间", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight }, 2, 1);
-        layout.Controls.Add(end, 3, 1);
-
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-        var search = new Button { Text = "检索历史", Width = 96, Height = 28 };
-        search.Click += (_, _) =>
-        {
-            try
-            {
-                var hits = searchHistory(new HistorySearchQuery(chat.Text, keyword.Text, speaker.Text, start.Text, end.Text));
-                results.Text = formatHistoryResults(hits);
-            }
-            catch (Exception ex)
-            {
-                results.Text = $"检索失败：{ex.Message}";
-            }
-        };
-        var clear = new Button { Text = "清空条件", Width = 96, Height = 28 };
-        clear.Click += (_, _) =>
-        {
-            chat.Clear();
-            keyword.Clear();
-            speaker.Clear();
-            start.Clear();
-            end.Clear();
-            results.Clear();
-        };
-        buttons.Controls.Add(search);
-        buttons.Controls.Add(clear);
-        layout.SetColumnSpan(buttons, 3);
-        layout.Controls.Add(buttons, 3, 2);
-        layout.SetColumnSpan(results, 6);
-        layout.Controls.Add(results, 0, 3);
-        return page;
-    }
-
-    private static TabPage BuildSyncStatusPage(Func<bool, string> getSyncStatusText, Func<Task<string>> syncAllHistoryAsync)
-    {
-        var page = new TabPage("同步状态");
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(10) };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        page.Controls.Add(layout);
-
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
-        var refresh = new Button { Text = "刷新状态", Width = 96, Height = 28 };
-        var syncAll = new Button { Text = "同步全部历史", Width = 118, Height = 28 };
-        var status = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Font = new Font("Consolas", 9F) };
-        refresh.Click += (_, _) => status.Text = getSyncStatusText(true);
-        syncAll.Click += async (_, _) =>
-        {
-            syncAll.Enabled = false;
-            try { status.Text = await syncAllHistoryAsync(); }
-            catch (Exception ex) { status.Text = $"同步失败：{ex.Message}"; }
-            finally { syncAll.Enabled = true; }
-        };
-        buttons.Controls.Add(refresh);
-        buttons.Controls.Add(syncAll);
-        layout.Controls.Add(buttons, 0, 0);
-        layout.Controls.Add(status, 0, 1);
-        status.Text = getSyncStatusText(true);
-        return page;
-    }
-}

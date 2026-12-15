@@ -80,7 +80,8 @@ export function renderBotBehavior(
   const parts: string[] = [];
   const name = bot.displayName && JSON.stringify(bot.displayName);
   if (name && !kept.includes('Your user-facing name in this channel is ' + name)
-      && !kept.includes('飞书助手显示名：' + name)) parts.push('当前渠道助手显示名：' + name);
+      && !kept.includes('飞书助手显示名：' + name)
+      && !kept.includes('当前渠道助手显示名：' + name)) parts.push('当前渠道助手显示名：' + name);
   for (const value of [bot.identity, bot.safety, textOnly ? undefined : bot.tools]) {
     if (!value || kept.includes(normalize(value))) continue;
     const document = Array.from(value);
@@ -350,6 +351,16 @@ export const AGENT_POLICY_REGISTRY: readonly AgentPolicyDefinition[] = [
     responsibility: 'Normalize current-message, reply, mention, attachment, history, document, and memory evidence into structured records, then resolve one primary reference focus before provider execution.',
     promptLines: [],
     tags: ['context', 'evidence', 'reply', 'reference', 'resolution'],
+  },
+  {
+    id: 'capability_router.group_text_only',
+    layerId: 'capability_router',
+    title: 'Text-only group answers',
+    responsibility: 'Keep current bot identity, safety guidance and admitted message evidence without mounting or describing a workspace.',
+    promptLines: [
+      '本轮仅在当前群内回答文字问题。只能使用本轮允许的消息与证据，不调用工具，不声称已操作，不输出动作、附件或内部配置。',
+    ],
+    tags: ['routing', 'group', 'evidence'],
   },
   {
     id: 'capability_router.standalone_advice',

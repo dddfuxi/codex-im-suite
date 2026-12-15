@@ -283,8 +283,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-architecture-docs.ps1
 - 修改开发版后，如果用户要求立即生效，运行 `scripts/sync-live-skill.ps1`，方向固定为“开发版 suite -> live skill”，不要手工复制零散文件。
 - `scripts/sync-live-skill.ps1` 必须在复制前构建 `packages/bridge-core` 和 `packages/bridge-runtime`，确保 live `dist/daemon.mjs` 与开发版源码一致；不要只复制源码后让旧 bundle 继续运行。
 - 开发修复默认止于开发版验证；只有当前任务已有用户明确授权“同步运行版 / 修 live / 现在机器人立刻生效”时，才执行官方同步入口并按授权重启。旧的自动同步约定不覆盖本文件第 1 节和当前用户指令。
-- 开发版窗口的 live 同步提示仍比较全量指纹和关键内容；已纳管的默认安装版使用独立版本摘要与更新中心，出现漂移先对账，不能直接全量覆盖。
-- 面板 `live.sync` / “一键同步”只允许执行开发版 suite -> live skill 同步；它不打包、不提交、不推送，也不自动重启 bridge。需要让 daemon 重新加载新代码时，必须把“同步”和“重启 bridge”作为两个明确步骤处理。
+- 开发版由目标诊断脚本对比指纹和关键内容；已纳管的默认安装版使用独立版本摘要与更新中心，出现漂移先对账，不能直接全量覆盖。
+- 面板不再接受 `live.sync`、旧会话查看器和 Git 发布命令，不能通过旧工具更新间接同步。升级保留受管更新中心。服务清单不得联网查新，明确检查并更新时才允许受限探测。MCP 命令按当次明确 ID 解析，禁止依赖上次选择；停止面板托管的进程须核对进程代际与清单绑定，失败保留记录。
 - 仅面板修复且 suite/live 的 runtime 或 core 版本存在漂移时，使用官方 `scripts/sync-live-skill.ps1 -ControlPanelOnly` 窄同步；默认只构建并部署 `CodexImSuiteControlPanel.exe` 及其 Web 资源，构建成功后才处理面板进程锁。预制候选须核对新旧面板哈希；经显式哈希校验，只允许配套安装固定的 `dist/mcp-credential-status-cli.mjs`，禁止覆盖不同内容。窄同步保留 Bridge、Core、其余 Runtime 文件和 WebView2 用户数据，使用系统临时目录的旧面板回退副本，并写入独立 `control-panel-deployment-receipt.json` 内容哈希回执；不得重写或伪造全量 live `.suite-release.json` 同步指纹。Bridge/Runtime 的全量同步同样需要明确授权和分叉检查。
 - 模型候选必须来自 Runtime 模型目录能力和共享 `panel-settings` 契约，查询或浏览器偏好不能自动切换已配置模型；版本提示必须分别核验面板部署回执与 Bridge/core 内容，commit 差异不得直接认作 Live 落后，窄同步不得冒充全量同步。
 - live 控制面板路径统一为 `C:\Users\admin\.codex\skills\claude-to-im\dist\control-panel\CodexImSuiteControlPanel.exe`；`scripts/sync-live-skill.ps1` 成功同步后应清理旧 `ClaudeToImControlPanel.exe` / `.pdb`，doctor、fingerprint 和 hash 检查只认正式入口。
