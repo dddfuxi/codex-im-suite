@@ -439,7 +439,8 @@ describe('bridge-manager permission safety', () => {
       await _testOnly.handleMessage(adapter, createInboundMessage(command, 'ou_viewer'));
 
       assert.equal(sent.length, 1, command);
-      assert.match(sent[0].text, /operator 或 owner/, command);
+      assert.match(sent[0].text, /^\/(cwd|projects)\b/.test(command) ? /只允许 owner/
+        : /^\/(bind|sessions)\b/.test(command) ? /仅限当前 Owner/ : /operator 或 owner/, command);
       assert.doesNotMatch(sent[0].text, /New session|Bound to session|Working directory set|Mode set|Bridge Status|Sessions|No task/, command);
     }
   });

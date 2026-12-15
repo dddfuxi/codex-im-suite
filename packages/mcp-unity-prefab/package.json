@@ -6,7 +6,7 @@
   "scripts": {
     "mcp": "tsx src/mcp-stdio.ts",
     "cli": "tsx src/cli.ts",
-    "build": "tsc",
+    "build": "tsc && node scripts/build-offline-mcp.mjs",
     "test": "node --test --import tsx src/__tests__/*.test.ts"
   },
   "dependencies": {
@@ -15,6 +15,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "esbuild": ">=0.27.4 <0.29",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   },

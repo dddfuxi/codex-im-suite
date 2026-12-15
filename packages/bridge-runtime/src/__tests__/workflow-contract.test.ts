@@ -12,6 +12,7 @@ const {
   completeWorkflowRun,
   failWorkflowRun,
   recordWorkflowRecoveryInfo,
+  recordWorkflowDeliveryState,
   setWorkflowExecutor,
   startWorkflowRun,
 } = await import('../workflow-status.js');
@@ -22,6 +23,16 @@ after(() => {
 });
 
 describe('workflow contract adapter', () => {
+  it('reports stored delivery progress independently of execution retry counters', () => {
+    const run = startWorkflowRun({ sessionId: 'delivery-contract', prompt: 'generated' });
+    recordWorkflowDeliveryState(run.id, { status: 'unknown', resultHash: 'a'.repeat(64), attempts: 2, sentParts: 1, totalParts: 3 });
+    const failed = failWorkflowRun(run.id, 'send outcome unknown')!;
+    const contract = toWorkflowRunContract(failed);
+    const delivery = contract.checkpoints.find((item) => item.kind === 'delivery');
+    assert.ok(delivery); assert.equal(delivery.payloadRef, 'delivery');
+    assert.match(delivery.summary, /unknown.*1\/3.*2/u);
+    assert.equal(delivery.recoverable, true);
+  });
   it('maps existing workflow runs into the shared workflow contract', () => {
     const run = startWorkflowRun({
       sessionId: 'contract-session',

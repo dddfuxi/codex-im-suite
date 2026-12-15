@@ -55,13 +55,25 @@ function buildRunCheckpoints(run: WorkflowRun): WorkflowCheckpoint[] {
       kind: 'retry',
       stage: run.status === 'retrying' ? 'executing' : 'failed',
       createdAt: run.retry.requestedAt || run.retry.claimedAt || run.retry.lastAttemptAt || run.updatedAt,
-      summary: `重试状态：${run.retry.status}，次数 ${run.retry.attempts}/${run.retry.maxAttempts}`,
+      summary: run.retry.mode === 'delivery'
+        ? `投递重试状态：${run.retry.status}，投递尝试 ${run.delivery?.attempts || 0} 次`
+        : `执行重试状态：${run.retry.status}，次数 ${run.retry.attempts}/${run.retry.maxAttempts}`,
       recoverable: run.recovery?.kind === 'recoverable',
       payloadRef: 'retry',
     });
   }
 
-  if (run.status === 'succeeded') {
+  if (run.delivery) {
+    checkpoints.push({
+      id: stableCheckpointId(run.id, 'delivery', run.delivery.status),
+      kind: 'delivery',
+      stage: run.delivery.status === 'succeeded' ? 'delivered' : 'finalizing',
+      createdAt: run.updatedAt,
+      summary: `${run.delivery.kind === 'partial_artifacts' ? '产物补交（原任务未完成）' : '投递'}状态：${run.delivery.status}，已确认 ${run.delivery.sentParts}/${run.delivery.totalParts} 项，尝试 ${run.delivery.attempts} 次`,
+      recoverable: run.status === 'failed' && (run.delivery.kind !== 'partial_artifacts'
+        || (run.delivery.totalParts > 1 && run.delivery.status !== 'succeeded')), payloadRef: 'delivery',
+    });
+  } else if (run.status === 'succeeded') {
     checkpoints.push({
       id: stableCheckpointId(run.id, 'delivery', 'succeeded'),
       kind: 'delivery',

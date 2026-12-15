@@ -1,0 +1,39 @@
+.bot-fleet { container-type:inline-size; min-width:0; display:grid; gap:18px; align-content:start; grid-template-columns:minmax(0,1fr) }
+.bot-fleet header, .bot-dialog footer, .bot-name>div, .bot-actions, .bot-primary, .bot-indicator {
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+}
+.bot-fleet header { justify-content:space-between }
+.bot-fleet h2 { font-weight:600; font-size:16px; margin:0 }
+.bot-fleet p { color:var(--text-muted); font-size:13px; margin:0; line-height:1.6; overflow-wrap:anywhere }
+.bot-fleet h2+p, .bot-name p { margin-top:5px }
+.bot-fleet .bot-notice, .bot-fleet .bot-error { padding:10px 12px; border-radius:6px; background:var(--accent-soft); color:var(--accent-strong) }
+.bot-fleet .bot-error { background:color-mix(in srgb, #cf553c 10%, var(--panel-strong)); color:var(--text); border-left:3px solid #cb523a }
+.bot-primary { color:white; background:#11715f; border:none; border-radius:6px; padding:8px 14px; justify-content:center }
+.bot-primary:not(:disabled):hover { background:#0b614f }
+.bot-list { border-block:1px solid var(--border) }
+.bot-row { display:grid; align-items:center; grid-template-columns:minmax(0,1fr) 164px 78px 78px 230px; gap:14px; padding:19px 10px }
+.bot-row+.bot-row { border-top:1px solid var(--border) }
+.bot-heading { background:var(--panel-muted); font-size:12px; padding-block:10px; color:var(--text-muted) }
+.bot-heading span:last-child, .bot-dialog footer, .bot-actions { justify-content:flex-end; text-align:right }
+.bot-name strong { font-size:14px; overflow-wrap:anywhere }
+.bot-name svg { color:var(--text-muted) }
+.bot-name span { font-size:11px; padding:2px 6px; color:var(--accent-strong); background:var(--accent-soft); border-radius:4px }
+.bot-row small { display:none; color:var(--text-muted); font-size:12px; margin-bottom:5px }
+.bot-indicator { gap:6px }
+.bot-indicator:before { content:""; width:7px; height:7px; border-radius:50%; background:var(--border-strong) }
+.bot-indicator[data-ok=true]:before { background:#21a476 }
+.bot-actions { gap:2px }
+.bot-actions .row-action { padding:7px 9px }
+.bot-actions .row-action:first-child { color:var(--accent-strong); font-weight:600 }
+.bot-dialog { width:min(420px, 90vw); background:var(--panel-strong); color:var(--text); border:1px solid var(--border); padding:24px; border-radius:12px }
+.bot-dialog::backdrop { background:#11252f55 }
+.bot-dialog form { display:grid; gap:17px }
+.bot-dialog label { display:grid; gap:7px; font-weight:600 }
+.bot-dialog :is(input, select) { min-width:0; width:100%; padding:9px; border-radius:6px; border:1px solid var(--border-strong); color:var(--text); background:var(--panel-strong); font:inherit; font-weight:400 }
+@container (max-width: 835px) {
+  .bot-row { grid-template-columns: minmax(0,1.7fr) 1fr 1fr; gap:14px; padding:16px 2px }
+  .bot-heading { display:none }
+  .bot-row small { display:block }
+  .bot-name, .bot-actions { grid-column:1/-1 }
+  .bot-actions { justify-content:flex-start; margin-left:-8px }
+}

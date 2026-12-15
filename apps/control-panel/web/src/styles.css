@@ -2763,6 +2763,37 @@ button:disabled {
   font-size: 12px;
 }
 
+.feishu-person-id {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.feishu-person-id summary {
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px 0;
+  cursor: pointer;
+}
+
+.feishu-person-id summary:hover {
+  color: var(--accent-strong);
+}
+
+.feishu-person-id > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+.feishu-person-id code {
+  user-select: all;
+  color: var(--text-soft);
+}
+
 .run-card {
   padding: 10px;
   border: 1px solid var(--border);
@@ -3263,7 +3294,7 @@ button:disabled {
 }
 
 @media (max-width: 1099px) {
-  .scheduled-task-summary {
+  .summary-grid.scheduled-task-summary {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
@@ -3487,6 +3518,19 @@ button:disabled {
 
   .live-sync-copy {
     white-space: normal;
+  }
+
+  .scheduled-task-summary {
+    gap: 8px;
+  }
+
+  .scheduled-task-summary .metric {
+    padding: 8px;
+    gap: 4px;
+  }
+
+  .scheduled-task-summary .metric strong {
+    font-size: 19px;
   }
 
   .summary-grid,

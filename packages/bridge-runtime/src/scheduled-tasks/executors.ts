@@ -5,7 +5,7 @@ import {
   isRetryableScheduledTaskError,
   type ScheduledTaskErrorKind,
 } from './errors.js';
-import type { ScheduledTaskExecutionResult } from './service.js';
+import { scheduledTaskCancelledResult, type ScheduledTaskExecutionResult } from './service.js';
 import type {
   ScheduledTaskDeliveryPayload,
   ScheduledTaskRun,
@@ -17,6 +17,9 @@ export type ScheduledActionResult =
       ok: true;
       deliveryPayload?: ScheduledTaskDeliveryPayload;
       summary?: string;
+      /** Set by a trusted controlled tool for a successful check with no new alert. */
+      suppressDelivery?: true;
+      inspection?: ScheduledTaskRun['inspection'];
       sessionId?: string;
       provider?: string;
       model?: string;
@@ -38,6 +41,7 @@ export type ExecuteScheduledTaskRunOptions = {
   executeAction: () => Promise<ScheduledActionResult>;
   deliver: (payload: ScheduledTaskDeliveryPayload) => Promise<ScheduledDeliveryResult>;
   sleep?: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
 };
 
 export type RetryScheduledTaskDeliveryOptions = {
@@ -46,6 +50,7 @@ export type RetryScheduledTaskDeliveryOptions = {
   payload: ScheduledTaskDeliveryPayload;
   deliver: (payload: ScheduledTaskDeliveryPayload) => Promise<ScheduledDeliveryResult>;
   sleep?: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
 };
 
 function retryDelay(task: VersionedScheduledTask, retryIndex: number): number {
@@ -72,21 +77,57 @@ function canReplayAction(
   return task.action.kind === 'controlled_tool' && task.action.idempotent === true;
 }
 
+async function waitForRetry(
+  ms: number,
+  sleep?: (ms: number) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) return false;
+  if (!sleep) {
+    try { await delay(ms, undefined, { signal }); }
+    catch (error) { if (!signal?.aborted) throw error; }
+    return !signal?.aborted;
+  }
+  if (!signal) {
+    await sleep(ms);
+    return true;
+  }
+
+  let onAbort: () => void = () => {};
+  const cancelled = new Promise<void>((resolve) => { onAbort = resolve; });
+  signal.addEventListener('abort', onAbort, { once: true });
+  try {
+    await Promise.race([sleep(ms), cancelled]);
+    return !signal.aborted;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export async function retryScheduledTaskDelivery(
   options: RetryScheduledTaskDeliveryOptions,
 ): Promise<ScheduledTaskExecutionResult> {
-  const sleep = options.sleep ?? (async (ms: number) => {
-    await delay(ms);
-  });
   let deliveryRetryIndex = 0;
+  const cancelled = () => scheduledTaskCancelledResult({
+    deliveryStatus: deliveryRetryIndex === 0 ? 'not_requested' : 'unknown',
+    executionStarted: options.run.executionStarted ?? true,
+  });
   while (true) {
-    const delivered = await options.deliver(options.payload);
+    if (options.signal?.aborted) return cancelled();
+    let delivered: ScheduledDeliveryResult;
+    try {
+      delivered = await options.deliver(options.payload);
+    } catch (error) {
+      if (options.signal?.aborted) return scheduledTaskCancelledResult({ deliveryStatus: 'unknown', executionStarted: true });
+      throw error;
+    }
     if (delivered.ok) {
-      return {
+      const result: ScheduledTaskExecutionResult = {
         executionStatus: 'ok',
         deliveryStatus: 'delivered',
         deliveryPayload: options.payload,
         summary: options.run.summary,
+        inspection: options.run.inspection,
         sessionId: options.run.sessionId,
         provider: options.run.provider,
         model: options.run.model,
@@ -94,7 +135,9 @@ export async function retryScheduledTaskDelivery(
         cardId: delivered.cardId,
         executionStarted: options.run.executionStarted ?? true,
       };
+      return options.signal?.aborted ? scheduledTaskCancelledResult(result) : result;
     }
+    if (options.signal?.aborted) return scheduledTaskCancelledResult({ deliveryStatus: 'unknown', executionStarted: true });
     const errorKind = delivered.errorKind ?? classifyScheduledTaskError(delivered.error);
     if (!canRetry(options.task, errorKind, deliveryRetryIndex)) {
       return {
@@ -104,28 +147,36 @@ export async function retryScheduledTaskDelivery(
         errorKind,
         error: delivered.error,
         summary: options.run.summary,
+        inspection: options.run.inspection,
         sessionId: options.run.sessionId,
         provider: options.run.provider,
         model: options.run.model,
         executionStarted: options.run.executionStarted ?? true,
       };
     }
-    await sleep(retryDelay(options.task, deliveryRetryIndex));
+    const retryIn = retryDelay(options.task, deliveryRetryIndex);
     deliveryRetryIndex += 1;
+    if (!await waitForRetry(retryIn, options.sleep, options.signal)) return cancelled();
   }
 }
 
 export async function executeScheduledTaskRun(
   options: ExecuteScheduledTaskRunOptions,
 ): Promise<ScheduledTaskExecutionResult> {
-  const sleep = options.sleep ?? (async (ms: number) => {
-    await delay(ms);
-  });
-
   let action: ScheduledActionResult;
   let actionRetryIndex = 0;
+  let executionStarted = false;
+  const cancelled = () => scheduledTaskCancelledResult({ executionStarted });
   while (true) {
-    action = await options.executeAction();
+    if (options.signal?.aborted) return cancelled();
+    try {
+      action = await options.executeAction();
+    } catch (error) {
+      if (options.signal?.aborted) return scheduledTaskCancelledResult({ executionStarted: true });
+      throw error;
+    }
+    executionStarted ||= action.ok || action.executionStarted === true;
+    if (options.signal?.aborted) return cancelled();
     if (action.ok) break;
     const errorKind = action.errorKind ?? classifyScheduledTaskError(action.error);
     if (!canReplayAction(options.task, action) || !canRetry(options.task, errorKind, actionRetryIndex)) {
@@ -134,18 +185,20 @@ export async function executeScheduledTaskRun(
         deliveryStatus: 'not_requested',
         errorKind,
         error: action.error,
-        executionStarted: action.executionStarted,
+        executionStarted: executionStarted || action.executionStarted,
       };
     }
-    await sleep(retryDelay(options.task, actionRetryIndex));
+    if (!await waitForRetry(retryDelay(options.task, actionRetryIndex), options.sleep, options.signal)) return cancelled();
     actionRetryIndex += 1;
   }
 
-  if (options.task.delivery.mode === 'none') {
+  if (options.task.delivery.mode === 'none'
+      || (options.task.action.kind === 'controlled_tool' && action.suppressDelivery === true)) {
     return {
       executionStatus: 'ok',
       deliveryStatus: 'not_requested',
       deliveryPayload: action.deliveryPayload,
+      inspection: action.inspection,
       summary: action.summary,
       sessionId: action.sessionId,
       provider: action.provider,
@@ -155,7 +208,7 @@ export async function executeScheduledTaskRun(
   }
 
   const payload = action.deliveryPayload;
-  if (!payload) {
+  if (!payload || (!payload.text?.trim() && !payload.files?.length && !payload.images?.length)) {
     return {
       executionStatus: 'ok',
       deliveryStatus: 'failed',
@@ -173,6 +226,7 @@ export async function executeScheduledTaskRun(
     task: options.task,
     run: {
       ...options.run,
+      inspection: action.inspection,
       summary: action.summary,
       sessionId: action.sessionId,
       provider: action.provider,
@@ -181,7 +235,8 @@ export async function executeScheduledTaskRun(
     },
     payload,
     deliver: options.deliver,
-    sleep,
+    sleep: options.sleep,
+    signal: options.signal,
   });
 }
 

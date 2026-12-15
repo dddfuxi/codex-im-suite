@@ -248,11 +248,14 @@ describe('McpBridge manifest discovery', () => {
         type: 'stdio',
         enabled: true,
       });
+      writeJson(path.join(suiteRoot, 'config', 'mcp.d', 'shadowed.json'), {
+        id: 'userMcp', displayName: 'Suite default MCP', type: 'stdio', enabled: true,
+      });
       writeJson(path.join(ctiHome, 'extensions', 'manifests', 'mcp.d', 'user.json'), {
         id: 'userMcp',
         displayName: 'User MCP',
         type: 'stdio',
-        enabled: true,
+        enabled: false,
       });
 
       process.env.CODEX_IM_SUITE_ROOT = suiteRoot;
@@ -265,6 +268,8 @@ describe('McpBridge manifest discovery', () => {
         ['bundledMcp', 'userMcp'],
       );
       assert.ok(manifests.find((manifest) => manifest.id === 'userMcp')?.manifestPath.includes('extensions'));
+      assert.equal(manifests.find((manifest) => manifest.id === 'userMcp')?.enabled, false);
+      assert.equal(manifests.find((manifest) => manifest.id === 'userMcp')?.displayName, 'User MCP');
     } finally {
       if (previousSuiteRoot === undefined) delete process.env.CODEX_IM_SUITE_ROOT;
       else process.env.CODEX_IM_SUITE_ROOT = previousSuiteRoot;
@@ -458,6 +463,7 @@ describe('McpBridge manifest discovery', () => {
         "while ($line = [Console]::In.ReadLine()) {",
         "  if (-not $line.Trim()) { continue }",
         "  $msg = $line | ConvertFrom-Json",
+        "  if ($msg.method -eq 'notifications/initialized') { continue }",
         "  $id = $msg.id",
         "  if ($msg.method -eq 'initialize') {",
         "    $result = @{ protocolVersion = '2024-11-05'; capabilities = @{}; serverInfo = @{ name = 'fake'; version = '1.0.0' } }",
@@ -519,25 +525,55 @@ describe('McpBridge manifest discovery', () => {
     });
   });
 
-  it('does not mark HTTP MCP healthy when the configured resource reports no session', async () => {
-    await withFakeMcpHttpServer('{"success":true,"instance_count":0,"instances":[]}', async (url) => {
-      const health = await new McpBridge(baseConfig).checkHealth({
+  it('blocks Unity status, discovery and dispatch when the instance resource reports no Editor', async () => {
+    await withFakeUnityMcpHttpServer({
+      resourceText: '{"success":true,"instance_count":0,"instances":[]}',
+      dataPath: path.join(process.cwd(), 'Assets'),
+    }, async (url, calls) => {
+      const bridge = new McpBridge(baseConfig);
+      const manifest = {
         id: 'unityMCP',
         displayName: 'Unity MCP',
-        type: 'http',
+        type: 'http' as const,
         cwd: process.cwd(),
         healthCheck: {
-          kind: 'mcp-http-resource',
+          kind: 'mcp-http-resource' as const,
           url,
           resourceUri: 'mcpforunity://instances',
           successRegex: '\\\\?"instance_count\\\\?"\\s*:\\s*[1-9][0-9]*',
           failureRegex: '\\\\?"instance_count\\\\?"\\s*:\\s*0',
         },
         manifestPath: 'unity-mcp.json',
-      });
+      };
 
+      const health = await bridge.checkHealth(manifest);
       assert.equal(health.ok, false);
-      assert.match(health.message, /资源健康检查未通过/);
+      assert.match(health.message, /没有连接 Unity Editor/u);
+      await assert.rejects(bridge.listTools(manifest), { code: 'editor_disconnected' });
+      let dispatched = false;
+      await assert.rejects(bridge.callTool(manifest, 'manage_camera', { action: 'screenshot' }, {
+        onToolDispatch: () => { dispatched = true; },
+      }), { code: 'editor_disconnected' });
+      assert.equal(dispatched, false);
+      assert.equal(calls.toolCalls, 0);
+      assert.equal(calls.resourceReads, 3);
+    });
+  });
+
+  it('does not accept a positive Unity count hidden in ambiguous instance data', async () => {
+    await withFakeUnityMcpHttpServer({
+      resourceText: '{"instance_count":0,"data":{"instance_count":1,"instances":[{"name":"private-marker"}]}}',
+      dataPath: path.join(process.cwd(), 'Assets'),
+    }, async (url, calls) => {
+      const bridge = new McpBridge(baseConfig);
+      const manifest = { id: 'unityMCP', type: 'http' as const, cwd: process.cwd(), manifestPath: 'unity-mcp.json',
+        healthCheck: { kind: 'mcp-http-resource' as const, url, resourceUri: 'mcpforunity://instances' } };
+      await assert.rejects(bridge.callTool(manifest, 'manage_camera', { action: 'screenshot' }), error => {
+        assert.equal((error as { code: string }).code, 'invalid_instance_resource');
+        assert.doesNotMatch((error as Error).message, /private-marker/u);
+        return true;
+      });
+      assert.equal(calls.toolCalls, 0);
     });
   });
 
@@ -614,8 +650,7 @@ describe('McpBridge manifest discovery', () => {
 
         assert.equal(health.ok, false);
         assert.match(health.message, /Unity MCP 当前连接项目/);
-        assert.match(health.message, /ConfiguredGame/);
-        assert.match(health.message, /OtherGame/);
+        assert.doesNotMatch(health.message, /ConfiguredGame|OtherGame/);
       });
     } finally {
       fs.rmSync(tempRoot, { recursive: true, force: true });

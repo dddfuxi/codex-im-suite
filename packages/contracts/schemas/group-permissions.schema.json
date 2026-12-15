@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codex-im-suite.local/schemas/group-permissions.schema.json",
+  "title": "GroupPermissionSnapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "groups"],
+  "properties": {
+    "protocol": { "const": "cti-feishu-group-permissions/v1" },
+    "groups": { "type": "array", "maxItems": 512, "items": { "$ref": "#/$defs/group" } }
+  },
+  "$defs": {
+    "denied": {
+      "type": "array", "uniqueItems": true, "maxItems": 6,
+      "items": { "enum": ["ask", "documents", "tools", "attachments", "cancel", "redeliver"] }
+    },
+    "member": {
+      "type": "object", "additionalProperties": false, "required": ["userId", "denied"],
+      "properties": {
+        "userId": { "type": "string", "pattern": "^ou_[A-Za-z0-9_-]{1,120}$" },
+        "denied": { "$ref": "#/$defs/denied" }
+      }
+    },
+    "group": {
+      "type": "object", "additionalProperties": false, "required": ["chatId", "denied", "members"],
+      "properties": {
+        "chatId": { "type": "string", "pattern": "^oc_[A-Za-z0-9_-]{1,120}$" },
+        "denied": { "$ref": "#/$defs/denied" },
+        "members": { "type": "array", "maxItems": 2048, "items": { "$ref": "#/$defs/member" } }
+      }
+    },
+    "read": {
+      "type": "object", "additionalProperties": false, "required": ["revision", "snapshot"],
+      "properties": {
+        "revision": { "type": "string", "pattern": "^(missing|[A-F0-9]{64})$" },
+        "snapshot": { "$ref": "#" }
+      }
+    },
+    "save": {
+      "type": "object", "additionalProperties": false, "required": ["expectedRevision", "snapshot"],
+      "properties": {
+        "expectedRevision": { "type": "string", "pattern": "^(missing|[A-F0-9]{64})$" },
+        "snapshot": { "$ref": "#" }
+      }
+    }
+  }
+}

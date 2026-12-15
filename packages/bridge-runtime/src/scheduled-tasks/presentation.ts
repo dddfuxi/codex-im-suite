@@ -1,7 +1,7 @@
 export type ScheduledTaskCardSummary = {
   taskId: string;
   name: string;
-  actionKind: 'notify' | 'agent_turn' | 'controlled_tool';
+  actionKind: 'notify' | 'agent_turn' | 'controlled_tool' | 'check_in';
   scheduleKind: 'at' | 'every' | 'cron';
   timezone?: string;
   nextRunAt?: string;
@@ -18,6 +18,7 @@ export type ScheduledTaskFailureCardSummary = {
 };
 
 function actionLabel(kind: ScheduledTaskCardSummary['actionKind']): string {
+  if (kind === 'check_in') return '互动打卡';
   if (kind === 'agent_turn') return '动态 Agent 任务';
   if (kind === 'controlled_tool') return '受控工具任务';
   return '固定通知';

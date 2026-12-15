@@ -170,3 +170,23 @@ export function computeNextScheduledAt(
   }).nextRun(new Date(afterMs));
   return next?.toISOString();
 }
+
+/** Find one latest due slot without iterating over a potentially years-long backlog. */
+export function computeLatestScheduledAt(schedule: ScheduledTaskSchedule, notBefore: string, atOrBefore: string): string | undefined {
+  const normalized = normalizeScheduledTaskSchedule(schedule);
+  const floorMs = Date.parse(notBefore);
+  const nowMs = Date.parse(atOrBefore);
+  if (!Number.isFinite(floorMs) || !Number.isFinite(nowMs)) throw new Error('invalid_scheduled_task_window');
+  if (floorMs > nowMs) return undefined;
+  let latest: Date | undefined;
+  if (normalized.kind === 'at') latest = new Date(normalized.at);
+  else if (normalized.kind === 'every') {
+    const anchorMs = Date.parse(normalized.anchorAt);
+    if (nowMs < anchorMs) return undefined;
+    latest = new Date(anchorMs + Math.floor((nowMs - anchorMs) / normalized.everyMs) * normalized.everyMs);
+  } else {
+    latest = new Cron(normalized.expression, { timezone: normalized.timezone, catch: false })
+      .previousRuns(1, new Date(nowMs + 1))[0];
+  }
+  return latest && latest.getTime() >= floorMs && latest.getTime() <= nowMs ? latest.toISOString() : undefined;
+}

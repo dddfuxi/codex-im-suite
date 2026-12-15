@@ -34,6 +34,7 @@ function getBindingsHome(): string {
 
 export interface MavisSessionBinding {
   bridgeSessionId: string;
+  managedScope?: string;
   sourceChannelType?: string;
   sourceChatId?: string;
   sourceThreadId?: string;

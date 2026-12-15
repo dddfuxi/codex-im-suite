@@ -1,3 +1,5 @@
+import { readCodexTurnTimeoutSeconds } from '@codex-im-suite/contracts/workflow';
+
 export type WorkflowFailureCategory =
   | 'empty'
   | 'authentication'
@@ -18,6 +20,9 @@ export interface WorkflowFailureRetryDecision {
     | 'provider_protocol_requires_configuration'
     | 'invalid_request_requires_correction'
     | 'cancelled_must_not_restart'
+    | 'execution_deadline_must_not_restart'
+    | 'oss_terminal_must_not_restart'
+    | 'tool_plan_requires_correction'
     | 'transient_failure_retry_once'
     | 'unknown_failure_retry_once';
 }
@@ -145,6 +150,20 @@ export function normalizeWorkflowFailureText(error: unknown): string {
  */
 export function decideWorkflowFailureRetry(error: unknown): WorkflowFailureRetryDecision {
   const text = normalizeWorkflowFailureText(error);
+  const lines = text.split('\n');
+  if (lines.some((line) => readCodexTurnTimeoutSeconds(line) !== undefined
+    || /^codex oss (?:规划工具步骤|整理最终回复|生成回复)时达到 \d+ 秒运行时限[。.]?$/u.test(line)
+    || /^(?:未完成:\s*)?(?:配置动作|兼容 api) (?:规划工具步骤|执行工具|整理最终回复)时达到整轮运行时限\(\d+ 毫秒\)(?:;mcp 动作已提交,执行结果未确认)?[。.]?$/u.test(line))) {
+    return { category: 'cancelled', autoRetry: false, reasonCode: 'execution_deadline_must_not_restart' };
+  }
+  // Persisted errors may only make retry more conservative. Recovery authorization
+  // comes from the typed host callback and the independently verified artifacts.
+  if (lines.some((line) => /^codex oss (?:规划工具步骤|整理最终回复|生成回复)时(?:未收到完整终态|输出不符合协议|子进程失败)[。.]?$/u.test(line))) {
+    return { category: 'provider_protocol', autoRetry: false, reasonCode: 'oss_terminal_must_not_restart' };
+  }
+  if (lines.some((line) => /^(?:未完成:\s*)?(?:模型没有返回符合本轮要求的工具计划|工具规划超时),未派发工具[。.]?$/u.test(line))) {
+    return { category: 'provider_protocol', autoRetry: false, reasonCode: 'tool_plan_requires_correction' };
+  }
   if (!text) {
     return {
       category: 'empty',

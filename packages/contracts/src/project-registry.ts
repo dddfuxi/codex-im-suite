@@ -67,7 +67,8 @@ export function isSameOrChildProjectPath(candidate: string, root: string): boole
   const candidateKey = comparePathKey(candidateNormalized);
   const rootKey = comparePathKey(rootNormalized);
   const separator = isWindowsPath(rootNormalized) ? '\\' : '/';
-  return candidateKey === rootKey || candidateKey.startsWith(`${rootKey}${separator}`);
+  const childPrefix = rootKey.endsWith(separator) ? rootKey : `${rootKey}${separator}`;
+  return candidateKey === rootKey || candidateKey.startsWith(childPrefix);
 }
 
 function requireRecord(value: unknown, error: string): Record<string, unknown> {

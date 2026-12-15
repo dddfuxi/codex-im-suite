@@ -16,6 +16,25 @@ if (-not $ManifestDir) {
 $ctiHome = if ([string]::IsNullOrWhiteSpace($env:CTI_HOME)) { Join-Path $env:USERPROFILE '.claude-to-im' } else { [string]$env:CTI_HOME }
 $overlayManifestDir = Join-Path $ctiHome 'extensions\manifests\mcp.d'
 
+function Expand-CodexRegistrationValue([string]$Value) {
+    # Only layout/workspace placeholders belong in registration arguments.
+    # Do not expand arbitrary config.env keys or Windows environment variables into argv.
+    $placeholders = @{
+        SUITE_ROOT = $suiteRoot
+        CTI_HOME = $ctiHome
+        USERPROFILE = $env:USERPROFILE
+        CTI_UNITY_PROJECT_PATH = [string]$config['CTI_UNITY_PROJECT_PATH']
+        CTI_DEFAULT_WORKDIR = [string]$config['CTI_DEFAULT_WORKDIR']
+        CTI_MEMORY_REPO_DIR = [string]$config['CTI_MEMORY_REPO_DIR']
+    }
+    return [regex]::Replace($Value, '\$\{([A-Z_]+)\}', {
+        param($match)
+        $key = $match.Groups[1].Value
+        if ($placeholders.ContainsKey($key)) { return [string]$placeholders[$key] }
+        return $match.Value
+    })
+}
+
 $codex = Get-Command codex -ErrorAction SilentlyContinue
 if (-not $codex) {
     throw "codex CLI missing from PATH."
@@ -29,10 +48,14 @@ foreach ($dir in @($ManifestDir, $overlayManifestDir)) {
 }
 
 $manifestsById = [ordered]@{}
+$credentialManagedIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($file in $files) {
     $item = Get-Content -LiteralPath $file.FullName -Encoding UTF8 -Raw | ConvertFrom-Json
     $id = [string]$item.id
     if ([string]::IsNullOrWhiteSpace($id)) { continue }
+    if ($null -ne $item.PSObject.Properties['requiredEnvironment']) {
+        [void]$credentialManagedIds.Add($id)
+    }
     $manifestsById[$id] = [pscustomobject]@{
         Item = $item
         File = $file
@@ -43,19 +66,24 @@ foreach ($entry in $manifestsById.Values) {
     $item = $entry.Item
     if ($item.enabled -eq $false) { continue }
     if ($item.type -ne 'stdio' -and $item.type -ne 'http') { continue }
+    if ($item.type -eq 'stdio' -and $item.isolation.cwdMode -eq 'turn_primary') { continue }
+    if ($credentialManagedIds.Contains([string]$item.id)) {
+        Write-Warning "skip $($item.id) because its credentials are managed by Bridge Runtime."
+        continue
+    }
 
     $name = if ($item.registerName) { [string]$item.registerName } else { [string]$item.id }
-    $launcher = Expand-SuiteValue -Value ([string]$item.launcher) -SuiteRoot $suiteRoot -Config $config
+    $launcher = Expand-CodexRegistrationValue ([string]$item.launcher)
     $healthUrl = $null
     if ($item.healthCheck -and $item.healthCheck.url) {
-        $healthUrl = Expand-SuiteValue -Value ([string]$item.healthCheck.url) -SuiteRoot $suiteRoot -Config $config
+        $healthUrl = Expand-CodexRegistrationValue ([string]$item.healthCheck.url)
     }
     $envArgs = @()
     if ($item.env) {
         foreach ($property in $item.env.PSObject.Properties) {
             $key = [string]$property.Name
             if ([string]::IsNullOrWhiteSpace($key)) { continue }
-            $value = Expand-SuiteValue -Value ([string]$property.Value) -SuiteRoot $suiteRoot -Config $config
+            $value = Expand-CodexRegistrationValue ([string]$property.Value)
             $envArgs += @('--env', "$key=$value")
         }
     }

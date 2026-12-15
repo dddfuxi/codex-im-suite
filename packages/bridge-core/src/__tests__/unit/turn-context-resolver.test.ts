@@ -21,6 +21,27 @@ function evidence(input: Partial<TurnEvidenceItem> & Pick<TurnEvidenceItem, 'id'
 }
 
 describe('turn context resolver', () => {
+  it('avoids echoing only the exact native request and keeps identity and time in the projection', async () => {
+    const input = { sessionId: 's', channelType: 'feishu', chatId: 'oc_current', messageId: 'om_current',
+      currentActor: { id: 'ou_sender', type: 'human' as const }, currentTimestamp: 1700000000000,
+      currentText: '本轮独有的原文'.repeat(80) };
+    const turn = await resolveStructuredTurnContext({ ...input, providerPrompt: input.currentText });
+    assert.equal(turn.envelope.evidence[0].content, input.currentText);
+    assert.ok(turn.prompt.length < 480 && !turn.prompt.includes('本轮独有的原文'));
+    const projection = JSON.parse(turn.prompt.split('\n')[1]);
+    assert.deepEqual(projection.primaryEvidenceIds, ['current-message']);
+    assert.deepEqual(projection.evidence.actor, input.currentActor);
+    assert.equal(projection.evidence.timestamp, input.currentTimestamp);
+    assert.equal(projection.evidence.source, 'platform_event');
+    assert.match(turn.prompt, /权限或工具证据/);
+    const different = await resolveStructuredTurnContext({ ...input, providerPrompt: '改写后的提示' });
+    assert.equal(different.prompt.split(input.currentText).length, 2);
+    const referenced = await resolveStructuredTurnContext({ ...input, providerPrompt: input.currentText,
+      platformEvidence: [evidence({ id: 'reply', kind: 'message', relation: 'native_reply', content: '被引用的原文' })] });
+    assert.match(referenced.prompt, /被引用的原文/);
+    assert.match(referenced.prompt, /supportingEvidence/);
+    assert.doesNotMatch(referenced.prompt, /contentFrom/);
+  });
   it('counts normalized mentions and attachments as platform evidence', async () => {
     const resolved = await resolveStructuredTurnContext({
       sessionId: 'session-platform-evidence',

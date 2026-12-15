@@ -29,6 +29,11 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Any(arg => arg.StartsWith(OwnerPanelStdio.Switch, StringComparison.OrdinalIgnoreCase)))
+        {
+            Environment.ExitCode = OwnerPanelStdio.Run(args);
+            return;
+        }
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         ApplicationConfiguration.Initialize();
         if (args.Any(arg => string.Equals(arg, "--api-only", StringComparison.OrdinalIgnoreCase)))
@@ -37,16 +42,18 @@ internal static class Program
             form.RunControlApiOnlyAsync().GetAwaiter().GetResult();
             return;
         }
-        Application.Run(new MainForm());
+        using var panel = new MainForm();
+        panel.RunFleetWindow();
     }
 }
 
 internal sealed partial class MainForm : Form
 {
-    private const string WebHostName = "control-panel.local";
+    private readonly CancellationTokenSource _panelCommandLifetime = new();
     private const string MediaHostName = "control-panel-media.local";
     private const string OfficialControlPanelExeName = "CodexImSuiteControlPanel.exe";
     private const string LegacyControlPanelExeName = "ClaudeToImControlPanel.exe";
+    private const string ModelReplyStyleCommand = "settings.summarizeReplyStyle";
     private const string MemoryV2Schema = "codex-im-suite/memory/v2";
     private const uint CodePageGb2312 = 936;
     private static readonly string[] OllamaRelativeExecutableCandidates =
@@ -58,8 +65,8 @@ internal sealed partial class MainForm : Form
     private readonly string _skillDir;
     private readonly string _ctiHome;
     private readonly string _configPath;
-    private readonly string _daemonScript;
     private readonly string _registerMcpScript;
+    private readonly SuiteTargetResolver.PanelCatalogTarget? _catalogTarget;
     private readonly string _manifestDir;
     private readonly string _skillsManifestDir;
     private readonly string _pluginsManifestDir;
@@ -91,7 +98,6 @@ internal sealed partial class MainForm : Form
     private readonly string _statusJsonPath;
     private readonly string _mcpServiceStatePath;
     private readonly string _localLlmStatusPath;
-    private readonly string _localModelCapabilityPath;
     private readonly string _executorStatusPath;
     private readonly string _executorSessionDefaultsPath;
     private readonly string _workflowStatusPath;
@@ -104,6 +110,7 @@ internal sealed partial class MainForm : Form
     private readonly string _webDiagnosticsLogPath;
     private readonly string _deletedSessionsPath;
     private readonly string _permissionsPath;
+    private readonly PermissionSnapshotFile _permissionFile;
     private readonly object _permissionFileLock = new();
     private FileSystemWatcher? _manifestWatcher;
     private readonly List<FileSystemWatcher> _manifestWatchers = [];
@@ -137,8 +144,9 @@ internal sealed partial class MainForm : Form
     private int _webSessionDetailRequestCount;
 
     private Dictionary<string, string> _config = new(StringComparer.OrdinalIgnoreCase);
+    private string _configuredRuntimeBackend = "claude";
     private List<McpManifest> _manifests = [];
-    private static readonly Dictionary<string, string> ReplyStylePresets = new(StringComparer.Ordinal)
+    internal static readonly Dictionary<string, string> ReplyStylePresets = new(StringComparer.Ordinal)
     {
         ["专业简洁"] = "回复保持专业简洁，先说结果，再说一句必要影响，不展开思考过程。",
         ["自然轻松"] = "语气自然轻松一点，像在直接回消息，但仍然先说结果，不要啰嗦。",
@@ -151,21 +159,21 @@ internal sealed partial class MainForm : Form
     {
         _skillDir = FindSkillDir();
         _suiteRoot = FindSuiteRoot(_skillDir);
-        _ctiHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude-to-im");
+        _ctiHome = SuiteTargetResolver.ResolveRuntimeHome(
+            Environment.GetEnvironmentVariable("CTI_HOME"), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        _fleet = new BotFleet(_ctiHome);
+        if (_fleet.IsChild)
+            Environment.SetEnvironmentVariable("LARKSUITE_CLI_CONFIG_DIR", Path.Combine(_ctiHome, "runtime", "lark-cli"));
         _configPath = Path.Combine(_ctiHome, "config.env");
-        _daemonScript = Path.Combine(_skillDir, "scripts", "daemon.ps1");
-        _registerMcpScript = string.IsNullOrWhiteSpace(_suiteRoot)
-            ? Path.Combine(_skillDir, "scripts", "register-external-mcps.ps1")
-            : Path.Combine(_suiteRoot, "scripts", "register-external-mcps.ps1");
-        _manifestDir = string.IsNullOrWhiteSpace(_suiteRoot)
-            ? Path.Combine(_skillDir, "mcp.d")
-            : Path.Combine(_suiteRoot, "config", "mcp.d");
-        _skillsManifestDir = string.IsNullOrWhiteSpace(_suiteRoot)
-            ? Path.Combine(_skillDir, "skills.d")
-            : Path.Combine(_suiteRoot, "config", "skills.d");
-        _pluginsManifestDir = string.IsNullOrWhiteSpace(_suiteRoot)
-            ? Path.Combine(_skillDir, "plugins.d")
-            : Path.Combine(_suiteRoot, "config", "plugins.d");
+        _catalogTarget = SuiteTargetResolver.ResolvePanelCatalog(AppContext.BaseDirectory,
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetEnvironmentVariable("CODEX_IM_SUITE_ROOT") ?? "");
+        // Global CLI registration needs the complete suite scripts and validator.
+        _registerMcpScript = _catalogTarget is { Installed: false } catalog
+            ? Path.Combine(catalog.Root, "scripts", "register-external-mcps.ps1") : "";
+        _manifestDir = _catalogTarget?.McpDirectory ?? "";
+        _skillsManifestDir = _catalogTarget is null ? "" : Path.Combine(_catalogTarget.ManifestRoot, "skills.d");
+        _pluginsManifestDir = _catalogTarget is null ? "" : Path.Combine(_catalogTarget.ManifestRoot, "plugins.d");
         _userExtensionRoot = Path.Combine(_ctiHome, "extensions");
         _extensionDownloadsDir = Path.Combine(_userExtensionRoot, "downloads");
         _extensionPackagesDir = Path.Combine(_userExtensionRoot, "packages");
@@ -174,9 +182,7 @@ internal sealed partial class MainForm : Form
         _userMcpManifestDir = Path.Combine(_extensionManifestRoot, "mcp.d");
         _userSkillsManifestDir = Path.Combine(_extensionManifestRoot, "skills.d");
         _userPluginsManifestDir = Path.Combine(_extensionManifestRoot, "plugins.d");
-        _extensionCatalogSeedPath = string.IsNullOrWhiteSpace(_suiteRoot)
-            ? Path.Combine(_skillDir, "config", "extension-catalog.json")
-            : Path.Combine(_suiteRoot, "config", "extension-catalog.json");
+        _extensionCatalogSeedPath = _catalogTarget is null ? "" : Path.Combine(_catalogTarget.ConfigRoot, "extension-catalog.json");
         _extensionCatalogDynamicCachePath = Path.Combine(_ctiHome, "runtime", "extension-catalog-dynamic-cache.json");
         _extensionLockPath = Path.Combine(_userExtensionRoot, "installed-lock.json");
         _publishBackupScript = string.IsNullOrWhiteSpace(_suiteRoot) ? "" : Path.Combine(_suiteRoot, "scripts", "publish-backup.ps1");
@@ -196,7 +202,6 @@ internal sealed partial class MainForm : Form
         _statusJsonPath = Path.Combine(_ctiHome, "runtime", "status.json");
         _mcpServiceStatePath = Path.Combine(_ctiHome, "runtime", "mcp-services.json");
         _localLlmStatusPath = Path.Combine(_ctiHome, "runtime", "local-llm-status.json");
-        _localModelCapabilityPath = Path.Combine(_ctiHome, "runtime", "local-model-capabilities.json");
         _executorStatusPath = Path.Combine(_ctiHome, "runtime", "executor-status.json");
         _executorSessionDefaultsPath = Path.Combine(_ctiHome, "runtime", "executor-session-defaults.json");
         _workflowStatusPath = Path.Combine(_ctiHome, "runtime", "workflow-runs.json");
@@ -209,8 +214,11 @@ internal sealed partial class MainForm : Form
         _webDiagnosticsLogPath = Path.Combine(_ctiHome, "runtime", "control-panel-webview.log");
         _deletedSessionsPath = Path.Combine(_ctiHome, "runtime", "control-panel-deleted-sessions.json");
         _permissionsPath = Path.Combine(_dataDir, "permissions.json");
+        _permissionFile = new PermissionSnapshotFile(_permissionsPath);
 
-        Text = "飞书 / Codex / MCP 中控面板";
+        Text = $"飞书 / Codex / MCP 中控面板 — {SuiteTargetResolver.DescribePanelLocation(
+            AppContext.BaseDirectory, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))}";
+        if (_fleet.IsChild) Text = _fleet.Read(_fleet.CurrentId).Name + " · " + Text;
         StartPosition = FormStartPosition.CenterScreen;
         Width = 1380;
         Height = 1080;
@@ -236,12 +244,18 @@ internal sealed partial class MainForm : Form
             InitializeManifestWatcher();
             await StartControlApiAsync();
             await InitializeWebViewAsync();
+            if (SuiteUpdateLauncher.IsTarget(AppContext.BaseDirectory, _skillDir, _ctiHome))
+            {
+                try { await SuiteUpdateLauncher.LaunchAsync(false, AppContext.BaseDirectory, _skillDir, _ctiHome); }
+                catch { AddWebActivity("warning", "更新检查未启动", "请打开更新中心核对本机组件。"); }
+            }
             await RefreshAllAsync();
             await PushWebStateAsync();
             InitializeBridgeStatusRefresh();
         };
         FormClosed += async (_, _) =>
         {
+            _panelCommandLifetime.Cancel();
             _bridgeStatusRefreshTimer?.Stop();
             _bridgeStatusRefreshTimer?.Dispose();
             if (_controlApi is not null)
@@ -256,7 +270,7 @@ internal sealed partial class MainForm : Form
     {
         LoadConfig();
         LoadManifests();
-        await StartControlApiAsync();
+        await StartControlApiAsync(required: true);
         if (_controlApi is null)
         {
             throw new InvalidOperationException("Control API 启动失败，请检查 CTI_CONTROL_API_* 配置和 wwwroot。");
@@ -275,9 +289,9 @@ internal sealed partial class MainForm : Form
         return host;
     }
 
-    private async Task StartControlApiAsync()
+    private async Task StartControlApiAsync(bool required = false)
     {
-        if (_controlApi is not null) return;
+        if (_fleet.IsChild || _controlApi is not null) return;
 
         var webRoot = ResolveWebRootPath();
         if (string.IsNullOrWhiteSpace(webRoot) || !Directory.Exists(webRoot))
@@ -335,7 +349,7 @@ internal sealed partial class MainForm : Form
         {
             var message = lastError is null ? "未知错误" : lastError.Message;
             AddWebActivity("error", "Control API 启动失败", message);
-            if (maxAttempts == 1 || !IsLoopbackBindHost(_controlApiBindHost))
+            if (required)
             {
                 throw new InvalidOperationException($"Control API 启动失败：{message}", lastError);
             }
@@ -443,9 +457,10 @@ internal sealed partial class MainForm : Form
             if (!AuthorizeControlApi(context, request.Command, out var failure, request.Payload)) return failure;
             try
             {
-                var data = await ExecuteWebCommandAsync(request.Command, request.Payload);
+                var data = await ExecuteWebCommandAsync(request.Command, request.Payload, requestCancellation: context.RequestAborted);
                 AddControlApiAudit(context, request.Command, request.Payload, true, "");
-                await PushWebStateFromAnyThreadAsync(refreshAll: false);
+                if (ScheduledTaskCommandPolicy.GetRequiredRole(request.Command) is null)
+                    await PushWebStateFromAnyThreadAsync(refreshAll: false);
                 return Results.Json(ControlCommandResult.Success(request.Id, data), WebJsonOptions);
             }
             catch (Exception ex)
@@ -534,8 +549,11 @@ internal sealed partial class MainForm : Form
         return Rank(actualRole) >= Rank(requiredRole);
     }
 
-    private static string RequiredRoleForControlCommand(string command, JsonElement payload = default)
+    internal static string RequiredRoleForControlCommand(string command, JsonElement payload = default)
     {
+        if (ActiveReplyCommandPolicy.GetRequiredRole(command) is { } activeRole) return activeRole;
+        if (command is "workflow.retryRun") return "operator";
+        if (command is "workflow.desktopLink" or "workflow.desktopOpen") return "owner";
         var scheduledTaskRole = ScheduledTaskCommandPolicy.GetRequiredRole(command);
         if (!string.IsNullOrWhiteSpace(scheduledTaskRole)) return scheduledTaskRole;
         var skillRole = SkillControlCommandPolicy.GetRequiredRole(command);
@@ -573,8 +591,11 @@ internal sealed partial class MainForm : Form
             || command.StartsWith("localLlm.", StringComparison.OrdinalIgnoreCase)
             || command.StartsWith("ollama.", StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, "runtime.invokeAction", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, LocalIsolationCheckGateway.Command, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, LocalIsolationCheckGateway.ModelCommand, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, "settings.save", StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, "settings.saveAndRestartBridge", StringComparison.OrdinalIgnoreCase)
+            || IsModelApiSettingsCommand(command)
             || string.Equals(command, "memory.updateFeishuSticker", StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, "memory.auditFeishuStickers", StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, "memory.mergeFeishuStickerAliases", StringComparison.OrdinalIgnoreCase)
@@ -591,10 +612,30 @@ internal sealed partial class MainForm : Form
     private void AddControlApiAudit(HttpContext context, string command, JsonElement payload, bool ok, string error)
     {
         var role = RequiredRoleForControlCommand(command, payload);
-        var summary = payload.ValueKind == JsonValueKind.Undefined ? "" : payload.GetRawText();
-        if (summary.Length > 500) summary = summary[..500] + "...";
-        AddWebActivity(ok ? "info" : "error", $"Control API {command}", $"{role} · {context.Connection.RemoteIpAddress} · {(ok ? "ok" : error)} · {MaskSecrets(summary)}");
+        AddWebActivity(ok ? "info" : "error", $"Control API {command}", $"{role} · {context.Connection.RemoteIpAddress} · {(ok ? "ok" : error)} · {ControlApiAuditPayloadSummary(command, payload)}");
     }
+
+    internal static string ControlApiAuditPayloadSummary(string command, JsonElement payload)
+    {
+        if (command.StartsWith("botFleet.", StringComparison.OrdinalIgnoreCase)
+            || IsModelApiSettingsCommand(command) || payload.ValueKind == JsonValueKind.Undefined
+            || command.StartsWith("permissions.groups.", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, LocalIsolationCheckGateway.Command, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, LocalIsolationCheckGateway.ModelCommand, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, "localLlm.probeTools", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, "settings.testCodexApi", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, "settings.save", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, "settings.saveAndRestartBridge", StringComparison.OrdinalIgnoreCase))
+            return "";
+        var summary = payload.GetRawText();
+        return MaskSecrets(summary.Length > 500 ? summary[..500] + "..." : summary);
+    }
+
+    private static bool IsModelApiSettingsCommand(string command)
+        => command.Equals(ModelReplyStyleCommand, StringComparison.OrdinalIgnoreCase)
+           || command.Equals("settings.testLocalAi", StringComparison.OrdinalIgnoreCase)
+           || command.Equals("settings.testLocalInference", StringComparison.OrdinalIgnoreCase)
+           || command.Equals("settings.testLocalTools", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsLoopbackBindHost(string host)
         => string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
@@ -640,23 +681,33 @@ internal sealed partial class MainForm : Form
 
         try
         {
-            await _webView.EnsureCoreWebView2Async();
+            var environment = _fleet.IsChild
+                ? await CoreWebView2Environment.CreateAsync(null, Path.Combine(_ctiHome, "runtime", "webview2"))
+                : null;
+            await _webView.EnsureCoreWebView2Async(environment);
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             _webView.CoreWebView2.Settings.AreDevToolsEnabled = true;
             Directory.CreateDirectory(_mediaCacheDir);
             _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                WebHostName,
+                ControlPanelDesktopOrigin.Host,
                 webRoot,
                 CoreWebView2HostResourceAccessKind.Allow);
             _webView.CoreWebView2.SetVirtualHostNameToFolderMapping(
                 MediaHostName,
                 _mediaCacheDir,
                 CoreWebView2HostResourceAccessKind.Allow);
-            _webView.CoreWebView2.WebMessageReceived += async (_, args) => await HandleWebMessageAsync(args.WebMessageAsJson);
+            _webView.CoreWebView2.NavigationStarting += (_, args) =>
+                args.Cancel = !ControlPanelDesktopOrigin.IsPanelDocument(args.Uri);
+            _webView.CoreWebView2.NewWindowRequested += OnProjectEditorRequested;
+            _webView.CoreWebView2.WebMessageReceived += async (_, args) =>
+            {
+                if (ControlPanelDesktopOrigin.IsPanelDocument(args.Source))
+                    await HandleWebMessageAsync(args.WebMessageAsJson);
+            };
             _webView.CoreWebView2.NavigationCompleted += async (_, args) =>
             {
                 var navigationCount = Interlocked.Increment(ref _webNavigationCount);
-                AppendWebDiagnostics($"navigation completed success={args.IsSuccess} count={navigationCount} status={args.WebErrorStatus}");
+                AppendWebDiagnostics($"navigation completed success={args.IsSuccess} count={navigationCount} status={args.WebErrorStatus} desktopTransport={ControlPanelDesktopOrigin.IsPanelDocument(_webView.CoreWebView2.Source)}");
                 if (!args.IsSuccess)
                 {
                     ShowWebFallback("前端加载失败", $"WebView2 无法加载控制面板页面：{args.WebErrorStatus}", webRoot);
@@ -666,9 +717,7 @@ internal sealed partial class MainForm : Form
                 await PushWebStateAsync();
             };
             _webReady = true;
-            _webView.Source = new Uri(string.IsNullOrWhiteSpace(_controlApiBaseUrl)
-                ? $"https://{WebHostName}/index.html"
-                : $"{_controlApiBaseUrl}/index.html");
+            _webView.Source = ControlPanelDesktopOrigin.Entry;
         }
         catch (Exception ex)
         {
@@ -757,14 +806,16 @@ internal sealed partial class MainForm : Form
         try
         {
             var quietCommand = IsQuietWebCommand(request.Command);
-            AppendWebDiagnostics($"command received quiet={quietCommand} command={request.Command}");
+            if (request.Command != "workflow.listRuns")
+                AppendWebDiagnostics($"command received quiet={quietCommand} command={request.Command}");
             if (!quietCommand)
             {
                 AddWebActivity("info", "开始执行", request.Command);
             }
-            var data = await ExecuteWebCommandAsync(request.Command, request.Payload);
+            var data = await ExecuteWebCommandAsync(request.Command, request.Payload, localWebView: true);
             PostWebMessage(ControlCommandResult.Success(request.Id, data));
-            if (!quietCommand)
+            // The schedule view reconciles its own list and status, including after a conflict.
+            if (!quietCommand && ScheduledTaskCommandPolicy.GetRequiredRole(request.Command) is null)
             {
                 await PushWebStateAsync();
             }
@@ -776,7 +827,7 @@ internal sealed partial class MainForm : Form
                 AddWebActivity("error", request.Command, ex.Message);
             }
             PostWebMessage(ControlCommandResult.Failure(request.Id, ex.Message));
-            if (!IsQuietWebCommand(request.Command))
+            if (!IsQuietWebCommand(request.Command) && ScheduledTaskCommandPolicy.GetRequiredRole(request.Command) is null)
             {
                 await PushWebStateAsync();
             }
@@ -784,11 +835,20 @@ internal sealed partial class MainForm : Form
     }
 
     private static bool IsQuietWebCommand(string? command)
-        => string.Equals(command, "history.getSessionDetail", StringComparison.OrdinalIgnoreCase)
+        => command?.StartsWith("botFleet.", StringComparison.Ordinal) == true
+           || string.Equals(command, "history.getSessionDetail", StringComparison.OrdinalIgnoreCase)
+           || command is "state.refresh" or "workflow.desktopLink" or "workflow.desktopOpen" or "workflow.listRuns" or "runtime.listUnits" or "settings.listReplyPresets"
+           || string.Equals(command, "permissions.groups.get", StringComparison.Ordinal)
+           || command is "scheduledTasks.list" or "scheduledTasks.status" or "scheduledTasks.get" or "scheduledTasks.history"
+           || string.Equals(command, "workflow.inspectWorkspaceReview", StringComparison.Ordinal)
            || string.Equals(command, "extension.installJobs", StringComparison.OrdinalIgnoreCase);
 
-    private async Task<object?> ExecuteWebCommandAsync(string command, JsonElement payload)
+    private async Task<object?> ExecuteWebCommandAsync(string command, JsonElement payload, bool localWebView = false, CancellationToken requestCancellation = default)
     {
+        if (command.StartsWith("botFleet.", StringComparison.Ordinal))
+            return await ExecuteFleetAsync(command, payload, localWebView);
+        if (_fleet.IsChild && command is "live.sync" or "live.openUpdateCenter")
+            throw new InvalidOperationException("请在主面板管理套件更新。");
         switch (command)
         {
             case "state.refresh":
@@ -799,7 +859,7 @@ internal sealed partial class MainForm : Form
                     var suite = ReadSuiteVersionInfo();
                     var services = new[]
                     {
-                        BuildServiceItem("bridge", "飞书桥接", ReadCurrentBridgePanelStatus().Text),
+                        CurrentBridgeService(),
                         BuildServiceItem("codex", "Codex CLI", _codexStatus.Text),
                         BuildServiceItem("localLlm", "本地模型 API", _localLlmStatus.Text),
                         BuildServiceItem("mcp", "MCP 清单", _mcpStatus.Text),
@@ -809,7 +869,14 @@ internal sealed partial class MainForm : Form
                 }
             case "panel.restart":
                 return await RestartControlPanelAsync();
+            case "live.openUpdateCenter":
+                if (!localWebView || payload.ValueKind != JsonValueKind.Object || payload.EnumerateObject().Any())
+                    throw new InvalidOperationException("更新中心仅接受本机面板的无参数请求。");
+                await SuiteUpdateLauncher.LaunchAsync(true, AppContext.BaseDirectory, _skillDir, _ctiHome);
+                return "started";
             case "live.sync":
+                if (SuiteUpdateLauncher.IsTarget(AppContext.BaseDirectory, _skillDir, _ctiHome))
+                    throw new InvalidOperationException("请使用更新中心安装已验证的版本。");
                 return await SyncLiveSkillAsync();
             case "bridge.start":
                 await RunDaemonAsync("start");
@@ -842,7 +909,7 @@ internal sealed partial class MainForm : Form
                 await CheckLocalLlmAsync();
                 return _localLlmStatus.Text;
             case "localLlm.probeTools":
-                return await ProbeLocalLlmToolCallingAsync(payload);
+                return await RunLocalApiSettingsProbeAsync("tools", payload, requestCancellation);
             case "ollama.start":
                 await StartLocalLlmAsync();
                 return _localLlmStatus.Text;
@@ -894,21 +961,22 @@ internal sealed partial class MainForm : Form
             case "settings.read":
                 return GetSettingsSnapshot();
             case "settings.save":
-                SaveSettingsFromDialog(ReadSettingsPayload(payload));
-                return GetSettingsSnapshot();
+                return SaveSettingsFromPayload(payload);
             case "settings.saveAndRestartBridge":
-                var settingsForRestart = ReadSettingsPayload(payload);
-                SaveSettingsFromDialog(settingsForRestart);
+                var settingsForRestart = SaveSettingsFromPayload(payload);
                 await EnsureLocalApiReadyForSettingsAsync(settingsForRestart);
                 await RestartBridgeAsync();
                 var appliedSettings = GetSettingsSnapshot();
                 return new
                 {
                     settings = appliedSettings,
-                    applySummary = CodexModelSettingsSupport.BuildLoadedSummary(
+                    applySummary = appliedSettings.DefaultExecutorId == "deepseek"
+                        ? $"Bridge 已重启，当前机器人绑定 {DeepSeek.Label(_fleet.Read(_fleet.CurrentId)) ?? "DeepSeek"} 官方 API。实际调用请查看运行历程。"
+                        : CodexModelSettingsSupport.BuildLoadedSummary(
                         appliedSettings.CodexModelSource,
-                        appliedSettings.CodexModel,
-                        appliedSettings.CodexReasoningEffort)
+                        appliedSettings.CodexModelSource == "local_api" ? appliedSettings.LocalAiModel : appliedSettings.CodexModel,
+                        appliedSettings.CodexReasoningEffort,
+                        appliedSettings.RuntimeBackend)
                 };
             case "history.syncAll":
                 await SyncAllFeishuHistoryAsync();
@@ -918,7 +986,10 @@ internal sealed partial class MainForm : Form
             case "history.listSessions":
                 return await BuildSessionItemsAsync();
             case "history.getSessionDetail":
-                return await GetSessionDetailAsync(payload);
+            {
+                var detail = await GetSessionDetailAsync(payload);
+                return localWebView ? ProjectDesktopSessionMedia(detail) : detail;
+            }
             case "history.recallBotMessage":
                 return await RecallBotMessageAsync(payload);
             case "history.deleteSession":
@@ -1008,17 +1079,20 @@ internal sealed partial class MainForm : Form
             case "security.addFeishuOwner":
                 return await AddFeishuOwnerAsync(payload);
             case "permissions.list":
-                return LoadPermissionSnapshot(syncFromConfig: true);
+                return PermissionView(LoadPermissionSnapshot(syncFromConfig: true));
+            case "permissions.groups.get":
+            case "permissions.groups.save":
+                return PermissionSnapshotFile.Groups.Execute(_dataDir, command, payload);
             case "permissions.upsert":
-                return UpsertPermissionSubject(payload);
+                return PermissionView(UpsertPermissionSubject(payload));
             case "permissions.remove":
-                return RemovePermissionSubject(payload);
+                return PermissionView(RemovePermissionSubject(payload));
             case "permissions.syncFromConfig":
-                return LoadPermissionSnapshot(syncFromConfig: true);
+                return PermissionView(LoadPermissionSnapshot(syncFromConfig: true));
             case "permissions.applyAndRestart":
                 SyncPermissionSnapshotToConfig(LoadPermissionSnapshot(syncFromConfig: true));
                 await RestartBridgeAsync();
-                return LoadPermissionSnapshot(syncFromConfig: false);
+                return PermissionView(LoadPermissionSnapshot(syncFromConfig: false));
             case "history.openConversationViewer":
                 await ShowConversationViewerAsync();
                 return "opened";
@@ -1026,7 +1100,7 @@ internal sealed partial class MainForm : Form
                 OpenPath(_configPath);
                 return "opened";
             case "path.openManifestDir":
-                OpenPath(_manifestDir);
+                OpenPath(string.IsNullOrEmpty(_manifestDir) ? _userMcpManifestDir : _manifestDir);
                 return "opened";
             case "path.openMemoryRepo":
                 OpenPath(_memoryRepo.Text);
@@ -1042,20 +1116,40 @@ internal sealed partial class MainForm : Form
                 return BuildReplyPresetItems();
             case "settings.applyReplyPreset":
                 return ApplyReplyPreset(ReadPayloadString(payload, "name", ""));
-            case "settings.summarizeReplyStyle":
-                return await SummarizeReplyStyleAsync(ReadPayloadString(payload, "text", ""));
+            case ModelReplyStyleCommand:
+                return await SummarizeReplyStyleAsync(ReadPayloadString(payload, "text", ""), requestCancellation);
             case "settings.testLocalAi":
-                return await TestLocalAiSettingsAsync(payload);
+                return await RunLocalApiSettingsProbeAsync("health", payload, requestCancellation);
+            case "settings.testLocalInference":
+                return await RunLocalApiSettingsProbeAsync("inference", payload, requestCancellation);
             case "settings.testLocalTools":
-                return await ProbeLocalLlmToolCallingAsync(payload);
+                return await RunLocalApiSettingsProbeAsync("tools", payload, requestCancellation);
             case "settings.testCodexApi":
                 return TestCodexApiSettings(payload);
             case "codex.modelCatalog.list":
             case "codex.modelCatalog.refresh":
                 return await DiscoverCodexModelCatalogAsync(payload);
             case "runtime.listUnits":
-                return BuildRuntimeUnits();
+                if (!localWebView) return BuildRuntimeUnits(localWebView: false);
+                using (var credentialCancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token))
+                {
+                    var credentials = await new McpCredentialStatusGateway(ResolvePanelRuntimeTarget(), _ctiHome,
+                        GetConfig("CTI_NODE_EXE", "node")).ReadAsync(credentialCancellation.Token);
+                    return BuildRuntimeUnits(localWebView: true, credentials);
+                }
+            case LocalIsolationCheckGateway.Command:
+            case LocalIsolationCheckGateway.ModelCommand:
+                using (var isolationCancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token))
+                    return await LocalIsolationCheckGateway.CheckAsync(command, AppContext.BaseDirectory,
+                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                        Environment.GetEnvironmentVariable("CODEX_IM_SUITE_ROOT") ?? "", _ctiHome, payload, isolationCancellation.Token);
             case "runtime.invokeAction":
+                if (string.Equals(ReadPayloadString(payload, "unitId", ""), AIBridgePanelGateway.UnitId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!localWebView) throw new InvalidOperationException("Unity AIBridge 只能在本机桌面面板检查。");
+                    using var unityCancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token);
+                    return await CheckAIBridgeUnitAsync(payload, unityCancellation.Token);
+                }
                 return await InvokeRuntimeUnitActionAsync(payload);
             case "skill.registry.snapshot":
                 return await RunSkillLifecycleCommandAsync("snapshot", payload, includePanelActor: false);
@@ -1131,28 +1225,46 @@ internal sealed partial class MainForm : Form
                 return GetWorkflowRun(payload);
             case "workflow.getEvents":
                 return GetWorkflowEvents(payload);
+            case "workflow.inspectWorkspaceReview":
+                if (!localWebView) throw new InvalidOperationException("隔离审阅仅在本机桌面面板可查看。");
+                using (var reviewCancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token))
+                    return await new WorkspaceReviewGateway(ResolvePanelRuntimeTarget(), _ctiHome).InspectAsync(payload, reviewCancellation.Token);
             case "workflow.retryRun":
-                return RetryWorkflowRun(payload);
+                return await RetryWorkflowRunAsync(payload, requestCancellation);
+            case "workflow.cancelActiveReply":
+                using (var cancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token))
+                using (var reply = await new ActiveReplyGateway(ResolvePanelRuntimeTarget(), _ctiHome, nodeExecutable: GetConfig("CTI_NODE_EXE", "node"))
+                    .CancelAsync(ReadPayloadString(payload, "id", ""), cancellation.Token))
+                    return reply.RootElement.Clone();
+            case "workflow.desktopLink":
+            case "workflow.desktopOpen":
+                if (!localWebView) throw new InvalidOperationException("关联会话仅可从本机面板查看。");
+                var original = FindWorkflowRun(ReadPayloadString(payload, "id", "")) as JsonObject;
+                var thread = DesktopReceiptLink.Resolve(_ctiHome, original);
+                if (command == "workflow.desktopLink") return thread;
+                if (thread is null) throw new InvalidOperationException("关联已失效。");
+                Process.Start(new ProcessStartInfo("codex://threads/" + thread) { UseShellExecute = true });
+                return true;
             case "scheduledTasks.list":
-                return await RunScheduledTaskCliAsync("list", payload);
+                return await RunScheduledTaskCliAsync("list", payload, requestCancellation);
             case "scheduledTasks.get":
-                return await RunScheduledTaskCliAsync("get", payload);
+                return await RunScheduledTaskCliAsync("get", payload, requestCancellation);
             case "scheduledTasks.pause":
-                return await RunScheduledTaskCliAsync("pause", payload);
+                return await RunScheduledTaskCliAsync("pause", payload, requestCancellation);
             case "scheduledTasks.resume":
-                return await RunScheduledTaskCliAsync("resume", payload);
+                return await RunScheduledTaskCliAsync("resume", payload, requestCancellation);
             case "scheduledTasks.runNow":
-                return await RunScheduledTaskCliAsync("run-now", payload);
+                return await RunScheduledTaskCliAsync("run-now", payload, requestCancellation);
             case "scheduledTasks.cancelRun":
-                return await RunScheduledTaskCliAsync("cancel-run", payload);
+                return await RunScheduledTaskCliAsync("cancel-run", payload, requestCancellation);
             case "scheduledTasks.delete":
-                return await RunScheduledTaskCliAsync("delete", payload);
+                return await RunScheduledTaskCliAsync("delete", payload, requestCancellation);
             case "scheduledTasks.history":
-                return await RunScheduledTaskCliAsync("history", payload);
+                return await RunScheduledTaskCliAsync("history", payload, requestCancellation);
             case "scheduledTasks.retryDelivery":
-                return await RunScheduledTaskCliAsync("retry-delivery", payload);
+                return await RunScheduledTaskCliAsync("retry-delivery", payload, requestCancellation);
             case "scheduledTasks.status":
-                return await RunScheduledTaskCliAsync("status", payload);
+                return await RunScheduledTaskCliAsync("status", payload, requestCancellation);
             case "executor.list":
                 return ReadExecutorStatusPayload();
             case "executor.check":
@@ -1207,11 +1319,11 @@ internal sealed partial class MainForm : Form
         var sessionItems = await BuildSessionItemsAsync();
         var skillGovernance = await BuildSkillGovernanceStateAsync();
         var promptSnapshots = BuildPromptSnapshotState();
-        var scheduledTasks = await CreateScheduledTaskGateway().ReadPanelStateAsync();
+        var scheduledTasks = await CreateScheduledTaskGateway().ReadPanelStateAsync(_panelCommandLifetime.Token);
         var memorySkillAssets = MemoryArtifactStore.BuildSkillAssetIndex(skillGovernance.Snapshot ?? default);
         var services = new[]
         {
-            BuildServiceItem("bridge", "飞书桥接", ReadCurrentBridgePanelStatus().Text),
+            CurrentBridgeService(),
             BuildServiceItem("codex", "Codex CLI", _codexStatus.Text),
             BuildServiceItem("localLlm", "本地模型 API", _localLlmStatus.Text),
             BuildServiceItem("mcp", "MCP 清单", _mcpStatus.Text),
@@ -1273,7 +1385,7 @@ internal sealed partial class MainForm : Form
             MemorySkillAssets: memorySkillAssets,
             MemoryReminders: BuildTodoReminderSnapshot(),
             Executors: ReadExecutorStatusPayload(),
-            Permissions: LoadPermissionSnapshot(syncFromConfig: true),
+            Permissions: PermissionView(LoadPermissionSnapshot(syncFromConfig: true)),
             Paths: new
             {
                 config = _configPath,
@@ -1292,6 +1404,10 @@ internal sealed partial class MainForm : Form
 
     private WebLiveSyncStatus BuildLiveSyncStatus(string suiteCommit)
     {
+        if (_fleet.IsChild)
+            return new WebLiveSyncStatus("unavailable", "", suiteCommit, "", "由主面板统一更新", false, "请在主面板打开更新中心。");
+        if (SuiteUpdateLauncher.IsTarget(AppContext.BaseDirectory, _skillDir, _ctiHome))
+            return SuiteUpdateLauncher.GetSummary(suiteCommit);
         var canSync = !string.IsNullOrWhiteSpace(_suiteRoot) && File.Exists(_syncLiveSkillScript);
         var legacyPanelPath = Path.Combine(_skillDir, "dist", "control-panel", LegacyControlPanelExeName);
         var legacyEntryPresent = File.Exists(legacyPanelPath);
@@ -1462,6 +1578,12 @@ internal sealed partial class MainForm : Form
             return parsed.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
         }
         return value;
+    }
+
+    private WebServiceItem CurrentBridgeService()
+    {
+        var current = ReadCurrentBridgePanelStatus();
+        return BuildServiceItem("bridge", "飞书桥接", current.Text) with { Connection = current.Connection };
     }
 
     private WebServiceItem BuildServiceItem(string id, string title, string text)
@@ -1779,13 +1901,45 @@ internal sealed partial class MainForm : Form
         };
     }
 
-    private SettingsSnapshot ReadSettingsPayload(JsonElement payload)
+    private SettingsSnapshot ReadSettingsPayload(JsonElement payload) => ReadSettingsPayload(payload, GetSettingsSnapshot());
+
+    private static JsonElement UnwrapSettingsPayload(JsonElement payload)
+        => payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("settings", out var settings) ? settings : payload;
+
+    private static bool TryGetRuntimeBackend(JsonElement payload, out JsonElement backend)
     {
-        if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("settings", out var settings))
+        backend = default;
+        return payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("runtimeBackend", out backend);
+    }
+
+    internal static SettingsSnapshot ReadSettingsPayload(JsonElement payload, SettingsSnapshot current)
+    {
+        payload = UnwrapSettingsPayload(payload);
+        var runtimeBackend = current.RuntimeBackend;
+        if (TryGetRuntimeBackend(payload, out var backend))
         {
-            payload = settings;
+            if (backend.ValueKind != JsonValueKind.String || backend.GetString() is not ("claude" or "codex" or "auto"))
+                throw new InvalidOperationException("运行引擎只能选择 Claude、Codex 或自动。");
+            runtimeBackend = backend.GetString()!;
         }
-        var current = GetSettingsSnapshot();
+        var localAiKind = NormalizeLocalAiKind(ReadPayloadString(payload, "localAiKind", current.LocalAiKind));
+        var localAiBaseUrl = ReadPayloadString(payload, "localAiBaseUrl", current.LocalAiBaseUrl);
+        var localAiModel = ReadPayloadString(payload, "localAiModel", current.LocalAiModel);
+        var sameLocalAiTarget = current.LocalAiKind == localAiKind
+            && string.Equals(current.LocalAiBaseUrl.Trim(), localAiBaseUrl.Trim(), StringComparison.Ordinal)
+            && string.Equals(current.LocalAiModel.Trim(), localAiModel.Trim(), StringComparison.Ordinal);
+        var toolStepLimit = current.LocalAiToolStepLimit;
+        if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("localAiToolStepLimit", out var limit)
+            && (limit.ValueKind != JsonValueKind.Number || !limit.TryGetInt32(out toolStepLimit) || toolStepLimit is < 4 or > 12))
+            throw new InvalidOperationException("每轮工具步数必须是 4 至 12 的整数。");
+        var bridgeProcessingTimeoutMs = current.BridgeProcessingTimeoutMs;
+        if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("bridgeProcessingTimeoutMs", out var timeout))
+        {
+            if (timeout.ValueKind == JsonValueKind.Null) bridgeProcessingTimeoutMs = null;
+            else if (timeout.ValueKind == JsonValueKind.Number && timeout.TryGetInt32(out var ms) && ms is >= 1 and <= 1_800_000)
+                bridgeProcessingTimeoutMs = ms;
+            else throw new InvalidOperationException("整轮任务限时须在 0.001 至 1800 秒之间，或留空沿用运行时默认。");
+        }
         return new SettingsSnapshot(
             ReadPayloadString(payload, "defaultWorkDir", current.DefaultWorkDir),
             ReadPayloadString(payload, "allowedRoots", current.AllowedRoots),
@@ -1794,10 +1948,10 @@ internal sealed partial class MainForm : Form
             current.AdditionalDirs,
             ReadPayloadString(payload, "replyStyleHint", current.ReplyStyleHint),
             NormalizeExecutorId(ReadPayloadString(payload, "defaultExecutorId", current.DefaultExecutorId)),
-            NormalizeLocalAiKind(ReadPayloadString(payload, "localAiKind", current.LocalAiKind)),
-            ReadPayloadString(payload, "localAiBaseUrl", current.LocalAiBaseUrl),
+            localAiKind,
+            localAiBaseUrl,
             ReadPayloadString(payload, "ollamaModelsDir", current.OllamaModelsDir),
-            ReadPayloadString(payload, "localAiModel", current.LocalAiModel),
+            localAiModel,
             ReadPayloadString(payload, "localAiApiKeyAction", current.LocalAiApiKeyAction),
             ReadPayloadString(payload, "localAiApiKeyValue", ""),
             ReadPayloadString(payload, "localAiApiKeyMasked", current.LocalAiApiKeyMasked),
@@ -1817,7 +1971,14 @@ internal sealed partial class MainForm : Form
             ReadPayloadString(payload, "codexApiKeyValue", ""),
             ReadPayloadString(payload, "codexApiKeyMasked", current.CodexApiKeyMasked),
             ReadPayloadBool(payload, "codexApiKeySet", current.CodexApiKeySet),
-            NormalizeSafetyPolicyProfile(ReadPayloadString(payload, "safetyPolicyProfile", current.SafetyPolicyProfile)));
+            NormalizeSafetyPolicyProfile(ReadPayloadString(payload, "safetyPolicyProfile", current.SafetyPolicyProfile)),
+            ReadPayloadBool(payload, "localAiImageInput", sameLocalAiTarget && current.LocalAiImageInput),
+            ReadPayloadBool(payload, "localAiTextFileInput", sameLocalAiTarget && current.LocalAiTextFileInput),
+            ReadPayloadBool(payload, "localAiPdfInput", sameLocalAiTarget && current.LocalAiPdfInput),
+            ReadPayloadBool(payload, "localAiStream", current.LocalAiStream),
+            runtimeBackend,
+            toolStepLimit,
+            bridgeProcessingTimeoutMs);
     }
 
     private async Task<WebSessionDetail> GetSessionDetailAsync(JsonElement payload)
@@ -2098,7 +2259,6 @@ internal sealed partial class MainForm : Form
                     SyncPermissionSnapshotToConfig(merged);
                     return merged;
                 }
-                snapshot.Candidates = BuildPermissionCandidates(snapshot.Subjects);
             }
             return snapshot;
         }
@@ -2108,44 +2268,30 @@ internal sealed partial class MainForm : Form
     {
         try
         {
-            if (File.Exists(_permissionsPath))
-            {
-                var loaded = JsonSerializer.Deserialize<PermissionSnapshot>(ReadUtf8TextShared(_permissionsPath), JsonOptions);
-                if (loaded is not null)
-                {
-                    loaded.Subjects = NormalizePermissionSubjects(loaded.Subjects);
-                    loaded.Candidates = BuildPermissionCandidates(loaded.Subjects);
-                    loaded.UpdatedAt = string.IsNullOrWhiteSpace(loaded.UpdatedAt) ? DateTime.UtcNow.ToString("o") : loaded.UpdatedAt;
-                    return loaded;
-                }
-            }
+            var loaded = _permissionFile.Read();
+            loaded.Subjects = NormalizePermissionSubjects(loaded.Subjects);
+            loaded.UpdatedAt = string.IsNullOrWhiteSpace(loaded.UpdatedAt) ? DateTime.UtcNow.ToString("o") : loaded.UpdatedAt;
+            return loaded;
         }
-        catch
+        catch (VersionedJsonFileException)
         {
-            // fall through to a clean snapshot
+            throw new InvalidOperationException("权限库读取失败，已保留原文件；请修复后重试。");
         }
-
-        return new PermissionSnapshot
-        {
-            Protocol = "cti-permissions/v1",
-            UpdatedAt = DateTime.UtcNow.ToString("o"),
-            Subjects = [],
-            Candidates = [],
-        };
     }
 
     private PermissionSnapshot MergeConfigPermissions(PermissionSnapshot snapshot)
     {
+        var saved = _fleet.Read(_fleet.CurrentId);
         var subjects = NormalizePermissionSubjects(snapshot.Subjects)
             .ToDictionary(item => MakePermissionKey(item.ChannelType, item.UserId), item => item, StringComparer.OrdinalIgnoreCase);
 
         foreach (var (channel, allowedKey, ownerKey) in PermissionEnvKeys)
         {
-            foreach (var id in SplitConfigList(GetConfig(allowedKey, "")))
+            foreach (var id in SplitConfigList(saved.Get(allowedKey)))
             {
                 MergePermission(subjects, channel, id, "", "viewer", "config");
             }
-            foreach (var id in SplitConfigList(GetConfig(ownerKey, "")))
+            foreach (var id in SplitConfigList(saved.Get(ownerKey)))
             {
                 MergePermission(subjects, channel, id, "", "owner", "config");
             }
@@ -2161,7 +2307,7 @@ internal sealed partial class MainForm : Form
             Protocol = "cti-permissions/v1",
             UpdatedAt = DateTime.UtcNow.ToString("o"),
             Subjects = merged,
-            Candidates = BuildPermissionCandidates(merged),
+            Candidates = snapshot.Candidates,
         };
     }
 
@@ -2244,7 +2390,6 @@ internal sealed partial class MainForm : Form
                 };
             }
             snapshot.Subjects = NormalizePermissionSubjects(subjects.Values);
-            snapshot.Candidates = BuildPermissionCandidates(snapshot.Subjects);
             snapshot.UpdatedAt = DateTime.UtcNow.ToString("o");
             SavePermissionSnapshot(snapshot);
             SyncPermissionSnapshotToConfig(snapshot);
@@ -2270,7 +2415,6 @@ internal sealed partial class MainForm : Form
             snapshot.Subjects = snapshot.Subjects
                 .Where(item => !string.Equals(MakePermissionKey(item.ChannelType, item.UserId), MakePermissionKey(channelType, userId), StringComparison.OrdinalIgnoreCase))
                 .ToList();
-            snapshot.Candidates = BuildPermissionCandidates(snapshot.Subjects);
             snapshot.UpdatedAt = DateTime.UtcNow.ToString("o");
             SavePermissionSnapshot(snapshot);
             SyncPermissionSnapshotToConfig(snapshot);
@@ -2284,16 +2428,19 @@ internal sealed partial class MainForm : Form
     {
         snapshot.Protocol = "cti-permissions/v1";
         snapshot.Subjects = NormalizePermissionSubjects(snapshot.Subjects);
-        snapshot.Candidates = BuildPermissionCandidates(snapshot.Subjects);
         snapshot.UpdatedAt = DateTime.UtcNow.ToString("o");
-        Directory.CreateDirectory(Path.GetDirectoryName(_permissionsPath)!);
-        WriteUtf8TextAtomic(_permissionsPath, JsonSerializer.Serialize(snapshot, JsonOptions));
+        try { _permissionFile.Write(snapshot); }
+        catch (VersionedJsonFileException)
+        {
+            throw new InvalidOperationException("权限库保存失败或存在并发修改，未覆盖原文件；请重新读取后重试。");
+        }
     }
 
     private void SyncPermissionSnapshotToConfig(PermissionSnapshot snapshot)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
-        var lines = ReadEnvFileLines(_configPath);
+        var configFile = _fleet.Read(_fleet.CurrentId);
+        var lines = configFile.Lines;
         foreach (var (channel, allowedKey, ownerKey) in PermissionEnvKeys)
         {
             var subjects = snapshot.Subjects
@@ -2302,50 +2449,12 @@ internal sealed partial class MainForm : Form
             SetOrAppendEnv(lines, allowedKey, string.Join(",", subjects.Select(item => item.UserId).Distinct(StringComparer.OrdinalIgnoreCase)));
             SetOrAppendEnv(lines, ownerKey, string.Join(",", subjects.Where(item => string.Equals(item.Role, "owner", StringComparison.OrdinalIgnoreCase)).Select(item => item.UserId).Distinct(StringComparer.OrdinalIgnoreCase)));
         }
-        File.WriteAllLines(_configPath, lines, new UTF8Encoding(false));
+        _fleet.SaveCurrent(configFile);
         LoadConfig();
     }
 
-    private List<PermissionCandidate> BuildPermissionCandidates(IReadOnlyCollection<PermissionSubject> subjects)
-    {
-        var granted = subjects
-            .Select(item => MakePermissionKey(item.ChannelType, item.UserId))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var candidates = new Dictionary<string, PermissionCandidate>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var file in Directory.Exists(_feishuHistoryDir) ? Directory.GetFiles(_feishuHistoryDir, "*.json") : [])
-        {
-            foreach (var message in LoadIndexedFeishuHistoryRaw(Path.GetFileNameWithoutExtension(file)))
-            {
-                if (string.IsNullOrWhiteSpace(message.SenderId)) continue;
-                var key = MakePermissionKey("feishu", message.SenderId);
-                if (granted.Contains(key)) continue;
-                if (!candidates.TryGetValue(key, out var candidate))
-                {
-                    candidate = new PermissionCandidate
-                    {
-                        ChannelType = "feishu",
-                        UserId = message.SenderId,
-                        DisplayName = message.SenderName ?? "",
-                        Source = "history",
-                        MessageCount = 0,
-                    };
-                    candidates[key] = candidate;
-                }
-                if (string.IsNullOrWhiteSpace(candidate.DisplayName) && !string.IsNullOrWhiteSpace(message.SenderName))
-                {
-                    candidate.DisplayName = message.SenderName;
-                }
-                candidate.MessageCount += 1;
-            }
-        }
-
-        return candidates.Values
-            .OrderBy(item => ChannelSortRank(item.ChannelType))
-            .ThenBy(item => string.IsNullOrWhiteSpace(item.DisplayName) ? item.UserId : item.DisplayName, StringComparer.OrdinalIgnoreCase)
-            .Take(200)
-            .ToList();
-    }
+    private PermissionSnapshot PermissionView(PermissionSnapshot policy)
+        => FeishuPermissionDirectory.Read(_dataDir).Present(policy);
 
     private ProjectRegistrySnapshotContract BuildProjectRegistrySnapshot()
     {
@@ -2428,58 +2537,19 @@ internal sealed partial class MainForm : Form
         };
     }
 
-    private object RetryWorkflowRun(JsonElement payload)
+    private static SuiteTargetResolver.PanelRuntimeTarget? ResolvePanelRuntimeTarget() => SuiteTargetResolver.ResolvePanelRuntime(
+        AppContext.BaseDirectory, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetEnvironmentVariable("CODEX_IM_SUITE_ROOT") ?? "");
+
+    private async Task<object> RetryWorkflowRunAsync(JsonElement payload, CancellationToken requestCancellation)
     {
         var runId = ReadPayloadString(payload, "id", ReadPayloadString(payload, "runId", ""));
         if (string.IsNullOrWhiteSpace(runId)) throw new InvalidOperationException("runId 不能为空");
-        var root = ReadJsonObjectFile(_workflowStatusPath) ?? new JsonObject
-        {
-            ["protocol"] = "workflow-runtime/v1",
-            ["updatedAt"] = DateTime.UtcNow.ToString("o"),
-            ["runs"] = new JsonArray(),
-        };
-        var runs = root["runs"] as JsonArray ?? [];
-        var run = runs.OfType<JsonObject>()
-            .FirstOrDefault(item => string.Equals(ReadJsonString(item, "id", ""), runId, StringComparison.OrdinalIgnoreCase));
-        if (run is null) throw new InvalidOperationException("未找到 workflow run。");
-
-        var recovery = run["recovery"] as JsonObject;
-        var input = recovery?["input"] as JsonObject;
-        var prompt = ReadJsonString(input, "prompt", "");
-        if (string.IsNullOrWhiteSpace(prompt))
-        {
-            throw new InvalidOperationException("该 workflow run 缺少可重试输入，不能断点续跑。");
-        }
-
-        var timestamp = DateTime.UtcNow.ToString("o");
-        var retry = run["retry"] as JsonObject ?? new JsonObject();
-        var attempts = ReadJsonInt(retry, "attempts", 0);
-        var maxAttempts = Math.Max(1, ReadJsonInt(retry, "maxAttempts", 1));
-        retry["status"] = "manual_pending";
-        retry["attempts"] = attempts;
-        retry["maxAttempts"] = maxAttempts;
-        retry["requestedBy"] = "manual";
-        retry["requestedAt"] = timestamp;
-        retry["lastError"] = ReadJsonString(run, "error", "");
-
-        run["status"] = "retry_pending";
-        run["retry"] = retry;
-        run["updatedAt"] = timestamp;
-        var events = run["events"] as JsonArray ?? [];
-        events.Add(new JsonObject
-        {
-            ["id"] = Guid.NewGuid().ToString("D"),
-            ["runId"] = runId,
-            ["stage"] = ReadJsonString(run, "stage", "failed"),
-            ["type"] = "workflow.retry.requested",
-            ["message"] = "控制面板请求手动重试",
-            ["at"] = timestamp,
-            ["data"] = new JsonObject { ["requestedBy"] = "manual" },
-        });
-        run["events"] = events;
-        root["runs"] = runs;
-        WriteJsonObjectFile(_workflowStatusPath, root);
-        return new { ok = true, run = run.DeepClone() };
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token);
+        var gateway = new WorkflowGateway(ResolvePanelRuntimeTarget(), _ctiHome, nodeExecutable: GetConfig("CTI_NODE_EXE", "node"));
+        using var result = await gateway.RetryAsync(runId, ReadPayloadString(payload, "action", ""),
+            ReadPayloadString(payload, "resultHash", ""), ReadPayloadString(payload, "deliveryStatus", ""), cancellation.Token);
+        return result.RootElement.Clone();
     }
 
     private JsonNode[] FindWorkflowRunsForSession(string sessionId, string chatId)
@@ -2490,8 +2560,9 @@ internal sealed partial class MainForm : Form
         return runs
             .OfType<JsonObject>()
             .Where(run =>
-                (!string.IsNullOrWhiteSpace(sessionId) && string.Equals(ReadJsonString(run, "sessionId", ""), sessionId, StringComparison.OrdinalIgnoreCase))
-                || (!string.IsNullOrWhiteSpace(chatId) && string.Equals(ReadJsonString(run, "chatId", ""), chatId, StringComparison.OrdinalIgnoreCase)))
+                (!string.IsNullOrWhiteSpace(sessionId) || !string.IsNullOrWhiteSpace(chatId))
+                && (string.IsNullOrWhiteSpace(sessionId) || ReadJsonString(run, "sessionId", "") == sessionId)
+                && (string.IsNullOrWhiteSpace(chatId) || ReadJsonString(run, "chatId", "") == chatId))
             .Select(run => run.DeepClone())
             .TakeLast(30)
             .ToArray();
@@ -2538,6 +2609,9 @@ internal sealed partial class MainForm : Form
     {
         var sessionId = ReadPayloadString(payload, "sessionId", "");
         var executorId = ReadPayloadString(payload, "executorId", "");
+        if (executorId.Trim().Equals("deepseek", StringComparison.OrdinalIgnoreCase)
+            || (executorId.Trim().Length > 0 && _fleet.Read(_fleet.CurrentId).Pinned))
+            throw new InvalidOperationException("固定后端请在主面板的「机器人管理」中切换。");
         if (string.IsNullOrWhiteSpace(sessionId))
         {
             throw new InvalidOperationException("sessionId 不能为空");
@@ -3897,11 +3971,12 @@ internal sealed partial class MainForm : Form
         }
         if (string.Equals(command, "schedule", StringComparison.OrdinalIgnoreCase))
         {
-            var lines = ReadEnvFileLines(_configPath);
+            var configFile = _fleet.Read(_fleet.CurrentId);
+            var lines = configFile.Lines;
             SetOrAppendEnv(lines, "CTI_MEMORY_OPTIMIZER_ENABLED", ReadPayloadBool(payload, "enabled", false) ? "true" : "false");
             SetOrAppendEnv(lines, "CTI_MEMORY_OPTIMIZER_INTERVAL_DAYS", NormalizePositiveNumber(ReadPayloadInt(payload, "intervalDays", 7).ToString(CultureInfo.InvariantCulture), "7"));
             SetOrAppendEnv(lines, "CTI_MEMORY_OPTIMIZER_MODEL_SOURCE", NormalizeMemoryOptimizerModelSource(ReadPayloadString(payload, "modelSource", "codex_primary")));
-            File.WriteAllLines(_configPath, lines, new UTF8Encoding(false));
+            _fleet.SaveCurrent(configFile);
             LoadConfig();
         }
         var stdout = result.Stdout.Trim();
@@ -4115,7 +4190,7 @@ internal sealed partial class MainForm : Form
         return await CreateLarkCliGateway().SendTextAsync(chatId, text, idempotencyKey, _ctiHome);
     }
 
-    private RuntimeUnitContract[] BuildRuntimeUnits()
+    private RuntimeUnitContract[] BuildRuntimeUnits(bool localWebView, McpCredentialStatusGateway.Snapshot? credentials = null)
     {
         var runtimeManifests = LoadRuntimeUnitManifestMap();
         var units = new List<RuntimeUnitContract>
@@ -4166,6 +4241,9 @@ internal sealed partial class MainForm : Form
                 "本地或自托管 OpenAI-compatible 模型后端，用作 Codex agent 的可选模型来源。")),
         };
 
+        if (localWebView && runtimeManifests.TryGetValue(AIBridgePanelGateway.UnitId, out var aiBridge))
+            units.Add(BuildAIBridgeRuntimeUnit(aiBridge));
+
         // 带 update 声明的外部 CLI 工具由 runtime manifest 自动进入面板，避免以后每接一个官方工具都改 C# 分支。
         var knownUnitIds = units.Select(unit => unit.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var manifest in runtimeManifests.Values
@@ -4180,6 +4258,11 @@ internal sealed partial class MainForm : Form
 
         foreach (var manifest in _manifests)
         {
+            RuntimeCredentialStatusContract[]? credentialStatus = null;
+            if (localWebView && credentials is not null && manifest.Id is not null)
+                credentials.Items.TryGetValue(manifest.Id, out credentialStatus);
+            var credentialManaged = manifest.RuntimeManagedCredential;
+            var credentialOnlyReason = credentialManaged ? "由 Bridge Agent 按需调用。" : "";
             var hasLauncher = !string.IsNullOrWhiteSpace(ResolveManifestPath(manifest.Launcher, manifest)) && File.Exists(ResolveManifestPath(manifest.Launcher, manifest));
             var canInstall = ManifestSupportsInstall(manifest.ManifestPath);
             var updatePlan = ResolveManifestUpdatePlan(
@@ -4189,7 +4272,7 @@ internal sealed partial class MainForm : Form
             var actions = new List<RuntimeActionContract>
             {
                 new("check", "检查", true),
-                new("start", "启动", manifest.Enabled != false && hasLauncher),
+                new("start", "启动", !credentialManaged && manifest.Enabled != false && hasLauncher, credentialOnlyReason),
                 new("stop", "停止", manifest.Enabled != false),
                 new("install", "安装", canInstall),
             };
@@ -4197,7 +4280,9 @@ internal sealed partial class MainForm : Form
             {
                 actions.Add(new RuntimeActionContract("update", "更新", updatePlan.CanUpdate, updatePlan.Reason ?? ""));
             }
-            actions.Add(new RuntimeActionContract("register", "注册", true));
+            actions.Add(new RuntimeActionContract("register", "注册", !credentialManaged, credentialOnlyReason));
+            if (string.Equals(manifest.Id, "unityMCP", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(manifest.ManifestPath))
+                actions.Add(manifest.Enabled != false ? new("disable", "暂停", true) : new("enable", "恢复", true));
             actions.Add(new RuntimeActionContract("openLocation", "打开位置", true));
             units.Add(new RuntimeUnitContract(
                 $"mcp.{manifest.Id}",
@@ -4214,7 +4299,9 @@ internal sealed partial class MainForm : Form
                 manifest.Version ?? "",
                 manifest.Description ?? "",
                 canInstall,
-                actions.ToArray()));
+                actions.ToArray(),
+                credentialStatus,
+                localWebView && credentialManaged ? credentials?.Error : null));
         }
 
         foreach (var item in BuildExtensionItems())
@@ -4257,6 +4344,7 @@ internal sealed partial class MainForm : Form
     private static string ClassifyMcpRuntimeStatus(McpManifest manifest)
     {
         if (manifest.Enabled == false) return "idle";
+        if (manifest.RuntimeManagedCredential) return "idle";
         if (manifest.HealthOk == false) return "error";
         if (manifest.HealthOk == true || manifest.IsRunning || manifest.IsRegistered) return "ok";
         return "warning";
@@ -4310,7 +4398,6 @@ internal sealed partial class MainForm : Form
             ["category"] = preview.Kind == "skill" ? "skill.imported" : "mcp.imported",
             ["optional"] = true,
             ["installState"] = preview.InstallState,
-            ["installer"] = "..\\..\\scripts\\install-suite-extension.ps1",
             ["source"] = preview.Source,
             ["enabled"] = true,
             ["description"] = preview.Description,
@@ -4321,7 +4408,8 @@ internal sealed partial class MainForm : Form
             root["aliases"] = new JsonArray(preview.Id, preview.DisplayName.ToLowerInvariant());
         }
 
-        SaveManifestNode(preview.ManifestPath, root);
+        using (var stream = new FileStream(preview.ManifestPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            JsonSerializer.Serialize(stream, root, new JsonSerializerOptions { WriteIndented = true });
         LoadManifests();
         await UpdateMcpManifestStatesAsync();
         AddWebActivity("info", "扩展已导入", $"{preview.DisplayName} -> {preview.ManifestPath}");
@@ -4362,13 +4450,19 @@ internal sealed partial class MainForm : Form
             : "未识别为 skill 或 mcp。当前规则是：目录下有 SKILL.md 视为 skill；目录名或 package.json 名称/描述命中 mcp 视为 mcp。";
         var normalizedId = NormalizeImportedExtensionId(rawName, folderPath, detectedKind);
         var displayName = BuildImportedDisplayName(rawName, folderPath);
-        var source = ToManifestSourcePath(folderPath);
-        var manifestDirectory = detectedKind == "skill" ? _skillsManifestDir : _manifestDir;
+        var source = Path.GetFullPath(folderPath);
+        var manifestDirectory = detectedKind == "skill" ? _userSkillsManifestDir : _userMcpManifestDir;
         var manifestPath = Path.Combine(manifestDirectory, $"{normalizedId}.json");
+        if (canImport && (File.Exists(manifestPath) || ReadCatalogInstalledManifests().Values
+            .Any(item => string.Equals(item.Id, normalizedId, StringComparison.OrdinalIgnoreCase))))
+        {
+            canImport = false;
+            reason = $"扩展 ID“{normalizedId}”已存在，导入不会覆盖现有清单。";
+        }
         var runtimeType = detectedKind == "mcp"
             ? (string.IsNullOrWhiteSpace(explicitRuntimeType) ? "stdio" : explicitRuntimeType.Trim().ToLowerInvariant())
             : "skill";
-        var installState = source.StartsWith("${SUITE_ROOT}", StringComparison.OrdinalIgnoreCase) ? "bundled" : "external";
+        const string installState = "external";
         var description = !string.IsNullOrWhiteSpace(packageDescription)
             ? packageDescription
             : detectedKind == "skill"
@@ -4381,12 +4475,12 @@ internal sealed partial class MainForm : Form
     private string ToManifestSourcePath(string path)
     {
         var fullPath = Path.GetFullPath(path);
-        if (!string.IsNullOrWhiteSpace(_suiteRoot))
+        var resourceRoot = GetManifestResourceRoot();
+        if (!string.IsNullOrWhiteSpace(resourceRoot))
         {
-            var suiteRoot = Path.GetFullPath(_suiteRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (fullPath.StartsWith(suiteRoot, StringComparison.OrdinalIgnoreCase))
+            var relative = Path.GetRelativePath(resourceRoot, fullPath);
+            if (!Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith("..\\", StringComparison.Ordinal))
             {
-                var relative = Path.GetRelativePath(suiteRoot, fullPath);
                 return "${SUITE_ROOT}\\" + relative.Replace('/', '\\');
             }
         }
@@ -5381,22 +5475,24 @@ internal sealed partial class MainForm : Form
         var normalized = NormalizeOllamaModelsPath(ollamaModelsPath);
         if (string.IsNullOrWhiteSpace(normalized)) return;
         Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
-        var lines = ReadEnvFileLines(_configPath);
+        var configFile = _fleet.Read(_fleet.CurrentId);
+        var lines = configFile.Lines;
         SetOrAppendEnv(lines, "CTI_OLLAMA_MODELS_DIR", normalized);
         SetOrAppendEnv(lines, "OLLAMA_MODELS", normalized);
-        File.WriteAllLines(_configPath, lines, new UTF8Encoding(false));
+        _fleet.SaveCurrent(configFile);
         LoadConfig();
     }
 
     private void SaveLocalModelSelection(string model)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
-        var lines = ReadEnvFileLines(_configPath);
+        var configFile = _fleet.Read(_fleet.CurrentId);
+        var lines = configFile.Lines;
         SetOrAppendEnv(lines, "CTI_LOCAL_AI_KIND", "ollama");
         SetOrAppendEnv(lines, "CTI_LOCAL_AI_MODEL", model);
         SetOrAppendEnv(lines, "CTI_OLLAMA_MODEL", model);
         SetOrAppendEnv(lines, "CTI_CODEX_PASS_MODEL", "true");
-        File.WriteAllLines(_configPath, lines, new UTF8Encoding(false));
+        _fleet.SaveCurrent(configFile);
         LoadConfig();
     }
 
@@ -6036,7 +6132,17 @@ exit $LASTEXITCODE
                 case "stop":
                     await StopMcpAsync(manifest);
                     return _mcpRuntimeStatus.Text;
+                case "disable" when string.Equals(id, "unityMCP", StringComparison.OrdinalIgnoreCase):
+                    if (string.IsNullOrWhiteSpace(manifest.ManifestPath)) throw new InvalidOperationException("Unity MCP 清单不可写。");
+                    await SetExtensionEnabledAsync(manifest.ManifestPath, false);
+                    if (TryGetRunningServiceState(manifest, LoadMcpServiceStates(), out _)) await StopMcpAsync(manifest);
+                    return "Unity MCP 已暂停";
+                case "enable" when string.Equals(id, "unityMCP", StringComparison.OrdinalIgnoreCase):
+                    if (string.IsNullOrWhiteSpace(manifest.ManifestPath)) throw new InvalidOperationException("Unity MCP 清单不可写。");
+                    await SetExtensionEnabledAsync(manifest.ManifestPath, true);
+                    return "Unity MCP 已启用，尚未验证编辑器连接";
                 case "register":
+                    if (manifest.RuntimeManagedCredential) throw new InvalidOperationException("该 MCP 由 Bridge Agent 按需调用，无需全局注册。");
                     await RegisterAllMcpsAsync();
                     return _mcpStatus.Text;
                 case "openLocation":
@@ -6347,13 +6453,18 @@ exit $LASTEXITCODE
         {
             BeginInvoke(() =>
             {
-                if (!_webReady || _webView.CoreWebView2 is null) return;
-                _webView.CoreWebView2.PostWebMessageAsJson(json);
+                TryPostWebMessage(json);
             });
             return;
         }
-        if (!_webReady || _webView.CoreWebView2 is null) return;
-        _webView.CoreWebView2.PostWebMessageAsJson(json);
+        TryPostWebMessage(json);
+    }
+
+    private void TryPostWebMessage(string json)
+    {
+        var browser = _webView.CoreWebView2;
+        if (_webReady && browser is not null && ControlPanelDesktopOrigin.IsPanelDocument(browser.Source))
+            browser.PostWebMessageAsJson(json);
     }
 
     private void AddWebActivity(string level, string title, string message)
@@ -6594,7 +6705,7 @@ exit $LASTEXITCODE
     {
         try
         {
-            _config = ReadEnvFile(_configPath);
+            (_config, _configuredRuntimeBackend) = ReadEnvFile(_configPath);
         }
         catch (IOException ex)
         {
@@ -6616,8 +6727,8 @@ exit $LASTEXITCODE
     private void LoadManifests()
     {
         _manifests = [];
-        Directory.CreateDirectory(_manifestDir);
         var manifestsById = new Dictionary<string, McpManifest>(StringComparer.OrdinalIgnoreCase);
+        var credentialManagedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in GetMcpManifestDirs().SelectMany(dir => Directory.GetFiles(dir, "*.json").OrderBy(p => p, StringComparer.OrdinalIgnoreCase)))
         {
             try
@@ -6628,6 +6739,9 @@ exit $LASTEXITCODE
                 manifest.DisplayName ??= manifest.Id;
                 manifest.ManifestPath = file;
                 manifest.ServiceStatePath = _mcpServiceStatePath;
+                if (manifest.RequiredEnvironment.ValueKind != JsonValueKind.Undefined
+                    && (manifest.RequiredEnvironment.ValueKind != JsonValueKind.Array || manifest.RequiredEnvironment.GetArrayLength() > 0))
+                    credentialManagedIds.Add(manifest.Id);
                 manifestsById[manifest.Id] = manifest;
             }
             catch (Exception ex)
@@ -6635,6 +6749,8 @@ exit $LASTEXITCODE
                 AppendLog($"MCP 清单读取失败：{file} {ex.Message}");
             }
         }
+        foreach (var manifest in manifestsById.Values)
+            manifest.RuntimeManagedCredential = credentialManagedIds.Contains(manifest.Id!);
         _manifests = manifestsById.Values.OrderBy(item => item.DisplayName ?? item.Id, StringComparer.OrdinalIgnoreCase).ToList();
         var states = LoadMcpServiceStates();
         var running = _manifests.Count(m => TryGetRunningServiceState(m, states, out _));
@@ -6678,7 +6794,6 @@ exit $LASTEXITCODE
         foreach (var watcher in _manifestWatchers) watcher.Dispose();
         _manifestWatchers.Clear();
 
-        Directory.CreateDirectory(_manifestDir);
         Directory.CreateDirectory(_userMcpManifestDir);
 
         _manifestReloadTimer = new System.Windows.Forms.Timer { Interval = 600 };
@@ -6780,7 +6895,7 @@ exit $LASTEXITCODE
 
     private SettingsSnapshot GetSettingsSnapshot() => new(
         GetConfig("CTI_DEFAULT_WORKDIR", GetDefaultWorkDirPath()),
-        GetConfig("CTI_ALLOWED_WORKSPACE_ROOTS", GetDefaultWorkDirPath()),
+        GetConfig("CTI_ALLOWED_WORKSPACE_ROOTS", _fleet.IsChild ? "" : GetDefaultWorkDirPath()),
         ResolveEffectiveMemoryRepoPath(
             GetConfig("CTI_MEMORY_REPO_DIR", GetDefaultMemoryRepoPath()),
             GetConfig("CTI_DEFAULT_WORKDIR", GetDefaultWorkDirPath())),
@@ -6810,8 +6925,34 @@ exit $LASTEXITCODE
         "",
         MaskSecretForSettings(GetConfig("CTI_CODEX_API_KEY", "")),
         !string.IsNullOrWhiteSpace(GetConfig("CTI_CODEX_API_KEY", "")),
-        NormalizeSafetyPolicyProfile(GetConfig("CTI_SAFETY_POLICY_PROFILE", "balanced"))
+        NormalizeSafetyPolicyProfile(GetConfig("CTI_SAFETY_POLICY_PROFILE", "balanced")),
+        IsEnabledConfig("CTI_LOCAL_AI_IMAGE_INPUT"),
+        IsEnabledConfig("CTI_LOCAL_AI_TEXT_FILE_INPUT"),
+        IsEnabledConfig("CTI_LOCAL_AI_PDF_INPUT"),
+        IsEnabledConfig("CTI_LOCAL_AI_STREAM"),
+        _configuredRuntimeBackend,
+        ReadModelApiToolStepLimit(GetConfig("CTI_LOCAL_AI_TOOL_STEP_LIMIT", "4")),
+        ReadBridgeProcessingTimeoutMs(GetConfig("CTI_BRIDGE_PROCESSING_TIMEOUT_MS", ""))
     );
+
+    private static int? ReadBridgeProcessingTimeoutMs(string value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var timeout)
+        && double.IsFinite(timeout) && timeout > 0 ? (int)Math.Clamp(Math.Floor(timeout), 1, 1_800_000) : null;
+
+    private static int ReadModelApiToolStepLimit(string value)
+    {
+        var text = value.Trim();
+        return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var steps)
+            && steps is >= 4 and <= 12 && text == steps.ToString(CultureInfo.InvariantCulture) ? steps : 4;
+    }
+
+    private bool IsEnabledConfig(string key)
+    {
+        var value = GetConfig(key, "false").Trim();
+        if (value.Length >= 2 && value[0] is '"' or '\'' && value[^1] == value[0])
+            value = value[1..^1].Trim();
+        return string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+    }
 
     private void ShowSettingsDialog()
     {
@@ -6824,52 +6965,94 @@ exit $LASTEXITCODE
         form.ShowDialog(this);
     }
 
-    private void SaveSettingsFromDialog(SettingsSnapshot settings)
+    private SettingsSnapshot SaveSettingsFromPayload(JsonElement payload)
+    {
+        var settings = ReadSettingsPayload(payload);
+        var values = UnwrapSettingsPayload(payload);
+        SaveSettings(settings, TryGetRuntimeBackend(values, out _),
+            values.ValueKind == JsonValueKind.Object && values.TryGetProperty("bridgeProcessingTimeoutMs", out _),
+            values.ValueKind == JsonValueKind.Object && values.TryGetProperty("defaultExecutorId", out _));
+        return GetSettingsSnapshot();
+    }
+
+    private void SaveSettingsFromDialog(SettingsSnapshot settings) => SaveSettings(settings, writeRuntimeBackend: false);
+
+    private void SaveSettings(SettingsSnapshot settings, bool writeRuntimeBackend, bool writeBridgeTimeout = false, bool writeExecutor = false)
     {
         var memoryRepo = ResolveEffectiveMemoryRepoPath(settings.MemoryRepo.Trim(), settings.DefaultWorkDir.Trim());
-        Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
-        var lines = ReadEnvFileLines(_configPath);
+        var configFile = _fleet.Read(_fleet.CurrentId);
+        var lines = configFile.Lines;
+        if (writeExecutor && NormalizeExecutorId(settings.DefaultExecutorId) == "deepseek" && configFile.Harness != "deepseek")
+            throw new InvalidOperationException("请在主面板的「机器人管理」中选择 DeepSeek 并配置接入。");
+        if (configFile.Pinned)
+        {
+            if ((writeRuntimeBackend && settings.RuntimeBackend != ReadModelSetting(lines, "CTI_RUNTIME")) ||
+                (writeExecutor && settings.DefaultExecutorId != ReadModelSetting(lines, "CTI_DEFAULT_EXECUTOR_ID")))
+                throw new InvalidOperationException("请在主面板的「机器人」中切换执行后端。");
+            _fleet.ValidateWorkspace(settings.DefaultWorkDir.Trim(), memoryRepo);
+            if (_fleet.IsChild)
+                foreach (var root in settings.AllowedRoots.Split([',', ';', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    _fleet.ValidateWorkspace(root, memoryRepo);
+        }
+        ValidateModelKeyBindingsForSave(lines, settings);
+        if (writeRuntimeBackend)
+            SetUniqueEnv(lines, "CTI_RUNTIME", settings.RuntimeBackend);
+        if (writeBridgeTimeout)
+        {
+            const string envName = "CTI_BRIDGE_PROCESSING_TIMEOUT_MS";
+            if (settings.BridgeProcessingTimeoutMs is int timeout)
+                SetUniqueEnv(lines, envName, timeout.ToString(CultureInfo.InvariantCulture));
+            else RemoveEnv(lines, envName);
+        }
         SetOrAppendEnv(lines, "CTI_DEFAULT_WORKDIR", settings.DefaultWorkDir.Trim());
         SetOrAppendEnv(lines, "CTI_ALLOWED_WORKSPACE_ROOTS", settings.AllowedRoots.Trim());
         SetOrAppendEnv(lines, "CTI_MEMORY_REPO_DIR", memoryRepo);
         // 保留配置文件中的旧值供诊断，不再由控制面板写入或删除。
         SetOrAppendEnv(lines, "CTI_REPLY_STYLE_HINT", settings.ReplyStyleHint.Trim());
-        SetOrAppendEnv(lines, "CTI_DEFAULT_EXECUTOR_ID", NormalizeExecutorId(settings.DefaultExecutorId));
-        SetOrAppendEnv(lines, "CTI_LOCAL_AI_KIND", NormalizeLocalAiKind(settings.LocalAiKind));
-        SetOrAppendEnv(lines, "CTI_LOCAL_AI_BASE_URL", settings.LocalAiBaseUrl.Trim());
+        if (writeExecutor) SetUniqueEnv(lines, "CTI_DEFAULT_EXECUTOR_ID", NormalizeExecutorId(settings.DefaultExecutorId));
+        SetUniqueEnv(lines, "CTI_LOCAL_AI_KIND", NormalizeLocalAiKind(settings.LocalAiKind));
+        SetUniqueEnv(lines, "CTI_LOCAL_AI_BASE_URL", settings.LocalAiBaseUrl.Trim());
         if (!string.IsNullOrWhiteSpace(settings.OllamaModelsDir))
         {
             var ollamaModelsDir = NormalizeOllamaModelsPath(settings.OllamaModelsDir);
             SetOrAppendEnv(lines, "CTI_OLLAMA_MODELS_DIR", ollamaModelsDir);
             SetOrAppendEnv(lines, "OLLAMA_MODELS", ollamaModelsDir);
         }
-        SetOrAppendEnv(lines, "CTI_LOCAL_AI_MODEL", settings.LocalAiModel.Trim());
-        SetOrAppendEnv(lines, "CTI_LOCAL_AI_TIMEOUT_MS", NormalizePositiveNumber(settings.LocalAiTimeoutMs, "45000"));
+        SetUniqueEnv(lines, "CTI_LOCAL_AI_MODEL", settings.LocalAiModel.Trim());
+        SetLocalAiSwitchEnv(lines, "CTI_LOCAL_AI_IMAGE_INPUT", settings.LocalAiImageInput);
+        SetLocalAiSwitchEnv(lines, "CTI_LOCAL_AI_TEXT_FILE_INPUT", settings.LocalAiTextFileInput);
+        SetLocalAiSwitchEnv(lines, "CTI_LOCAL_AI_PDF_INPUT", settings.LocalAiPdfInput);
+        SetLocalAiSwitchEnv(lines, "CTI_LOCAL_AI_STREAM", settings.LocalAiStream);
+        SetUniqueEnv(lines, "CTI_LOCAL_AI_TIMEOUT_MS", NormalizePositiveNumber(settings.LocalAiTimeoutMs, "45000"));
+        SetUniqueEnv(lines, "CTI_LOCAL_AI_TOOL_STEP_LIMIT", settings.LocalAiToolStepLimit.ToString(CultureInfo.InvariantCulture));
         ApplySecretEnv(lines, "CTI_LOCAL_AI_API_KEY", settings.LocalAiApiKeyAction, settings.LocalAiApiKeyValue);
-        SetOrAppendEnv(lines, "CTI_OLLAMA_BASE_URL", settings.LocalAiBaseUrl.Trim());
-        SetOrAppendEnv(lines, "CTI_OLLAMA_MODEL", settings.LocalAiModel.Trim());
-        SetOrAppendEnv(lines, "CTI_OLLAMA_TIMEOUT_MS", NormalizePositiveNumber(settings.LocalAiTimeoutMs, "45000"));
-        SetOrAppendEnv(lines, "CTI_CODEX_MODEL_SOURCE", NormalizeCodexModelSource(settings.CodexModelSource));
-        SetOrAppendEnv(lines, "CTI_CODEX_ROUTING_MODE", NormalizeCodexRoutingMode(settings.CodexRoutingMode));
-        SetOrAppendEnv(lines, "CTI_CODEX_API_FALLBACK_CHAIN", NormalizeCodexApiFallbackChain(settings.CodexApiFallbackChain));
-        SetOrAppendEnv(lines, "CTI_CODEX_BASE_URL", settings.CodexBaseUrl.Trim());
-        SetOrAppendEnv(lines, "CTI_CODEX_MODEL", settings.CodexModel.Trim());
-        SetOrAppendEnv(lines, "CTI_CODEX_PASS_MODEL", CodexModelSettingsSupport.ShouldPassModel(settings.CodexModel) ? "true" : "false");
-        SetOrAppendEnv(lines, "CTI_CODEX_REASONING_EFFORT", NormalizeCodexReasoningEffort(settings.CodexReasoningEffort));
+        SetUniqueEnv(lines, "CTI_OLLAMA_BASE_URL", settings.LocalAiBaseUrl.Trim());
+        SetUniqueEnv(lines, "CTI_OLLAMA_MODEL", settings.LocalAiModel.Trim());
+        SetUniqueEnv(lines, "CTI_OLLAMA_TIMEOUT_MS", NormalizePositiveNumber(settings.LocalAiTimeoutMs, "45000"));
+        SetUniqueEnv(lines, "CTI_CODEX_MODEL_SOURCE", NormalizeCodexModelSource(settings.CodexModelSource));
+        SetUniqueEnv(lines, "CTI_CODEX_ROUTING_MODE", NormalizeCodexRoutingMode(settings.CodexRoutingMode));
+        SetUniqueEnv(lines, "CTI_CODEX_API_FALLBACK_CHAIN", NormalizeCodexApiFallbackChain(settings.CodexApiFallbackChain));
+        SetUniqueEnv(lines, "CTI_CODEX_BASE_URL", settings.CodexBaseUrl.Trim());
+        SetUniqueEnv(lines, "CTI_CODEX_MODEL", settings.CodexModel.Trim());
+        SetUniqueEnv(lines, "CTI_CODEX_PASS_MODEL", CodexModelSettingsSupport.ShouldPassModel(settings.CodexModel) ? "true" : "false");
+        SetUniqueEnv(lines, "CTI_CODEX_REASONING_EFFORT", NormalizeCodexReasoningEffort(settings.CodexReasoningEffort));
         SetOrAppendEnv(lines, "CTI_MEMORY_OPTIMIZER_ENABLED", settings.MemoryOptimizerEnabled ? "true" : "false");
         SetOrAppendEnv(lines, "CTI_MEMORY_OPTIMIZER_INTERVAL_DAYS", NormalizePositiveNumber(settings.MemoryOptimizerIntervalDays, "7"));
         SetOrAppendEnv(lines, "CTI_MEMORY_OPTIMIZER_MODEL_SOURCE", NormalizeMemoryOptimizerModelSource(settings.MemoryOptimizerModelSource));
         SetOrAppendEnv(lines, "CTI_SAFETY_POLICY_PROFILE", NormalizeSafetyPolicyProfile(settings.SafetyPolicyProfile));
         ApplySecretEnv(lines, "CTI_CODEX_API_KEY", settings.CodexApiKeyAction, settings.CodexApiKeyValue);
-        File.WriteAllLines(_configPath, lines, new UTF8Encoding(false));
-        AppendLog("配置已保存。Codex CLI 模型来源、路径和回复风格将在重启飞书桥接后生效。");
+        if (lines.Any(line => line.IndexOfAny(['\r', '\n', '\0']) >= 0))
+            throw new InvalidOperationException("设置值必须为单行，配置未保存。");
+        _fleet.SaveCurrent(configFile);
+        AppendLog("配置已保存。运行引擎、模型来源、路径和回复风格将在重启飞书桥接后读取。");
         LoadConfig();
     }
 
     private static bool SettingsRouteIncludesLocalApi(SettingsSnapshot settings)
     {
-        if (NormalizeCodexModelSource(settings.CodexModelSource) == "local_api") return true;
-        if (NormalizeCodexRoutingMode(settings.CodexRoutingMode) != "auto_failover") return false;
+        if (settings.RuntimeBackend != "codex") return false;
+        if (NormalizeCodexRoutingMode(settings.CodexRoutingMode) != "auto_failover")
+            return NormalizeCodexModelSource(settings.CodexModelSource) == "local_api";
         return NormalizeCodexApiFallbackChain(settings.CodexApiFallbackChain)
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Any(item => string.Equals(item, "local_api", StringComparison.OrdinalIgnoreCase));
@@ -6877,6 +7060,7 @@ exit $LASTEXITCODE
 
     private async Task EnsureLocalApiReadyForSettingsAsync(SettingsSnapshot settings)
     {
+        if (_fleet.Read(_fleet.CurrentId).Harness == "deepseek") return;
         if (!SettingsRouteIncludesLocalApi(settings)) return;
 
         var kind = NormalizeLocalAiKind(settings.LocalAiKind);
@@ -6886,34 +7070,26 @@ exit $LASTEXITCODE
             return;
         }
 
-        var apiKey = ResolveSecretForTest("CTI_LOCAL_AI_API_KEY", settings.LocalAiApiKeyAction, settings.LocalAiApiKeyValue);
         var probe = await ProbeLocalLlmAsync(
             settings.LocalAiBaseUrl.Trim(),
             settings.LocalAiModel.Trim(),
-            kind,
-            apiKey);
+            kind);
         AppendLog(probe.Ok
             ? $"本地 API 预检通过：{probe.Message}"
             : $"本地 API 预检未通过：{probe.Message}");
     }
 
-    private async Task<object> TestLocalAiSettingsAsync(JsonElement payload)
+    private async Task<ModelApiProbeResult> RunLocalApiSettingsProbeAsync(string action, JsonElement payload, CancellationToken requestCancellation)
     {
         var settings = ReadSettingsPayload(payload);
-        var apiKey = ResolveSecretForTest("CTI_LOCAL_AI_API_KEY", settings.LocalAiApiKeyAction, settings.LocalAiApiKeyValue);
-        var result = await ProbeLocalLlmAsync(
-            settings.LocalAiBaseUrl.Trim(),
-            settings.LocalAiModel.Trim(),
-            NormalizeLocalAiKind(settings.LocalAiKind),
-            apiKey);
-        return new
-        {
-            ok = result.Ok,
-            message = result.Message,
-            kind = NormalizeLocalAiKind(settings.LocalAiKind),
-            baseUrl = settings.LocalAiBaseUrl.Trim(),
-            model = settings.LocalAiModel.Trim(),
-        };
+        var keyAction = settings.LocalAiApiKeyAction.Trim().ToLowerInvariant();
+        var apiKey = keyAction == "set" ? settings.LocalAiApiKeyValue.Trim() : "";
+        if (keyAction == "set" && apiKey.Length == 0) throw new InvalidOperationException("请填写要测试的 API 密钥，或选择清除密钥。");
+        if (action == "inference" && settings.LocalAiStream) action = "inference-stream";
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token);
+        return await new ModelApiGateway(ResolvePanelRuntimeTarget(), _ctiHome).ProbeAsync(action,
+            new ModelApiProbeRequest(NormalizeLocalAiKind(settings.LocalAiKind), settings.LocalAiBaseUrl.Trim(),
+                settings.LocalAiModel.Trim(), keyAction, apiKey, action == "health" ? 5000 : ParsePositiveInt(settings.LocalAiTimeoutMs, 45000)), cancellation.Token);
     }
 
     private async Task<CodexModelCatalogContract> DiscoverCodexModelCatalogAsync(JsonElement payload)
@@ -6984,145 +7160,13 @@ exit $LASTEXITCODE
         return GetConfig(envKey, "");
     }
 
-    private async Task<string> SummarizeReplyStyleAsync(string requestText)
+    private Task<string> SummarizeReplyStyleAsync(string requestText)
+        => SummarizeReplyStyleAsync(requestText, CancellationToken.None);
+
+    private async Task<string> SummarizeReplyStyleAsync(string requestText, CancellationToken requestCancellation)
     {
-        requestText = requestText.Trim();
-        if (string.IsNullOrWhiteSpace(requestText))
-        {
-            throw new InvalidOperationException("先输入用户对机器人说话方式的要求。");
-        }
-
-        var kind = NormalizeLocalAiKind(GetConfig("CTI_LOCAL_AI_KIND", "ollama"));
-        var baseUrl = GetConfig("CTI_LOCAL_AI_BASE_URL", GetConfig("CTI_OLLAMA_BASE_URL", "http://127.0.0.1:11434"));
-        var model = GetConfig("CTI_LOCAL_AI_MODEL", GetConfig("CTI_OLLAMA_MODEL", "qwen2.5-coder:7b"));
-        var apiKey = GetConfig("CTI_LOCAL_AI_API_KEY", "");
-        var probe = await ProbeLocalLlmAsync(baseUrl, model, kind, apiKey);
-        if (!probe.Ok)
-        {
-            AppendLog($"本地AI整理失败：本地 AI 不可用 | {probe.Message}");
-            throw new InvalidOperationException($"本地 AI 当前不可用：{probe.Message}");
-        }
-
-        try
-        {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-            var payload = new
-            {
-                model,
-                temperature = 0.2,
-                max_tokens = 180,
-                messages = new object[]
-                {
-                    new
-                    {
-                        role = "system",
-                        content = "你不是聊天助手。你只负责把用户对机器人说话方式的原始要求，改写成一段可直接写入配置的中文回复风格规则。即使用户要求扮演某个角色，也只能转成“回复时……”开头的风格约束，不能进入角色、不能回答用户、不能说“好的/请问有什么可以帮忙”。输出要求：1. 只输出最终规则文本；2. 90字以内；3. 必须以“回复时”开头；4. 不要解释原因；5. 不要用项目符号；6. 重点约束语气、长度、是否暴露思考过程。"
-                    },
-                    new
-                    {
-                        role = "user",
-                        content = requestText
-                    }
-                }
-            };
-            using var request = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}/v1/chat/completions")
-            {
-                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json"),
-            };
-            if (!string.IsNullOrWhiteSpace(apiKey))
-            {
-                request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey.Trim());
-            }
-            using var response = await client.SendAsync(request);
-            var body = await response.Content.ReadAsStringAsync();
-            response.EnsureSuccessStatusCode();
-
-            var summarized = NormalizeReplyStyleSummary(requestText, ExtractChatCompletionText(body));
-            if (string.IsNullOrWhiteSpace(summarized))
-            {
-                throw new InvalidOperationException("本地模型没有返回可用的风格摘要。");
-            }
-
-            var current = GetSettingsSnapshot();
-            SaveSettingsFromDialog(current with { ReplyStyleHint = summarized });
-            AppendLog($"本地AI已整理回复风格：{summarized}");
-            return summarized;
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"本地AI整理失败：{ex.Message}");
-            throw;
-        }
-    }
-
-    private static string NormalizeReplyStyleSummary(string requestText, string modelText)
-    {
-        var text = Regex.Replace(modelText ?? "", @"^\s*[-*>\d.、\s]+", "").Trim();
-        text = text.Trim('`', '"', '\'', '“', '”', '‘', '’');
-        if (string.IsNullOrWhiteSpace(text) || LooksLikeAssistantChatReply(text))
-        {
-            return BuildReplyStyleFallback(requestText);
-        }
-
-        text = Regex.Replace(text, "\\s+", " ");
-        if (!text.StartsWith("回复时", StringComparison.Ordinal))
-        {
-            text = "回复时" + text.TrimStart('，', '。', ':', '：', ' ');
-        }
-        if (LooksLikeAssistantChatReply(text))
-        {
-            return BuildReplyStyleFallback(requestText);
-        }
-        return TrimReplyStyleSummary(text);
-    }
-
-    private static bool LooksLikeAssistantChatReply(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return true;
-        if (Regex.IsMatch(text, "请问|有什么.*帮|我可以.*帮|需要.*帮助|随时告诉我|很高兴|您好|你好", RegexOptions.IgnoreCase)) return true;
-        if (Regex.IsMatch(text, "^(好的|好呀|可以呀|当然|没问题)[，,。！!？?\\s]*(请问|有什么|我可以|需要)", RegexOptions.IgnoreCase)) return true;
-        return false;
-    }
-
-    private static string BuildReplyStyleFallback(string requestText)
-    {
-        var source = requestText ?? "";
-        var parts = new List<string> { "回复时先说结果" };
-        if (Regex.IsMatch(source, "自然|轻松|口语|直接回消息|聊天", RegexOptions.IgnoreCase))
-        {
-            parts.Add("语气自然轻松");
-        }
-        if (Regex.IsMatch(source, "卖萌|可爱|萌", RegexOptions.IgnoreCase))
-        {
-            parts.Add("可适度卖萌");
-        }
-        if (Regex.IsMatch(source, "不要啰嗦|不啰嗦|简洁|短", RegexOptions.IgnoreCase))
-        {
-            parts.Add("不啰嗦");
-        }
-        if (Regex.IsMatch(source, "思考|过程", RegexOptions.IgnoreCase))
-        {
-            parts.Add("不暴露思考过程");
-        }
-        if (parts.Count == 1)
-        {
-            parts.Add("按用户要求控制语气和长度");
-            parts.Add("不暴露思考过程");
-        }
-        return TrimReplyStyleSummary(string.Join("，", parts) + "。");
-    }
-
-    private static string TrimReplyStyleSummary(string text)
-    {
-        text = text.Trim();
-        if (text.Length <= 120) return text;
-        var cut = text[..120];
-        var lastPunctuation = cut.LastIndexOfAny(['。', '；', '，', ',', ';']);
-        if (lastPunctuation >= 40)
-        {
-            cut = cut[..lastPunctuation];
-        }
-        return cut.TrimEnd('，', ',', '；', ';') + "。";
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token);
+        return await new ModelApiGateway(ResolvePanelRuntimeTarget(), _ctiHome).DraftReplyStyleAsync(requestText, cancellation.Token);
     }
 
     private static void SetOrAppendEnv(List<string> lines, string key, string value)
@@ -7137,17 +7181,87 @@ exit $LASTEXITCODE
         lines.RemoveAll(line => line.TrimStart().StartsWith(key + "=", StringComparison.OrdinalIgnoreCase));
     }
 
+    private static void SetLocalAiSwitchEnv(List<string> lines, string key, bool enabled)
+        => SetUniqueEnv(lines, key, enabled ? "true" : "false");
+
+    internal static void SetUniqueEnv(List<string> lines, string key, string value)
+    {
+        // Readers accept whitespace around '=' and use the last assignment. Keep only one value.
+        var existingIndex = lines.FindIndex(line => IsEnvAssignment(line, key, StringComparison.OrdinalIgnoreCase));
+        if (existingIndex < 0)
+        {
+            lines.Add(key + "=" + value);
+            return;
+        }
+        lines.RemoveAll(line => IsEnvAssignment(line, key, StringComparison.OrdinalIgnoreCase));
+        lines.Insert(existingIndex, key + "=" + value);
+    }
+
+    private static bool IsEnvAssignment(string line, string key, StringComparison comparison)
+    {
+        var separator = line.IndexOf('=');
+        return separator > 0 && line.AsSpan(0, separator).Trim().Equals(key, comparison);
+    }
+
+    internal static string? ReadModelSetting(IReadOnlyList<string> lines, string key)
+    {
+        for (var i = lines.Count - 1; i >= 0; i--)
+            if (IsEnvAssignment(lines[i], key, StringComparison.Ordinal))
+                return UnquoteModelSetting(lines[i][(lines[i].IndexOf('=') + 1)..]);
+        return null;
+    }
+
+    private static string UnquoteModelSetting(string value)
+    {
+        var text = value.Trim();
+        return text.Length >= 2 && text[0] is '\'' or '"' && text[^1] == text[0] ? text[1..^1] : text;
+    }
+
+    internal static void ValidateModelKeyBindingsForSave(IReadOnlyList<string> lines, SettingsSnapshot settings)
+    {
+        var savedLocalUrl = ReadModelSetting(lines, "CTI_LOCAL_AI_BASE_URL");
+        if (string.IsNullOrEmpty(savedLocalUrl)) savedLocalUrl = ReadModelSetting(lines, "CTI_OLLAMA_BASE_URL");
+        if (string.IsNullOrEmpty(savedLocalUrl)) savedLocalUrl = "http://127.0.0.1:11434";
+        var sameLocalService = string.Equals(savedLocalUrl, UnquoteModelSetting(settings.LocalAiBaseUrl), StringComparison.Ordinal)
+            && NormalizeLocalAiKind(ReadModelSetting(lines, "CTI_LOCAL_AI_KIND") ?? "") == NormalizeLocalAiKind(settings.LocalAiKind);
+        Validate("本地模型", ReadModelSetting(lines, "CTI_LOCAL_AI_API_KEY"), sameLocalService, settings.LocalAiApiKeyAction, settings.LocalAiApiKeyValue);
+
+        var savedCodexUrl = ReadModelSetting(lines, "CTI_CODEX_BASE_URL") ?? "";
+        Validate("Codex API", ReadModelSetting(lines, "CTI_CODEX_API_KEY"),
+            string.Equals(savedCodexUrl, UnquoteModelSetting(settings.CodexBaseUrl), StringComparison.Ordinal),
+            settings.CodexApiKeyAction, settings.CodexApiKeyValue);
+
+        static void Validate(string label, string? savedKey, bool sameService, string action, string value)
+        {
+            switch (action.Trim().ToLowerInvariant())
+            {
+                case "keep":
+                    if (!string.IsNullOrEmpty(savedKey) && !sameService)
+                        throw new InvalidOperationException($"{label}服务地址或类型已更改。请填写新服务的密钥，或选择清除密钥后再保存。");
+                    break;
+                case "set":
+                    if (string.IsNullOrWhiteSpace(value) || value.Length > 8192 || value.Any(char.IsControl))
+                        throw new InvalidOperationException($"{label}密钥格式无效。请填写有效密钥，或选择清除密钥。");
+                    break;
+                case "clear":
+                    break;
+                default:
+                    throw new InvalidOperationException($"{label}密钥操作无效，配置未保存。");
+            }
+        }
+    }
+
     private static void ApplySecretEnv(List<string> lines, string key, string action, string value)
     {
         action = (action ?? "keep").Trim().ToLowerInvariant();
         if (action == "set")
         {
-            SetOrAppendEnv(lines, key, value.Trim());
+            SetUniqueEnv(lines, key, value.Trim());
             return;
         }
         if (action == "clear")
         {
-            RemoveEnv(lines, key);
+            lines.RemoveAll(line => IsEnvAssignment(line, key, StringComparison.OrdinalIgnoreCase));
         }
     }
 
@@ -7343,7 +7457,7 @@ exit $LASTEXITCODE
 
     private async Task CheckBridgeAsync()
     {
-        var result = await RunPowerShellFileAsync(_daemonScript, "status", _skillDir, 60000);
+        var result = await RunBridgeLifecycleCommandAsync("status", 60000);
         _bridgeStatus.Text = ReadCurrentBridgePanelStatus().Text;
         AppendCommand("bridge status", result);
     }
@@ -7377,22 +7491,30 @@ exit $LASTEXITCODE
     }
 
     private Task<ProcessResult> RunBridgeLifecycleCommandAsync(string action, int timeoutMs)
-        => RunPowerShellFileAsync(
-            _daemonScript,
-            action,
-            _skillDir,
+    {
+        if (action is "start" or "restart")
+        {
+            _fleet.AssertStart();
+            if (_fleet.IsChild) LoadConfig();
+        }
+        var launcher = SuiteTargetResolver.RequirePanelBridgeLauncher(ResolvePanelRuntimeTarget());
+        return RunPowerShellFileAsync(
+            launcher,
+            $"{action} -Source control_panel",
+            Path.GetDirectoryName(Path.GetDirectoryName(launcher))!,
             timeoutMs,
+            environment: new() { ["CTI_HOME"] = _ctiHome },
             preserveManagedChildrenOnTimeout: BridgeLifecycleProcessPolicy.PreserveManagedChildrenOnTimeout(action));
+    }
 
     private async Task RestartBridgeAsync()
     {
-        await RunDaemonAsync("stop");
-        await RunDaemonAsync("start");
+        await RunDaemonAsync("restart");
         await CheckCodexAsync(true);
         await CheckLocalLlmAsync(true);
     }
 
-    private static bool IsBridgeProcessAlive(int pid)
+    internal static bool IsBridgeProcessAlive(int pid)
     {
         try
         {
@@ -7408,6 +7530,22 @@ exit $LASTEXITCODE
 
     private async Task CheckCodexAsync(bool updateOnly = false)
     {
+        if (_fleet.IsChild || GetConfig("CTI_BOT_PINNED_HARNESS", "") == "true")
+        {
+            var bot = _fleet.Read(_fleet.CurrentId);
+            if (bot.Harness == "deepseek")
+            {
+                var selected = DeepSeek.Label(bot) ?? "DeepSeek";
+                _codexStatus.Text = $"{selected} · 官方 API\n" + (DeepSeek.Blocker(bot) ?? "已配置，模型可用性以实际任务回执为准。");
+                return;
+            }
+            if (bot.Harness is "minimax" or "claude")
+            {
+                var label = bot.Harness == "minimax" ? "MiniMax Code" : "Claude";
+                _codexStatus.Text = $"当前机器人绑定 {label}，未使用 Codex。\n执行后端状态以实际任务回执为准。";
+                return;
+            }
+        }
         var routerMode = GetConfig("CTI_LOCAL_LLM_ROUTER_MODE", "hybrid");
         var result = await RunProcessAsync("powershell.exe", "-NoLogo -NoProfile -Command \"codex --version\"", _skillDir);
         var version = result.ExitCode == 0 ? FirstLine(result.Stdout) : "不可用";
@@ -7432,10 +7570,14 @@ exit $LASTEXITCODE
 
     private async Task CheckLocalLlmAsync(bool updateOnly = false)
     {
+        if (GetConfig("CTI_DEFAULT_EXECUTOR_ID", "") == "deepseek" && _fleet.Read(_fleet.CurrentId).Harness == "deepseek")
+        {
+            _localLlmStatus.Text = "未使用本地模型 · 当前机器人绑定 DeepSeek 官方 API";
+            return;
+        }
         var kind = NormalizeLocalAiKind(GetConfig("CTI_LOCAL_AI_KIND", "ollama"));
         var baseUrl = GetConfig("CTI_LOCAL_AI_BASE_URL", GetConfig("CTI_OLLAMA_BASE_URL", "http://127.0.0.1:11434"));
         var model = GetConfig("CTI_LOCAL_AI_MODEL", GetConfig("CTI_OLLAMA_MODEL", "qwen2.5-coder:7b"));
-        var apiKey = GetConfig("CTI_LOCAL_AI_API_KEY", "");
 
         if (!IsLocalAiModelSourceActive())
         {
@@ -7457,14 +7599,13 @@ exit $LASTEXITCODE
             return;
         }
 
-        var (ok, message) = await ProbeLocalLlmAsync(baseUrl, model, kind, apiKey);
+        var (ok, message) = await ProbeLocalLlmAsync(baseUrl, model, kind);
         var stats = ReadLocalLlmStatus();
         _localLlmStatus.Text = string.Join(Environment.NewLine, new[]
         {
             ok ? "在线" : "离线",
             model,
             $"类型: {LocalAiKindToLabel(kind)}",
-            $"服务: {baseUrl}",
             "角色: Codex 模型来源",
             $"路由: {CodexRoutingModeToLabel(NormalizeCodexRoutingMode(GetConfig("CTI_CODEX_ROUTING_MODE", "manual")))}",
             "范围: 由 Codex agent 统一规划和执行",
@@ -7696,293 +7837,20 @@ exit $LASTEXITCODE
         }
     }
 
-    private async Task<(bool Ok, string Message)> ProbeLocalLlmAsync(string baseUrl, string? expectedModel = null, string kind = "ollama", string? apiKey = null)
+    private async Task<(bool Ok, string Message)> ProbeLocalLlmAsync(string baseUrl, string? expectedModel = null, string kind = "ollama")
     {
-        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-        kind = NormalizeLocalAiKind(kind);
-        if (kind != "ollama")
-        {
-            return await ProbeOpenAiCompatibleAsync(client, baseUrl, expectedModel, apiKey);
-        }
-        var target = $"{baseUrl.TrimEnd('/')}/api/tags";
         try
         {
-            using var response = await client.GetAsync(target);
-            var code = (int)response.StatusCode;
-            if (!response.IsSuccessStatusCode)
-            {
-                return (false, $"HTTP {code} | {target}");
-            }
-            var body = await response.Content.ReadAsStringAsync();
-            using var document = JsonDocument.Parse(body);
-            var models = new List<string>();
-            if (document.RootElement.TryGetProperty("models", out var modelsElement) && modelsElement.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var model in modelsElement.EnumerateArray())
-                {
-                    var name = ReadJsonString(model, "name");
-                    if (string.IsNullOrWhiteSpace(name)) name = ReadJsonString(model, "model");
-                    if (!string.IsNullOrWhiteSpace(name)) models.Add(name);
-                }
-            }
-            if (!string.IsNullOrWhiteSpace(expectedModel) && !models.Contains(expectedModel, StringComparer.OrdinalIgnoreCase))
-            {
-                return (false, $"在线但缺少模型 {expectedModel} | 可用: {string.Join(", ", models.Take(8))}");
-            }
-            return (true, $"在线 {code} | 模型 {models.Count}");
+            var result = await new ModelApiGateway(ResolvePanelRuntimeTarget(), _ctiHome).ProbeAsync("health",
+                new ModelApiProbeRequest(NormalizeLocalAiKind(kind), baseUrl, expectedModel ?? "", "keep", "", 5000), _panelCommandLifetime.Token);
+            return (result.Ok, result.Message);
         }
-        catch (Exception ex)
-        {
-            return (false, $"{target} | {ex.Message}");
-        }
-    }
-
-    private static async Task<(bool Ok, string Message)> ProbeOpenAiCompatibleAsync(HttpClient client, string baseUrl, string? model, string? apiKey)
-    {
-        var target = $"{baseUrl.TrimEnd('/')}/v1/chat/completions";
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Post, target)
-            {
-                Content = new StringContent(JsonSerializer.Serialize(new
-                {
-                    model = string.IsNullOrWhiteSpace(model) ? "default" : model,
-                    stream = false,
-                    max_tokens = 8,
-                    messages = new[] { new { role = "user", content = "ping" } },
-                }), Encoding.UTF8, "application/json"),
-            };
-            if (!string.IsNullOrWhiteSpace(apiKey))
-            {
-                request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey.Trim());
-            }
-            using var response = await client.SendAsync(request);
-            var body = await response.Content.ReadAsStringAsync();
-            if (!response.IsSuccessStatusCode)
-            {
-                return (false, $"Chat Completions HTTP {(int)response.StatusCode} {response.ReasonPhrase} | {TrimForStatus(body)}");
-            }
-            return (true, $"Chat Completions 在线 {(int)response.StatusCode} | {target}");
-        }
-        catch (Exception ex)
-        {
-            return (false, $"{target} | {ex.Message}");
-        }
-    }
-
-    private async Task<object> ProbeLocalLlmToolCallingAsync(JsonElement payload)
-    {
-        var settings = ReadSettingsPayload(payload);
-        var apiKey = ResolveSecretForTest("CTI_LOCAL_AI_API_KEY", settings.LocalAiApiKeyAction, settings.LocalAiApiKeyValue);
-        var kind = NormalizeLocalAiKind(settings.LocalAiKind);
-        var model = settings.LocalAiModel.Trim();
-        var baseUrl = NormalizeOpenAiCompatibleBaseUrl(settings.LocalAiBaseUrl.Trim(), kind);
-        var endpoint = $"{baseUrl.TrimEnd('/')}/chat/completions";
-        var toolName = "cti_probe_echo";
-        using var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(Math.Max(5000, ParsePositiveInt(settings.LocalAiTimeoutMs, 45000))) };
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-        if (!string.IsNullOrWhiteSpace(apiKey))
-        {
-            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey.Trim());
-        }
-
-        var body = new JsonObject
-        {
-            ["model"] = string.IsNullOrWhiteSpace(model) ? "default" : model,
-            ["stream"] = false,
-            ["temperature"] = 0,
-            ["max_tokens"] = 96,
-            ["messages"] = new JsonArray
-            {
-                new JsonObject { ["role"] = "system", ["content"] = "Return a structured tool call when a tool is needed. Do not answer in prose." },
-                new JsonObject { ["role"] = "user", ["content"] = "Use the probe tool with marker cti-tool-probe." },
-            },
-            ["tools"] = new JsonArray
-            {
-                new JsonObject
-                {
-                    ["type"] = "function",
-                    ["function"] = new JsonObject
-                    {
-                        ["name"] = toolName,
-                        ["description"] = "Echo a marker for local tool-call capability probing.",
-                        ["parameters"] = new JsonObject
-                        {
-                            ["type"] = "object",
-                            ["required"] = new JsonArray(JsonValue.Create("marker")),
-                            ["properties"] = new JsonObject
-                            {
-                                ["marker"] = new JsonObject
-                                {
-                                    ["type"] = "string",
-                                    ["description"] = "The marker to echo."
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            ["tool_choice"] = "auto",
-        };
-        request.Content = new StringContent(body.ToJsonString(JsonOptions), Encoding.UTF8, "application/json");
-
-        try
-        {
-            using var response = await client.SendAsync(request);
-            var raw = await response.Content.ReadAsStringAsync();
-            if (!response.IsSuccessStatusCode)
-            {
-                var failed = WriteLocalToolCapabilityResult(kind, baseUrl, model, "failed", "text_only", $"工具探测请求失败：HTTP {(int)response.StatusCode} {response.ReasonPhrase} | {TrimForStatus(raw)}", endpoint, 0, "", raw);
-                return failed;
-            }
-
-            using var document = JsonDocument.Parse(raw);
-            var (count, names, contentPreview) = ReadToolCallProbeEvidence(document.RootElement);
-            var passed = names.Any(name => string.Equals(name, toolName, StringComparison.OrdinalIgnoreCase));
-            var state = passed ? "passed" : "text_only";
-            var mode = passed ? "agent_verified" : "text_only";
-            var message = passed
-                ? "本地 API 已返回结构化 tool_calls；可作为受控工具模型候选，仍需运行时执行证据验收。"
-                : "本地 API 在线，但没有返回结构化 tool_calls；新路由不会因此自动转官方 Codex。";
-            var result = WriteLocalToolCapabilityResult(kind, baseUrl, model, state, mode, message, endpoint, count, string.Join(", ", names), contentPreview);
-            return result;
-        }
-        catch (Exception ex)
-        {
-            return WriteLocalToolCapabilityResult(kind, baseUrl, model, "failed", "text_only", $"工具探测失败：{ex.Message}", endpoint, 0, "", "");
-        }
+        catch (OperationCanceledException) { throw; }
+        catch { return (false, "模型探测暂不可用，请先检查 Runtime 构建或部署状态。"); }
     }
 
     private static int ParsePositiveInt(string value, int fallback)
         => int.TryParse((value ?? "").Trim(), out var parsed) && parsed > 0 ? parsed : fallback;
-
-    private static string NormalizeOpenAiCompatibleBaseUrl(string baseUrl, string kind)
-    {
-        var trimmed = (baseUrl ?? "").Trim().TrimEnd('/');
-        if (string.IsNullOrWhiteSpace(trimmed))
-        {
-            trimmed = kind == "ollama" ? "http://127.0.0.1:11434" : "http://127.0.0.1:8000/v1";
-        }
-        if (kind == "ollama" && !trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
-        {
-            trimmed += "/v1";
-        }
-        return trimmed;
-    }
-
-    private static (int Count, List<string> Names, string ContentPreview) ReadToolCallProbeEvidence(JsonElement root)
-    {
-        var names = new List<string>();
-        var content = "";
-        if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
-        {
-            var first = choices[0];
-            if (first.TryGetProperty("message", out var message))
-            {
-                if (message.TryGetProperty("content", out var contentElement))
-                {
-                    content = contentElement.ValueKind == JsonValueKind.String ? contentElement.GetString() ?? "" : contentElement.GetRawText();
-                }
-                if (message.TryGetProperty("tool_calls", out var toolCalls) && toolCalls.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var call in toolCalls.EnumerateArray())
-                    {
-                        if (call.TryGetProperty("function", out var function)
-                            && function.TryGetProperty("name", out var name)
-                            && name.ValueKind == JsonValueKind.String
-                            && !string.IsNullOrWhiteSpace(name.GetString()))
-                        {
-                            names.Add(name.GetString()!.Trim());
-                        }
-                    }
-                }
-            }
-        }
-        return (names.Count, names, TrimForStatus(content));
-    }
-
-    private object WriteLocalToolCapabilityResult(string kind, string baseUrl, string model, string state, string mode, string message, string endpoint, int toolCallCount, string toolNames, string rawPreview)
-    {
-        var now = DateTimeOffset.Now.ToString("O");
-        Directory.CreateDirectory(Path.GetDirectoryName(_localModelCapabilityPath)!);
-        var profile = new JsonObject
-        {
-            ["schema"] = "codex-im-suite/local-model-capabilities/v1",
-            ["updatedAt"] = now,
-            ["provider"] = kind,
-            ["baseUrl"] = baseUrl,
-            ["model"] = model,
-            ["toolCallingState"] = state,
-            ["recommendedMode"] = mode,
-            ["message"] = message,
-            ["evidence"] = new JsonObject
-            {
-                ["endpoint"] = endpoint,
-                ["toolCallCount"] = toolCallCount,
-                ["toolNames"] = toolNames,
-                ["rawContentPreview"] = TrimForStatus(rawPreview),
-            },
-        };
-        File.WriteAllText(_localModelCapabilityPath, profile.ToJsonString(JsonOptions), Encoding.UTF8);
-
-        JsonObject status;
-        try
-        {
-            status = File.Exists(_localLlmStatusPath)
-                ? JsonNode.Parse(File.ReadAllText(_localLlmStatusPath, Encoding.UTF8)) as JsonObject ?? new JsonObject()
-                : new JsonObject();
-        }
-        catch
-        {
-            status = new JsonObject();
-        }
-        status["toolCallingState"] = state;
-        status["toolCallingCheckedAt"] = now;
-        status["toolCallingModel"] = model;
-        status["toolCallingBaseUrl"] = baseUrl;
-        status["toolCallingMessage"] = message;
-        status["toolCallingRecommendedMode"] = mode;
-        status["updatedAt"] = now;
-        Directory.CreateDirectory(Path.GetDirectoryName(_localLlmStatusPath)!);
-        File.WriteAllText(_localLlmStatusPath, status.ToJsonString(JsonOptions), Encoding.UTF8);
-
-        return new
-        {
-            ok = state == "passed",
-            state,
-            recommendedMode = mode,
-            message,
-            kind,
-            baseUrl,
-            model,
-            toolCallCount,
-            toolNames,
-        };
-    }
-
-    private static string ExtractChatCompletionText(string json)
-    {
-        using var document = JsonDocument.Parse(json);
-        if (!document.RootElement.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
-        {
-            return "";
-        }
-
-        var first = choices[0];
-        if (!first.TryGetProperty("message", out var message) || !message.TryGetProperty("content", out var content))
-        {
-            return "";
-        }
-
-        return content.ValueKind switch
-        {
-            JsonValueKind.String => content.GetString() ?? "",
-            JsonValueKind.Array => string.Join("", content.EnumerateArray()
-                .Where(item => item.ValueKind == JsonValueKind.Object && item.TryGetProperty("text", out _))
-                .Select(item => item.GetProperty("text").GetString() ?? "")),
-            _ => ""
-        };
-    }
 
     private async Task<string> RunGitTextAsync(string args)
     {
@@ -7993,8 +7861,14 @@ exit $LASTEXITCODE
 
     private async Task RegisterAllMcpsAsync()
     {
-        var result = await RunPowerShellFileAsync(_registerMcpScript, "", _skillDir, 120000);
-        AppendCommand("注册全部 MCP", result);
+        if (_catalogTarget is null || !File.Exists(_registerMcpScript))
+            throw new InvalidOperationException("当前面板没有配套的全局 MCP 注册脚本。请打开完整的开发版或便携版。");
+        var result = await RuntimeCliProcess.ExecuteAsync(new RuntimeCliInvocation(McpPanelProcessEnvironment.PowerShellPath,
+            McpPanelProcessEnvironment.PowerShellScriptArguments(_registerMcpScript), _catalogTarget.Root,
+            McpPanelProcessEnvironment.Create(_ctiHome, _catalogTarget.Root), 120000,
+            CancellationToken: _panelCommandLifetime.Token, InheritEnvironment: false, StrictUtf8: true));
+        AppendLog($"注册全部 MCP 命令已退出：{result.ExitCode}");
+        if (result.ExitCode != 0) throw new InvalidOperationException("MCP 注册失败，请查看面板日志。");
         LoadManifests();
         await UpdateMcpManifestStatesAsync();
         RenderMcpList();
@@ -8003,6 +7877,8 @@ exit $LASTEXITCODE
 
     private async Task RegisterSelectedMcpAsync()
     {
+        if (_mcpList.SelectedItem is McpManifest { RuntimeManagedCredential: true })
+            throw new InvalidOperationException("该 MCP 由 Bridge Agent 按需调用，无需全局注册。");
         await RegisterAllMcpsAsync();
     }
 
@@ -8038,12 +7914,13 @@ exit $LASTEXITCODE
     private async Task SetRouterModeAsync(string mode)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_configPath)!);
-        var lines = ReadEnvFileLines(_configPath);
+        var configFile = _fleet.Read(_fleet.CurrentId);
+        var lines = configFile.Lines;
         SetOrAppendEnv(lines, "CTI_LOCAL_LLM_ROUTER_ENABLED", "true");
         SetOrAppendEnv(lines, "CTI_LOCAL_LLM_FORCE_HUB", "true");
         SetOrAppendEnv(lines, "CTI_LOCAL_LLM_ROUTER_MODE", mode);
         SetOrAppendEnv(lines, "CTI_LOCAL_LLM_FALLBACK_TO_CODEX", mode == "local_only" ? "false" : "true");
-        File.WriteAllLines(_configPath, lines, new UTF8Encoding(false));
+        _fleet.SaveCurrent(configFile);
         AppendLog($"已切换运行模式：{RouterModeToLabel(mode)}");
         LoadConfig();
         await CheckLocalLlmAsync(true);
@@ -8181,6 +8058,8 @@ exit $LASTEXITCODE
 
     private async Task StartMcpAsync(McpManifest manifest)
     {
+        if (manifest.RuntimeManagedCredential)
+            throw new InvalidOperationException("该 MCP 由 Bridge Agent 按需调用，不能通过面板后台启动。");
         if (manifest.Enabled == false)
         {
             AppendLog($"MCP 未启用，跳过启动：{manifest.DisplayName}");
@@ -8205,22 +8084,20 @@ exit $LASTEXITCODE
 
         var cwd = ResolveManifestDirectory(manifest.Cwd, manifest);
         if (string.IsNullOrWhiteSpace(cwd) || !Directory.Exists(cwd))
-        {
-            cwd = !string.IsNullOrWhiteSpace(_suiteRoot) && Directory.Exists(_suiteRoot) ? _suiteRoot : _skillDir;
-        }
+            throw new InvalidOperationException("MCP 清单中的工作目录不可用。");
 
         var startInfo = new ProcessStartInfo
         {
-            FileName = "powershell.exe",
-            Arguments = $"-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{launcher.Replace("\"", "\"\"")}\"",
+            FileName = McpPanelProcessEnvironment.PowerShellPath,
             WorkingDirectory = cwd,
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-
+        foreach (var argument in McpPanelProcessEnvironment.PowerShellScriptArguments(launcher)) startInfo.ArgumentList.Add(argument);
+        startInfo.Environment.Clear();
         foreach (var pair in BuildManifestEnvironment(manifest))
         {
-            startInfo.Environment[pair.Key] = pair.Value ?? "";
+            if (pair.Value is not null) startInfo.Environment[pair.Key] = pair.Value;
         }
 
         using var process = Process.Start(startInfo);
@@ -8298,11 +8175,18 @@ exit $LASTEXITCODE
             return;
         }
 
+        if (manifest.RuntimeManagedCredential) return;
         var stopLauncher = ResolveManifestPath(manifest.StopLauncher, manifest);
         if (!string.IsNullOrWhiteSpace(stopLauncher) && File.Exists(stopLauncher))
         {
-            var result = await RunPowerShellFileAsync(stopLauncher, "", ResolveManifestDirectory(manifest.Cwd, manifest), 120000, BuildManifestEnvironment(manifest));
-            AppendCommand($"停止 MCP {manifest.DisplayName}", result);
+            var cwd = ResolveManifestDirectory(manifest.Cwd, manifest);
+            if (string.IsNullOrWhiteSpace(cwd) || !Directory.Exists(cwd))
+                throw new InvalidOperationException("MCP 清单中的工作目录不可用。");
+            var result = await RuntimeCliProcess.ExecuteAsync(new RuntimeCliInvocation(McpPanelProcessEnvironment.PowerShellPath,
+                McpPanelProcessEnvironment.PowerShellScriptArguments(stopLauncher), cwd, BuildManifestEnvironment(manifest), 120000,
+                CancellationToken: _panelCommandLifetime.Token, InheritEnvironment: false, StrictUtf8: true));
+            AppendLog($"停止 MCP 脚本已退出：{manifest.DisplayName} (exit={result.ExitCode})");
+            if (result.ExitCode != 0) throw new InvalidOperationException("MCP 停止脚本执行失败。");
         }
         else
         {
@@ -8331,6 +8215,11 @@ exit $LASTEXITCODE
 
     private async Task RefreshSelectedMcpRuntimeStatusAsync(McpManifest manifest, bool appendLog = false)
     {
+        if (manifest.RuntimeManagedCredential)
+        {
+            _mcpRuntimeStatus.Text = "由 Bridge Agent 按需调用。面板凭证状态不代表 MCP 已连通。";
+            return;
+        }
         var lines = new List<string>();
         var states = LoadMcpServiceStates();
         var tracked = TryGetRunningServiceState(manifest, states, out var state);
@@ -8381,6 +8270,14 @@ exit $LASTEXITCODE
         foreach (var manifest in _manifests)
         {
             manifest.IsRunning = TryGetRunningServiceState(manifest, states, out _);
+            if (manifest.RuntimeManagedCredential)
+            {
+                manifest.IsRegistered = false;
+                manifest.HealthOk = null;
+                manifest.HealthSummary = "由 Bridge Agent 按需调用，尚未检查 MCP 连通性。";
+                manifest.StatusBadge = "[按需调用]";
+                continue;
+            }
             var registerName = !string.IsNullOrWhiteSpace(manifest.RegisterName) ? manifest.RegisterName! : manifest.Id ?? "";
             manifest.IsRegistered = !string.IsNullOrWhiteSpace(registerName) && registered.Contains(registerName);
             var health = await RunManifestHealthCheckAsync(manifest);
@@ -8425,7 +8322,7 @@ exit $LASTEXITCODE
         var kind = manifest.HealthCheck.Kind.Trim().ToLowerInvariant();
         if (kind == "http")
         {
-            var url = ExpandManifestValue(manifest.HealthCheck.Url);
+            var url = ExpandMcpManifestText(manifest.HealthCheck.Url);
             if (string.IsNullOrWhiteSpace(url)) return (false, "healthCheck.url 为空");
             if (url.EndsWith("/mcp", StringComparison.OrdinalIgnoreCase))
             {
@@ -8459,7 +8356,7 @@ exit $LASTEXITCODE
 
         if (kind == "mcp-http-resource")
         {
-            var url = ExpandManifestValue(manifest.HealthCheck.Url);
+            var url = ExpandMcpManifestText(manifest.HealthCheck.Url);
             if (string.IsNullOrWhiteSpace(url)) return (false, "healthCheck.url 为空");
             var resourceUri = manifest.HealthCheck.ResourceUri ?? "";
             if (string.IsNullOrWhiteSpace(resourceUri)) return (false, "healthCheck.resourceUri 为空");
@@ -8545,20 +8442,25 @@ exit $LASTEXITCODE
 
     private Dictionary<string, string?> BuildManifestEnvironment(McpManifest manifest)
     {
-        var env = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        if (manifest.Env is null) return env;
-        foreach (var pair in manifest.Env)
-        {
-            env[pair.Key] = ExpandManifestValue(pair.Value);
-        }
+        var env = McpPanelProcessEnvironment.Create(_ctiHome, GetManifestResourceRoot());
+        env["CTI_UNITY_PROJECT_PATH"] = GetConfig("CTI_UNITY_PROJECT_PATH", "");
+        McpPanelProcessEnvironment.AddOverrides(env, manifest.Env, ExpandMcpManifestText);
         return env;
     }
+
+    private string ExpandMcpManifestText(string? value) => McpPanelProcessEnvironment.Expand(value, GetManifestResourceRoot(),
+        _ctiHome, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), GetConfig("CTI_UNITY_PROJECT_PATH", ""),
+        GetConfig("CTI_DEFAULT_WORKDIR", GetDefaultWorkDirPath()), GetConfig("CTI_MEMORY_REPO_DIR", GetDefaultMemoryRepoPath()));
+
+    private string GetManifestResourceRoot()
+        => _catalogTarget?.ResourceRoot(Environment.GetEnvironmentVariable("CODEX_IM_SUITE_ROOT")
+            ?? GetConfig("CODEX_IM_SUITE_ROOT", "")) ?? "";
 
     private string ExpandManifestValue(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return "";
-        var expanded = value
-            .Replace("${SUITE_ROOT}", _suiteRoot ?? "")
+        var resourceRoot = GetManifestResourceRoot();
+        var expanded = (string.IsNullOrEmpty(resourceRoot) ? value : value.Replace("${SUITE_ROOT}", resourceRoot))
             .Replace("${CTI_HOME}", _ctiHome)
             .Replace("${USERPROFILE}", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
 
@@ -8572,11 +8474,12 @@ exit $LASTEXITCODE
 
     private string ResolveManifestPath(string? value, McpManifest manifest)
     {
-        var expanded = ExpandManifestValue(value);
+        var expanded = ExpandMcpManifestText(value);
         if (string.IsNullOrWhiteSpace(expanded)) return "";
         if (Uri.TryCreate(expanded, UriKind.Absolute, out var uri) && (uri.Scheme == "http" || uri.Scheme == "https")) return expanded;
         if (Path.IsPathRooted(expanded)) return Path.GetFullPath(expanded);
-        var baseDir = manifest.ManifestPath is not null ? Path.GetDirectoryName(manifest.ManifestPath)! : (!string.IsNullOrWhiteSpace(_suiteRoot) ? _suiteRoot : _skillDir);
+        var baseDir = manifest.ManifestPath is not null ? Path.GetDirectoryName(manifest.ManifestPath)! : GetManifestResourceRoot();
+        if (string.IsNullOrEmpty(baseDir) || expanded.Contains("${SUITE_ROOT}", StringComparison.Ordinal)) return "";
         return Path.GetFullPath(Path.Combine(baseDir, expanded));
     }
 
@@ -8589,10 +8492,11 @@ exit $LASTEXITCODE
 
     private string ResolveManifestDirectory(string? value, McpManifest manifest)
     {
-        var expanded = ExpandManifestValue(value);
+        var expanded = ExpandMcpManifestText(value);
         if (string.IsNullOrWhiteSpace(expanded)) return "";
         if (Path.IsPathRooted(expanded)) return Path.GetFullPath(expanded);
-        var baseDir = manifest.ManifestPath is not null ? Path.GetDirectoryName(manifest.ManifestPath)! : (!string.IsNullOrWhiteSpace(_suiteRoot) ? _suiteRoot : _skillDir);
+        var baseDir = manifest.ManifestPath is not null ? Path.GetDirectoryName(manifest.ManifestPath)! : GetManifestResourceRoot();
+        if (string.IsNullOrEmpty(baseDir) || expanded.Contains("${SUITE_ROOT}", StringComparison.Ordinal)) return "";
         return Path.GetFullPath(Path.Combine(baseDir, expanded));
     }
 
@@ -9208,7 +9112,17 @@ exit $LASTEXITCODE
         return new ConversationAttachmentView(kind, name, mimeType, size, filePath, url, resourceKey, status);
     }
 
-    private string? TryBuildMediaCacheUrl(string filePath)
+    private WebSessionDetail ProjectDesktopSessionMedia(WebSessionDetail detail)
+        => detail with
+        {
+            Messages = detail.Messages.Select(message => message.Attachments.Length == 0 ? message : message with
+            {
+                Attachments = message.Attachments.Select(attachment =>
+                    TryBuildMediaCacheUrl(attachment.Path, desktop: true) is { } url ? attachment with { Url = url } : attachment).ToArray(),
+            }).ToArray(),
+        };
+
+    private string? TryBuildMediaCacheUrl(string filePath, bool desktop = false)
     {
         try
         {
@@ -9221,7 +9135,7 @@ exit $LASTEXITCODE
                 .Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries)
                 .Select(Uri.EscapeDataString);
             var resourcePath = string.Join("/", segments);
-            if (!string.IsNullOrWhiteSpace(_controlApiBaseUrl))
+            if (!desktop && !string.IsNullOrWhiteSpace(_controlApiBaseUrl))
             {
                 var url = $"{_controlApiBaseUrl}/media/{resourcePath}";
                 var token = GetConfig("CTI_CONTROL_API_AUTH_TOKEN", "").Trim();
@@ -10201,10 +10115,11 @@ exit $LASTEXITCODE
         IntPtr defaultChar,
         IntPtr usedDefaultChar);
 
-    private static Dictionary<string, string> ReadEnvFile(string path)
+    internal static (Dictionary<string, string> Values, string RuntimeBackend) ReadEnvFile(string path)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (!File.Exists(path)) return values;
+        var runtimeBackend = "claude";
+        if (!File.Exists(path)) return (values, runtimeBackend);
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
         while (reader.ReadLine() is { } rawLine)
@@ -10213,9 +10128,14 @@ exit $LASTEXITCODE
             if (line.Length == 0 || line.StartsWith("#")) continue;
             var index = line.IndexOf('=');
             if (index <= 0) continue;
-            values[line[..index].Trim()] = line[(index + 1)..].Trim();
+            var key = line[..index].Trim();
+            var value = line[(index + 1)..].Trim();
+            values[key] = value;
+            // Match Runtime's case-sensitive key and last assignment, including quoted values.
+            if (key == "CTI_RUNTIME")
+                runtimeBackend = UnquoteModelSetting(value) switch { "codex" => "codex", "auto" => "auto", _ => "claude" };
         }
-        return values;
+        return (values, runtimeBackend);
     }
 
     private static List<string> ReadEnvFileLines(string path)
@@ -10246,7 +10166,7 @@ exit $LASTEXITCODE
         }
     }
 
-    private static void WriteUtf8TextAtomic(string path, string content)
+    internal static void WriteUtf8TextAtomic(string path, string content)
     {
         const int maxAttempts = 6;
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -10303,8 +10223,7 @@ exit $LASTEXITCODE
 
     private ScheduledTaskGateway CreateScheduledTaskGateway()
         => new(
-            _suiteRoot,
-            _skillDir,
+            ResolvePanelRuntimeTarget(),
             _ctiHome,
             nodeExecutable: GetConfig("CTI_NODE_EXE", "node"));
 
@@ -10342,12 +10261,10 @@ exit $LASTEXITCODE
         return document.RootElement.Clone();
     }
 
-    private async Task<JsonElement> RunScheduledTaskCliAsync(string cliCommand, JsonElement payload)
+    private async Task<JsonElement> RunScheduledTaskCliAsync(string cliCommand, JsonElement payload, CancellationToken requestCancellation)
     {
-        object input = payload.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
-            ? new { }
-            : JsonSerializer.Deserialize<object>(payload.GetRawText(), WebJsonOptions) ?? new { };
-        using var document = await CreateScheduledTaskGateway().RunAsync(cliCommand, input);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation, _panelCommandLifetime.Token);
+        using var document = await CreateScheduledTaskGateway().RunAsync(cliCommand, payload, cancellation.Token);
         return document.RootElement.Clone();
     }
 
@@ -10811,7 +10728,7 @@ exit $LASTEXITCODE
     }
 
     private string GetDefaultMemoryRepoPath()
-        => OperatingSystem.IsWindows() ? @"E:\cli-md" : Path.Combine(_ctiHome, "memory-repo");
+        => !_fleet.IsChild && OperatingSystem.IsWindows() ? @"E:\cli-md" : Path.Combine(_ctiHome, "memory-repo");
 
     private string GetDefaultWorkDirPath()
         => Path.Combine(_ctiHome, "workspace");
@@ -10886,7 +10803,7 @@ exit $LASTEXITCODE
 
 internal sealed record WebActivityRecord(string Level, string Title, string Message, string Timestamp);
 internal sealed record WebSkillGovernanceState(bool Available, string Error, JsonElement? Snapshot);
-internal sealed record WebServiceItem(string Id, string Title, string Status, string Detail);
+internal sealed record WebServiceItem(string Id, string Title, string Status, string Detail, string? Connection = null);
 internal sealed record WebNodeCapability(string Id, string DisplayName, string Category, string Status, string Detail, string Risk);
 internal sealed record WebNodeAgent(
     string NodeId,
@@ -10901,7 +10818,7 @@ internal sealed record WebNodeAgent(
     bool IsLocal,
     bool CanManage);
 internal sealed record WebNodeSnapshot(string Schema, string GeneratedAt, string ActiveNodeId, WebNodeAgent[] Nodes);
-internal sealed record WebLiveSyncStatus(string Status, string LastSyncedAt, string SuiteCommit, string LiveCommit, string Summary, bool CanSync, string Detail, bool LegacyEntryPresent = false, string LegacyEntryPath = "");
+internal sealed record WebLiveSyncStatus(string Status, string LastSyncedAt, string SuiteCommit, string LiveCommit, string Summary, bool CanSync, string Detail, bool LegacyEntryPresent = false, string LegacyEntryPath = "", bool CanOpenUpdateCenter = false);
 internal sealed record WebMcpItem(
     string Id,
     string DisplayName,
@@ -11215,6 +11132,7 @@ internal sealed class PermissionSnapshot
 
 internal sealed class PermissionSubject
 {
+    internal PermissionSubject CopyForDisplay() => (PermissionSubject)MemberwiseClone();
     public string ChannelType { get; set; } = "";
     public string UserId { get; set; } = "";
     public string DisplayName { get; set; } = "";
@@ -11252,6 +11170,8 @@ internal sealed class McpManifest
     public string? Cwd { get; set; }
     public string? RegisterName { get; set; }
     public Dictionary<string, string>? Env { get; set; }
+    public JsonElement RequiredEnvironment { get; set; }
+    public bool RuntimeManagedCredential { get; set; }
     public McpHealthCheck? HealthCheck { get; set; }
     public string? Description { get; set; }
     public string? ManifestPath { get; set; }
@@ -12015,7 +11935,14 @@ internal sealed record SettingsSnapshot(
     string CodexApiKeyValue = "",
     string CodexApiKeyMasked = "",
     bool CodexApiKeySet = false,
-    string SafetyPolicyProfile = "balanced");
+    string SafetyPolicyProfile = "balanced",
+    bool LocalAiImageInput = false,
+    bool LocalAiTextFileInput = false,
+    bool LocalAiPdfInput = false,
+    bool LocalAiStream = false,
+    string RuntimeBackend = "claude",
+    int LocalAiToolStepLimit = 4,
+    int? BridgeProcessingTimeoutMs = null);
 
 internal sealed record HistorySearchQuery(
     string Chat,
@@ -12026,6 +11953,7 @@ internal sealed record HistorySearchQuery(
 
 internal sealed class SettingsForm : Form
 {
+    private readonly SettingsSnapshot _initialSettings;
     private readonly TextBox _workdir = new();
     private readonly TextBox _allowedRoots = new();
     private readonly TextBox _memoryRepo = new();
@@ -12047,6 +11975,7 @@ internal sealed class SettingsForm : Form
         Action<SettingsSnapshot> saveSettings,
         Action<string> openPath)
     {
+        _initialSettings = settings;
         _presets = presets;
         _summarizeReplyStyleAsync = summarizeReplyStyleAsync;
         _saveSettings = saveSettings;
@@ -12146,6 +12075,7 @@ internal sealed class SettingsForm : Form
         _replyStyleRequest.Dock = DockStyle.Fill;
         _replyStyleRequest.Multiline = true;
         _replyStyleRequest.ScrollBars = ScrollBars.Vertical;
+        _replyStyleRequest.MaxLength = 2000;
         _replyStyleRequest.PlaceholderText = "例如：回复像项目助理，先说结果，再说一句影响，不要解释思考过程。";
         layout.Controls.Add(_replyStyleRequest, 1, 1);
 
@@ -12176,7 +12106,7 @@ internal sealed class SettingsForm : Form
         _replyStyleHint.PlaceholderText = "例如：回复像项目助理，先说结果，再说一句影响，不要解释思考过程。";
         layout.Controls.Add(_replyStyleHint, 1, 2);
 
-        var hint = new Label { Text = "保存后重启飞书桥接生效。", Dock = DockStyle.Fill, ForeColor = Color.DimGray, TextAlign = ContentAlignment.MiddleLeft };
+        var hint = new Label { Text = "将要求发送给已保存的本地模型；草稿需保存并重启后生效。", Dock = DockStyle.Fill, ForeColor = Color.DimGray, TextAlign = ContentAlignment.MiddleLeft };
         layout.SetColumnSpan(hint, 2);
         layout.Controls.Add(hint, 1, 3);
         return group;
@@ -12214,14 +12144,13 @@ internal sealed class SettingsForm : Form
         _replyStylePreset.SelectedItem = ResolveReplyStylePreset(settings.ReplyStyleHint);
     }
 
-    private SettingsSnapshot ReadSnapshot() => new(
-        _workdir.Text,
-        _allowedRoots.Text,
-        _memoryRepo.Text,
-        _additionalDirs.Text,
-        _replyStyleHint.Text,
-        _defaultExecutorId)
+    private SettingsSnapshot ReadSnapshot() => _initialSettings with
     {
+        DefaultWorkDir = _workdir.Text,
+        AllowedRoots = _allowedRoots.Text,
+        MemoryRepo = _memoryRepo.Text,
+        ReplyStyleHint = _replyStyleHint.Text,
+        DefaultExecutorId = _defaultExecutorId,
         SafetyPolicyProfile = _safetyPolicyProfile,
     };
 

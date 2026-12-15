@@ -1,10 +1,10 @@
-import type { OutboundMention, RunSummary, ToolCallInfo } from '../types.js';
+import type { OutboundMention, OutboundMessage, RunSummary, ToolCallInfo } from '../types.js';
 
 /**
  * Feishu-specific Markdown processing.
  *
- * Ordinary user replies share the final Card 2.0 renderer. Post and plain
- * text remain transport fallbacks when interactive cards cannot be sent.
+ * Compact answers use native text. Structured replies share the final Card
+ * 2.0 renderer; post and plain text remain transport fallbacks.
  */
 
 /**
@@ -56,6 +56,9 @@ export function escapeFeishuPlainText(text: string): string {
 }
 
 export interface FeishuCardPresentationOptions {
+  run?: OutboundMessage['feishuRun'];
+  /** Matched original question for a final card; never display it verbatim. */
+  sourceText?: string;
   /** Caller-owned plain messages are content, not model result formatting. */
   preserveLiteralText?: boolean;
   /** Caller-owned Markdown is already message content, not a raw final result. */
@@ -68,7 +71,10 @@ export function buildCardContent(
   mentions: OutboundMention[] = [],
   presentation: FeishuCardPresentationOptions = {},
 ): string {
-  return buildFinalCardJson(text, [], null, undefined, mentions, { ...presentation, preserveMessageContent: true });
+  const run = presentation.run;
+  return buildFinalCardJson(text, [], run ? {
+    status: run.failed ? '未完成' : '已完成', elapsed: formatElapsed(run.elapsedMs),
+  } : null, run?.summary, mentions, { ...presentation, preserveMessageContent: true });
 }
 
 /**
@@ -344,7 +350,8 @@ function escapeFeishuInlineMarkdown(text: string): string {
 }
 
 function inferStreamingStepTitle(step: string, tools: ToolCallInfo[]): string {
-  const text = `${step} ${tools.map((tool) => tool.name).join(' ')}`.toLowerCase();
+  const text = `${step} ${tools.filter((tool) => tool.status === 'running').map((tool) => tool.name).join(' ')}`.toLowerCase();
+  if (/等待.*授权|需要你确认/u.test(step)) return '等待确认';
   if (/证据|依据|截图|文件|目录|搜索|查找|读取|capture|read_file|list_dir|search_files/u.test(text)) return '确认证据';
   if (/工具|执行|命令|mcp|unity|shell|tool/u.test(text)) return '调用工具';
   if (/记忆|上下文|历史|会话|memory|context/u.test(text)) return '整理上下文';
@@ -355,7 +362,7 @@ function inferStreamingStepTitle(step: string, tools: ToolCallInfo[]): string {
 function formatStreamingStageRail(title: string): string {
   const stages = [
     { label: '依据确认', color: title === '确认证据' ? 'purple' : 'grey' },
-    { label: '工具完成', color: title === '调用工具' ? 'purple' : 'grey' },
+    { label: '工具调用', color: title === '调用工具' ? 'purple' : 'grey' },
     { label: '结果生成', color: title === '整理回复' ? 'purple' : 'grey' },
   ];
   return stages.map((stage) => `<font color="${stage.color}">${stage.label}</font>`).join(' · ');
@@ -452,10 +459,10 @@ export function buildFinalCardJson(
       ? {
         // Keep the caller-owned body intact, but retain the familiar title for
         // ordinary Markdown. A leading fence is a code example, not a title.
-        title: /^\s*```/u.test(content) ? '消息' : extractFinalCardTitleAndBody(content).title,
+        title: /^\s*```/u.test(content) ? '消息' : extractFinalCardTitleAndBody(content, effectiveStatus, presentation.run?.sourceText).title,
         body: content,
       }
-      : extractFinalCardTitleAndBody(splitContent.result || content);
+      : extractFinalCardTitleAndBody(splitContent.result || content, effectiveStatus, presentation.sourceText);
 
   elements.push({
     tag: 'markdown',
@@ -478,12 +485,23 @@ export function buildFinalCardJson(
     elements.push(executionDetailPanel);
   }
 
-  // Footer
+  // Keep the status visible; usage is readable on demand and never inferred
+  // from model text, elapsed time or the number of progress events.
   if (footer) {
     const parts: string[] = [];
     parts.push(formatCompletionMark(effectiveStatus));
     if (footer.elapsed) parts.push(`耗时：${footer.elapsed}`);
-    parts.push(...formatRunSummaryFooterParts(summary));
+    if (summary) {
+      elements.push({
+        tag: 'collapsible_panel', expanded: false, element_id: 'cti_run_usage',
+        header: {
+          title: { tag: 'plain_text', content: '模型与用量' },
+          template: 'default', padding: '8px 12px 8px 12px',
+        },
+        elements: [{ tag: 'markdown', text_size: 'notation', text_align: 'left',
+          content: formatRunSummaryFooterParts(summary).join('\n') }],
+      });
+    }
     if (parts.length > 0) {
       elements.push({ tag: 'hr' });
       elements.push({
@@ -505,7 +523,7 @@ export function buildFinalCardJson(
 }
 
 function inferVisibleFinalCardStatus(status: string, content: string): string {
-  if (/失败|未完成|中断|error|interrupted/iu.test(status || '')) return status;
+  if (/失败|未完成|中断|部分完成|等待授权|error|interrupted/iu.test(status || '')) return status;
   const visible = stripStandaloneCompletionMarkLines(content)
     .replace(/^\s*(?:#{1,6}\s*)?(?:\*\*)?/u, '')
     .trim();
@@ -570,51 +588,52 @@ function buildExecutionDetailPanel(blocks: string[]): Record<string, unknown> | 
   };
 }
 
-function formatRunSummaryFooterParts(summary?: RunSummary): string[] {
-  if (!summary) return [];
-  const parts: string[] = [];
-  const sourceLabel = formatExecutionSourceLabel(summary);
-  if (sourceLabel) parts.push(`来源：${escapeFeishuInlineMarkdown(sourceLabel)}`);
-  const modelLabel = formatModelLabel(summary);
-  if (modelLabel) parts.push(`模型：${escapeFeishuInlineMarkdown(modelLabel)}`);
-
-  const usage = summary.tokenUsage;
-  if (usage) {
-    const input = formatTokenCount(usage.input_tokens);
-    const output = formatTokenCount(usage.output_tokens);
-    if (input || output) {
-      parts.push(`Token：输入 ${input || '未知'} / 输出 ${output || '未知'}`);
-    } else {
-      const total = formatTokenCount(usage.total_tokens);
-      if (total) parts.push(`Token：总计 ${total}`);
-    }
-    const cacheRead = formatTokenCount(usage.cache_read_input_tokens);
-    const cacheCreation = formatTokenCount(usage.cache_creation_input_tokens);
-    if (cacheRead || cacheCreation) {
-      parts.push(`Cache：读 ${cacheRead || '0'} / 写 ${cacheCreation || '0'}`);
-    }
-  }
-  return parts;
-}
-
-function formatExecutionSourceLabel(summary: RunSummary): string {
-  const executorName = summary.executorName?.trim();
-  const executorId = summary.executorId?.trim();
-  if (executorName && executorId && executorName !== executorId) return `${executorName} (${executorId})`;
-  if (executorName || executorId) return executorName || executorId || '';
-  return summary.provider?.trim() || '';
-}
-
-function formatModelLabel(summary: RunSummary): string {
-  const model = summary.model?.trim();
-  const source = summary.selectedSource?.trim() || summary.modelSource?.trim();
-  if (model && source) return `${model} (${source})`;
-  return model || source || '';
+function publicRunLabel(value?: string): string {
+  const text = value?.trim() || '';
+  // No endpoints, credential strings, query parameters, host paths or markup.
+  if (!text || text.length > 64 || /(?:[\r\n\\@<>&?#=]|:\/\/|^\w:|^\/|(?:^|\s)(?:sk-|Bearer\s|token[:_]|secret[:_])|\b(?:\d+\.){3}\d+\b)/iu.test(text)) return '';
+  return /^[\p{L}\p{N}+_.() -]+(?:\s*\/\s*[\p{L}\p{N}+_.() -]+)?$/u.test(text) ? text : '';
 }
 
 function formatTokenCount(value: unknown): string {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return '';
-  return Math.round(value).toLocaleString('en-US');
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value.toLocaleString('en-US') : '未知';
+}
+
+function formatRunSummaryFooterParts(summary: RunSummary, compact = false): string[] {
+  const parts: string[] = [];
+  const name = publicRunLabel(summary.executorName);
+  const id = publicRunLabel(summary.executorId);
+  const executor = name && id && name !== id ? name + ' (' + id + ')' : name || id || publicRunLabel(summary.provider);
+  if (executor && !compact) parts.push('来源：' + executor);
+  const model = publicRunLabel(summary.model) || '未知';
+  const source = publicRunLabel(summary.selectedSource || summary.modelSource);
+  parts.push(compact ? model : '模型：' + model + (source ? ' (' + source + ')' : ''));
+  const usage = summary.tokenUsage;
+  const input = formatTokenCount(usage?.input_tokens);
+  const output = formatTokenCount(usage?.output_tokens);
+  const total = usage?.total_tokens ?? (input !== '未知' && output !== '未知'
+    ? usage!.input_tokens! + usage!.output_tokens! : undefined);
+  parts.push((compact ? '' : 'Token：') + '输入 ' + input + ' / 输出 ' + output);
+  parts.push('缓存读 ' + formatTokenCount(usage?.cache_read_input_tokens) + ' / 写 ' + formatTokenCount(usage?.cache_creation_input_tokens));
+  parts.push('总计 ' + formatTokenCount(total));
+  return parts;
+}
+
+/** Presentation hint only, never an execution, routing or permission decision. */
+export function isCompactFeishuQuestion(raw: string): boolean {
+  const text = raw.normalize('NFKC').trim();
+  return text.length > 0 && text.length <= 180 && !/[\r\n]|https?:\/\/|(?:然后|顺便|并且|同时|附件|截图|帮我|执行一下)/iu.test(text)
+    && /(?:怎么|如何|怎样|为什么|是什么|什么是|啥意思|有什么区别|请问|解释一下|说说|教我|^(?:what|why|where|when|which|who|how)\b|[?吗呢]$)/iu.test(text);
+}
+
+/** Return null for structured output: preserve rich content, hints and code. */
+export function formatCompactFeishuAnswer(text: string, elapsedMs: number, summary: RunSummary): string | null {
+  const content = stripStandaloneCompletionMarkLines(text);
+  if (!content || content.length > 600 || content.split('\n').length > 12 || hasComplexMarkdown(content)
+    || /<[^>\n]+>|\[[^\]\n]+\]\(|^\s*\[[^\]\n]{1,100}\]|^\s*(?:>|#{1,6}\s|(?:执行结果|处理思路)[:：])|(?:cti-|@_user_)/imu.test(content)) return null;
+  const answer = content.replace(/\*\*([^*\n]+)\*\*/gu, '$1');
+  return answer + '\n\n' + [formatElapsed(Math.max(0, elapsedMs)), ...formatRunSummaryFooterParts(summary, true)].join(' · ');
 }
 
 function hasVisibleRationaleSections(text: string): boolean {
@@ -624,13 +643,60 @@ function hasVisibleRationaleSections(text: string): boolean {
     && /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*\*)?\u6267\u884c\u7ed3\u679c(?:\*\*)?/u.test(normalized);
 }
 
-function extractFinalCardTitleAndBody(content: string): { title: string; body: string } {
+/** Use only closed sets of generic actions and objects. Never copy a free-form
+ * question, private filename, mention, URL or other identifier into a header. */
+function inferTutorialQuestionTitle(sourceText?: string): string | undefined {
+  if (!sourceText || sourceText.length > 160 || /[\r\n]/u.test(sourceText)) return;
+  const question = sourceText.normalize('NFKC').trim()
+    .replace(/[。!?]+$/u, '')
+    .replace(/[,;。]\s*(?:请)?(?:不要|不用|无需|不必|别)(?:真的|实际|直接)?(?:操作|执行|创建|新建|修改|生成|运行|写入)(?:文件)?$/u, '')
+    .trim();
+  const how = /^(?:请问|请|麻烦)?(?:只需|只要|仅|只)?(?:说明一下|告诉我|教我|讲讲|讲解|讲|说一下|说明|说)?\s*(?:怎么|怎样|如何)\s*(?:才能|可以)?\s*(.+)$/u.exec(question);
+  if (!how) return;
+  const task = /^(创建|新建|制作|生成|添加|插入|打开|关闭|启用|安装|卸载|导入|导出|上传|下载|复制|移动|重命名|保存|修改|设置|分享|删除|压缩|解压)\s*(?:一[个份张条封本]|新的)?\s*(.+)$/u.exec(how[1]);
+  if (!task || !/^(?:(?:纯文本|文本|空白|共享|电子|压缩|PDF|Excel|Word|Markdown)?(?:文件夹|文件|目录|文档|表格|工作表)|压缩包|图片|照片|快捷方式|联系人|群聊|日程|会议|提醒|任务|书签|标签页|浏览器|应用|软件|字体|插件|表情包|邮件|通知|二维码|幻灯片)$/u.test(task[2])) return;
+  return `如何${task[1]}${task[2]}`;
+}
+
+/** A location or the first numbered step is part of the instructions, not a heading. */
+function inferInstructionTitle(content: string): string | undefined {
+  const lead = stripFeishuInlineHintText(content).slice(0, 512);
+  if (/^(?:#{1,6}\s|\*\*[^\n]+\*\*[ \t]*\n)/u.test(lead)) return;
+  const location = /^(?:在[^，,。！？!?：:\n]{1,24}[上下中里内端]|[a-z0-9. +_-]{1,20}[上下中里端]|[\p{L}\p{N} ]{1,20}(?:上|里|为例))[ \t]*[，,：:]/iu.exec(lead);
+  const steps = lead.slice(location?.[0].length || 0).trimStart();
+  const numbered = /^(?:\d{1,2}[、.)）](?!\d)|第[一二三四五六七八九十\d]+步[：:、])/u.test(steps);
+  if (!location && !numbered) return;
+
+  // Prefer a short verb + object from the actual menu, not incidental context such as a right-click.
+  const menuText = steps.replace(/[」』”"'’][ \t]*(→|➜|->|›)[ \t]*[「『“"'‘]/gu, '$1');
+  const menu = /(?:^|[「『“"'‘]|选择?|点击)(?:\*\*)?(新建|创建|添加|插入|导入|导出|打开|下载|上传|保存|安装)[ \t]*(?:→|➜|->|›)[ \t]*([\p{L}\p{N}][\p{L}\p{N}. _-]{0,19})(?=[」』”"'’*，,。；;\n]|$)/u.exec(menuText);
+  if (menu) return menu[1] + menu[2].trim();
+  const action = /^(?:你可以|可以|请)?(?:先)?((?:打开|新建|创建|添加|安装|启用|关闭|导出|导入|保存|查看|修改)[\p{L}\p{N}. +_-]{1,18})(?=[，,。；;\n]|$)/u.exec(steps);
+  if (action) return action[1].trim();
+  return /点击|右键|双击|选择|按下|打开|输入|新建|创建|安装|保存|切换|→/u.test(steps) ? '操作步骤' : '回复';
+}
+
+function extractFinalCardTitleAndBody(content: string, status = '', sourceText?: string): { title: string; body: string } {
   const normalized = stripStandaloneCompletionMarkLines(content.replace(/\r\n/g, '\n')).trim();
+  if (/^(?:部分完成|等待授权|投递失败)$/u.test(status)) return { title: status, body: normalized };
+  const outcome = /失败|未完成|error/iu.test(status) ? '未完成' : /中断|interrupted/iu.test(status) ? '已中断' : '';
+  if (outcome) {
+    // A status title must not swallow an answer heading or a diagnostic on the first line.
+    const [first, ...rest] = normalized.split('\n');
+    const sameHeading = sanitizeFinalCardTitle(first).replace(/[:：]$/u, '') === outcome;
+    return { title: outcome, body: (sameHeading && rest.join('\n').trim()) || normalized };
+  }
   if (hasVisibleRationaleSections(normalized)) {
     return {
       title: summarizeFinalCardTitle('执行结果'),
       body: normalized,
     };
+  }
+  const topic = inferTutorialQuestionTitle(sourceText);
+  const instructionTitle = inferInstructionTitle(normalized);
+  if (instructionTitle) return { title: topic || instructionTitle, body: normalized };
+  if (topic && /^(?:[-+*]\s|请|先|右键|双击|点击|打开|选择|输入|按下)/u.test(normalized)) {
+    return { title: topic, body: normalized };
   }
   const heading = /^(?:#{1,6}\s+|\*\*)?(.{2,48}?)(?:\*\*)?\s*[:：]?\s*\n+([\s\S]+)$/u.exec(normalized);
   if (heading && !/[。！？.!?]$/u.test(heading[1].trim())) {
@@ -645,7 +711,7 @@ function extractFinalCardTitleAndBody(content: string): { title: string; body: s
 
   const firstLine = normalized.split('\n').map((line) => line.trim()).find(Boolean) || '';
   return {
-    title: summarizeFinalCardTitle(normalized || firstLine || '回复'),
+    title: topic || summarizeFinalCardTitle(normalized || firstLine || '回复'),
     body: normalized,
   };
 }
@@ -666,27 +732,27 @@ function hasSubstantiveFinalBody(content: string): boolean {
 }
 
 function summarizeFinalCardTitle(content: string, allowLightweightChat = true): string {
-  const cleaned = sanitizeFinalCardTitle(stripFeishuInlineHintText(content));
+  const visible = stripFeishuInlineHintText(content);
+  const cleaned = sanitizeFinalCardTitle(visible);
   if (!cleaned) return '回复';
 
-  if (/自我介绍|^我是|能帮你|可以帮你|主要帮你|帮你处理|陪你聊天/u.test(cleaned)) {
+  if (/^(?:失败|未完成|执行失败|报错|错误|阻塞|已拦截|无法完成)(?:[：:，,。！!\s]|$)/u.test(cleaned)) {
+    return '未完成';
+  }
+  if (!allowLightweightChat) return cleaned;
+  if (/^(?:自我介绍|我是|我(?:可以|能|主要)帮你|我陪你聊天)/u.test(cleaned)) {
     return '自我介绍';
   }
-  if (/表情|贴纸|sticker|满月脸/iu.test(cleaned)) {
+  // Check the source before title truncation and whitespace folding. Acknowledgements
+  // and tone particles alone are not evidence that this is a reply to an emoji.
+  if (visible.length <= 48 && !/[\r\n]/u.test(visible) && (
+    /^(?:(?:已(?:经)?)?收到(?:了)?(?:你(?:发来)?的|这[个张枚]|一?[个张枚])?\s*(?:满月脸|表情(?:包)?|贴纸|sticker)|满月脸)(?:[了啦呀哦哈呢啊~～！!。…]|$)/iu.test(visible)
+    || /^(?:\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}\u200D\s]*)+$/u.test(visible)
+  )) {
     return '表情回复';
   }
-  const isLightweightChat = cleaned.length <= 48
-    && cleaned.split('\n').filter((line) => line.trim()).length <= 2
-    && !/(?:^|\n)\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|```|\|.+\|)/u.test(cleaned);
-  if (allowLightweightChat && isLightweightChat && /收到|在这儿|在这里|嘿|哈哈|啦|呢|呀|~|～/u.test(cleaned)) {
-    return '表情回复';
-  }
-  if (/^(?:已|已经)?(?:完成|处理|修复|更新|生成|同步|检查|整理|创建|删除|恢复)/u.test(cleaned)) {
+  if (/^(?:已(?:经)?(?:完成|处理|修复|更新|生成|同步|检查|整理|创建|删除|恢复)|处理结果|完成了)/u.test(cleaned)) {
     return '处理结果';
-  }
-  // 只有负向词直接作为标题/开头时才归为未完成；成功摘要正文里可能只是转述“报错”等聊天内容。
-  if (/^(?:失败|未完成|报错|错误|阻塞)/u.test(cleaned)) {
-    return '未完成';
   }
 
   const firstClause = cleaned.split(/[。！？.!?；;，,]/u).map((part) => part.trim()).find(Boolean) || cleaned;
@@ -713,6 +779,8 @@ function sanitizeFinalCardTitle(title: string): string {
 }
 
 function formatCompletionMark(status: string): string {
+  if (/^(?:部分完成|等待授权)$/u.test(status)) return status;
+  if (status === '投递失败') return '× 投递失败';
   return /失败|未完成|中断|error|interrupted/i.test(status || '') ? '×' : '✅';
 }
 
@@ -725,7 +793,7 @@ function buildFinalCardHeader(status: string, title: string): Record<string, unk
       padding: '12px 12px 12px 12px',
     };
   }
-  if (/中断|interrupted/i.test(normalized)) {
+  if (/中断|部分完成|等待授权|interrupted/i.test(normalized)) {
     return {
       title: { tag: 'plain_text', content: title || '回复' },
       template: 'orange',

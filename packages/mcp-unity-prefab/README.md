@@ -58,3 +58,10 @@ npm run mcp
 - 标注图目录默认：`output`
 
 记忆按 `host + port + unity instance + folder path` 做哈希隔离，避免不同 Unity 工程串数据。
+
+## 离线盘点
+
+套件另有 `unityPrefabInventoryMCP`，仅在 Runtime 的 Windows AppContainer 回合内发现和调用。构建本包会生成 `dist/offline-mcp/inventory.cjs`，由套件打包，无需使用方安装 Node 模块或在 Codex CLI 注册。
+
+- `scan_unity_prefab_inventory`：在 `Assets` 或其子目录查询磁盘路径与相邻 `.meta` GUID，支持 `path_contains` 和最多 100 条的 `limit`。`complete: false` 表示预算内只读到部分结果，缩小范围后再查；缺失和无效元数据会单列。
+- `export_unity_prefab_inventory`：用相同过滤生成最多 2,000 条的完整 JSON 受管附件。超过扫描预算时要求缩小范围；仅可写隔离回合可用。运行不连接 Editor、不读取宿主记忆，也不解析 Prefab 正文或声称资源已导入。

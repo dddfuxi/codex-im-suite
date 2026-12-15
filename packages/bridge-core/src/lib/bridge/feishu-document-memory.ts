@@ -1,7 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import type { BridgeStore } from './host.js';
-
 export interface FeishuDocumentMemoryEntry {
   id: string;
   title: string;
@@ -30,52 +26,45 @@ export interface FeishuDocumentMemoryInput {
   markdown?: string;
 }
 
-const DEFAULT_MEMORY_REPO_DIR = 'E:\\cli-md';
-const INDEX_RELATIVE_PATH = path.join('data', 'documents', 'index.json');
-const GUIDE_RELATIVE_PATH = path.join('data', 'documents', 'DOCUMENT_GUIDE.md');
-
-function ensureDir(dir: string): void {
-  fs.mkdirSync(dir, { recursive: true });
+export interface FeishuDocumentMemoryIndex {
+  updatedAt?: string;
+  documents: FeishuDocumentMemoryEntry[];
 }
 
-function readJson<T>(filePath: string, fallback: T): T {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
-  } catch {
-    return fallback;
-  }
+export interface FeishuDocumentGuideMeta {
+  documentId?: string;
+  title: string;
+  url: string;
+  updatedAt: string;
 }
 
-function writeJson(filePath: string, data: unknown): void {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
-  fs.renameSync(tmp, filePath);
+/** Only the Runtime Host owns paths, locks and durable mutations. */
+export interface FeishuDocumentMemoryHost {
+  list(): FeishuDocumentMemoryEntry[];
+  record(input: FeishuDocumentMemoryInput): FeishuDocumentMemoryEntry;
+  remove(entryId: string): FeishuDocumentMemoryEntry | null;
+  readGuide(): string;
+  readGuideMeta(): FeishuDocumentGuideMeta | null;
+  writeGuideMeta(meta: FeishuDocumentGuideMeta, expected: FeishuDocumentGuideMeta | null): void;
 }
 
-function writeText(filePath: string, text: string): void {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, text, 'utf-8');
-  fs.renameSync(tmp, filePath);
-}
-
-export function getFeishuDocumentMemoryRepoDir(store: Pick<BridgeStore, 'getSetting'>): string {
-  return store.getSetting('bridge_memory_repo_dir')
-    || process.env.CTI_MEMORY_REPO_DIR
-    || DEFAULT_MEMORY_REPO_DIR;
-}
-
-export function getFeishuDocumentIndexPath(store: Pick<BridgeStore, 'getSetting'>): string {
-  return path.join(getFeishuDocumentMemoryRepoDir(store), INDEX_RELATIVE_PATH);
-}
-
-export function getFeishuDocumentGuidePath(store: Pick<BridgeStore, 'getSetting'>): string {
-  return path.join(getFeishuDocumentMemoryRepoDir(store), GUIDE_RELATIVE_PATH);
-}
-
-export function getFeishuDocumentGuideMetaPath(store: Pick<BridgeStore, 'getSetting'>): string {
-  return path.join(getFeishuDocumentMemoryRepoDir(store), 'data', 'documents', 'guide-meta.json');
+export function isFeishuDocumentMemoryIndex(value: unknown): value is FeishuDocumentMemoryIndex {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const index = value as Partial<FeishuDocumentMemoryIndex>;
+  if (index.updatedAt !== undefined && typeof index.updatedAt !== 'string') return false;
+  if (!Array.isArray(index.documents)) return false;
+  const ids = new Set<string>();
+  return index.documents.every((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const required = ['id', 'title', 'url', 'chatId', 'permissionStatus', 'createdAt', 'updatedAt'] as const;
+    const optional = ['documentId', 'requesterId', 'workspace', 'sourceSummary'] as const;
+    if (!required.every((key) => typeof entry[key] === 'string') || !entry.id || ids.has(entry.id)) return false;
+    ids.add(entry.id);
+    return optional.every((key) => entry[key] === undefined || typeof entry[key] === 'string')
+      && Number.isSafeInteger(entry.imageCount) && entry.imageCount >= 0
+      && Array.isArray(entry.tags) && entry.tags.every((tag) => typeof tag === 'string')
+      && Array.isArray(entry.scenePaths) && entry.scenePaths.every((item) => typeof item === 'string');
+  });
 }
 
 function compactText(text: string | undefined, maxLen: number): string {
@@ -123,12 +112,6 @@ function countMarkdownImages(markdown: string | undefined): number {
   return Array.from(markdown.matchAll(/!\[[^\]]*]\([^)]+\)/g)).length;
 }
 
-export function loadFeishuDocumentMemory(store: Pick<BridgeStore, 'getSetting'>): FeishuDocumentMemoryEntry[] {
-  const filePath = getFeishuDocumentIndexPath(store);
-  const raw = readJson<{ documents?: FeishuDocumentMemoryEntry[] }>(filePath, { documents: [] });
-  return Array.isArray(raw.documents) ? raw.documents : [];
-}
-
 export function buildFeishuDocumentGuideMarkdown(entries: FeishuDocumentMemoryEntry[]): string {
   const sorted = [...entries].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   const lines = [
@@ -155,13 +138,11 @@ export function buildFeishuDocumentGuideMarkdown(entries: FeishuDocumentMemoryEn
   return lines.join('\n').trimEnd() + '\n';
 }
 
-export function recordFeishuDocumentMemory(
-  store: Pick<BridgeStore, 'getSetting'>,
+export function buildFeishuDocumentMemoryEntry(
+  existing: readonly FeishuDocumentMemoryEntry[],
   input: FeishuDocumentMemoryInput,
+  now: string,
 ): FeishuDocumentMemoryEntry {
-  const now = new Date().toISOString();
-  const indexPath = getFeishuDocumentIndexPath(store);
-  const existing = loadFeishuDocumentMemory(store);
   const sourceText = [input.sourceText, input.markdown].filter(Boolean).join('\n\n');
   const documentId = input.documentId || input.url.match(/\/docx\/([^/?#]+)/)?.[1] || undefined;
   const id = documentId || input.url;
@@ -183,17 +164,14 @@ export function recordFeishuDocumentMemory(
     updatedAt: now,
   };
 
-  const merged = [next, ...existing.filter((entry) => entry.id !== id && entry.url !== input.url)];
-  writeJson(indexPath, { updatedAt: now, documents: merged });
-  writeText(getFeishuDocumentGuidePath(store), buildFeishuDocumentGuideMarkdown(merged));
   return next;
 }
 
 export function renderFeishuDocumentMemoryList(
-  store: Pick<BridgeStore, 'getSetting'>,
+  documents: readonly FeishuDocumentMemoryEntry[],
   limit = 12,
 ): string {
-  const entries = loadFeishuDocumentMemory(store)
+  const entries = [...documents]
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
     .slice(0, limit);
   if (entries.length === 0) {
@@ -210,4 +188,10 @@ export function renderFeishuDocumentMemoryList(
     if (entry.sourceSummary) lines.push(`  摘要：${entry.sourceSummary}`);
   }
   return lines.join('\n');
+}
+
+export function readFeishuDocumentMemoryEvidence(host?: FeishuDocumentMemoryHost): { text: string; available: boolean } {
+  if (!host) return { text: '文档索引服务未配置，无法核验已生成文档。', available: false };
+  try { return { text: renderFeishuDocumentMemoryList(host.list()), available: true }; }
+  catch { return { text: '文档索引读取失败，无法核验已生成文档；请保留原索引并检查存储状态。', available: false }; }
 }

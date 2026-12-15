@@ -8,6 +8,8 @@ import {
   buildPostContent,
   buildStreamingContent,
   extractStreamingFinalResponse,
+  formatCompactFeishuAnswer,
+  isCompactFeishuQuestion,
   escapeFeishuPlainText,
   preprocessFeishuMarkdown,
 } from '../../lib/bridge/markdown/feishu.js';
@@ -331,7 +333,8 @@ describe('Feishu streaming card markdown', () => {
     assert.match(content, /<font color="purple">\*\*确认证据\*\*<\/font>/);
     assert.match(content, /<font color="grey">正在确认需要截图证据。<\/font>/);
     assert.match(content, /依据确认/);
-    assert.match(content, /工具完成/);
+    assert.match(content, /工具调用/);
+    assert.doesNotMatch(content, /工具完成|已完成/);
     assert.match(content, /结果生成/);
     assert.match(content, /正在确认需要截图证据/);
     assert.doesNotMatch(content, /正在理解问题/);
@@ -392,7 +395,7 @@ describe('Feishu streaming card markdown', () => {
     assert.match(content, /群聊就报错/);
   });
 
-  it('renders model and token usage in the final card footer when provided', () => {
+  it('keeps usage folded, shows all counters and does not count cache twice', () => {
     const card = JSON.parse(buildFinalCardJson('处理结果\n已完成。', [], { status: '已完成', elapsed: '1.2s' }, {
       executorId: 'codex',
       executorName: 'Codex CLI / SDK',
@@ -405,19 +408,32 @@ describe('Feishu streaming card markdown', () => {
         cache_read_input_tokens: 2048,
         cache_creation_input_tokens: 128,
       },
-    })) as {
-      body?: { elements?: Array<{ content?: string; text_size?: string }> };
-    };
-    const footer = (card.body?.elements || []).find((element) => String(element.content || '').includes('Token'));
+    }));
+    const panel = card.body.elements.find((element: { tag: string }) => element.tag === 'collapsible_panel');
+    const footer = panel.elements[0];
+    assert.equal(panel.expanded, false);
+    assert.equal(panel.header.title.content, '模型与用量');
 
     assert.equal(footer?.text_size, 'notation');
     assert.match(String(footer?.content || ''), /来源：Codex CLI \/ SDK \(codex\)/);
     assert.match(String(footer?.content || ''), /模型：gpt-5 \(official\)/);
     assert.match(String(footer?.content || ''), /Token：输入 12,345 \/ 输出 678/);
-    assert.match(String(footer?.content || ''), /Cache：读 2,048 \/ 写 128/);
+    assert.match(String(footer?.content || ''), /缓存读 2,048 \/ 写 128/);
+    assert.match(String(footer?.content || ''), /总计 13,023/);
   });
 
-  it('renders external executor source without requiring a model label', () => {
+  it('keeps an unreported cache counter distinct from a reported zero', () => {
+    const footer = (read?: number, write?: number) => JSON.parse(buildFinalCardJson(
+      '正文', [], { status: '已完成', elapsed: '1s' },
+      { tokenUsage: { input_tokens: 15798, cache_read_input_tokens: read, cache_creation_input_tokens: write } },
+    )).body.elements[1].elements[0].content;
+    assert.match(footer(0), /Token：输入 15,798 \/ 输出 未知\n缓存读 0 \/ 写 未知\n总计 未知/u);
+    assert.match(footer(undefined, 128), /缓存读 未知 \/ 写 128/u);
+    assert.match(footer(0, 0), /缓存读 0 \/ 写 0/u);
+    assert.match(footer(), /缓存读 未知 \/ 写 未知/u);
+  });
+
+  it('renders external executor source with an explicit unknown model', () => {
     const card = JSON.parse(buildFinalCardJson('处理结果\n已交给外部执行器。', [], { status: '已完成', elapsed: '2.4s' }, {
       executorId: 'mavis-agent',
       executorName: 'Mavis Agent (mavis)',
@@ -426,11 +442,30 @@ describe('Feishu streaming card markdown', () => {
     })) as {
       body?: { elements?: Array<{ tag?: string; content?: string; text_size?: string; elements?: Array<{ content?: string }> }> };
     };
-    const footer = (card.body?.elements || []).find((element) => String(element.content || '').includes('来源'));
+    const footer = (card.body?.elements || []).find((element) => element.tag === 'collapsible_panel')?.elements?.[0];
 
-    assert.equal(footer?.text_size, 'notation');
     assert.match(String(footer?.content || ''), /来源：Mavis Agent \(mavis\) \(mavis-agent\)/);
-    assert.doesNotMatch(String(footer?.content || ''), /模型：/);
+    assert.match(String(footer?.content || ''), /模型：未知/);
+  });
+
+  it('sends simple answer text without an inferred heading and rejects rich or sensitive metadata', () => {
+    assert.equal(isCompactFeishuQuestion('只讲怎么创建一个文本文件，不要实际创建。'), true);
+    assert.equal(isCompactFeishuQuestion('如何安装？然后帮我执行。'), false);
+    const summary = {
+      model: 'gpt-5', executorName: 'https://secret.invalid', selectedSource: 'C:\\private\\model',
+      tokenUsage: { input_tokens: 820, output_tokens: 82, cache_read_input_tokens: 320, total_tokens: 950 },
+    };
+    assert.equal(formatCompactFeishuAnswer('右键选择**新建**。\n✅', 4200, summary),
+      '右键选择新建。\n\n4.2s · gpt-5 · 输入 820 / 输出 82 · 缓存读 320 / 写 未知 · 总计 950');
+    assert.equal(formatCompactFeishuAnswer('```ts\nconst x = 0;\n```', 10, summary), null);
+    assert.equal(formatCompactFeishuAnswer('[表情包:开心] 正文', 10, summary), null);
+    assert.doesNotMatch(buildFinalCardJson('正文', [], { status: '已完成', elapsed: '1s' }, summary), /secret|private/u);
+    const fallback = JSON.parse(buildCardContent('1. 打开文件夹\n2. 右键新建', [], { run: {
+      elapsedMs: 4210, summary, failed: false, sourceText: '如何创建文本文件？',
+    } }));
+    assert.equal(fallback.header.title.content, '如何创建文本文件');
+    assert.match(fallback.body.elements[0].content, /^1\. 打开文件夹/u);
+    assert.match(JSON.stringify(fallback), /总计 950/u);
   });
 
   it('keeps generated final card titles complete instead of clipping to a short prefix', () => {
@@ -488,6 +523,120 @@ describe('Feishu streaming card markdown', () => {
     assert.doesNotMatch(main, /^\s*✅\s*$/);
     assert.doesNotMatch(main, /✅/);
     assert.match(String(footer?.content || ''), /✅/);
+  });
+
+  it('labels incomplete SDK replies by outcome even when the diagnostic contains 收到', () => {
+    const screenshot = '未完成：Codex SDK 未收到回合完成事件，最终回复未确认。已执行的步骤不会自动重跑。请先核对已有结果。';
+    for (const [text, status] of [
+      [screenshot, '未完成'],
+      [screenshot, '已完成'],
+      ['未完成：没有收到完整回复，请重试。', '执行失败'],
+      ['没有收到完整回复，请重试。', 'error'],
+      ['已收到表情包，但回复未送达。', '未完成'],
+      ['创建文件教程\n没有收到完整回复，请重试。', '未完成'],
+    ]) {
+      const card = JSON.parse(buildFinalCardJson(text, [], { status, elapsed: '1.1s' }));
+      assert.equal(card.header.title.content, '未完成');
+      assert.equal(card.header.template, 'red');
+      assert.equal(card.body.elements[0].content, text);
+      assert.match(card.body.elements.at(-1).content, /×/u);
+    }
+    const fallback = JSON.parse(buildCardContent(screenshot));
+    assert.equal(fallback.header.title.content, '未完成');
+    assert.equal(fallback.body.elements[0].content, screenshot);
+    assert.equal(fallback.body.elements.length, 1);
+  });
+
+  it('keeps tutorial titles and never treats acknowledgments, wording about stickers or tone particles as reactions', () => {
+    for (const [text, expected] of [
+      ['创建文本文件的步骤\n1. 打开记事本。\n2. 输入内容并保存。', '创建文本文件的步骤'],
+      ['如何发送表情包\n选择输入框旁的表情按钮。', '如何发送表情包'],
+      ['打开记事本呀，按 Ctrl+S 保存就好啦。', '打开记事本呀'],
+      ['收到通知后，点击链接就能查看啦。', '收到通知后'],
+      ['表情包的用法是点击右侧加号。', '表情包的用法是点击右侧加号'],
+      ['收到表情包后，按住它就能添加到收藏。', '收到表情包后'],
+      ['没有收到文件时，请先确认是否上传成功，再检查共享范围。接下来可以按下列步骤检查发送状态和附件记录。', '没有收到文件时'],
+    ]) {
+      for (const serialized of [buildFinalCardJson(text, [], { status: '已完成', elapsed: '1.0s' }), buildCardContent(text)]) {
+        const card = JSON.parse(serialized);
+        assert.equal(card.header.title.content, expected);
+        assert.equal(card.header.template, 'purple');
+        assert.ok(card.body.elements[0].content.includes(text.split('\n').at(-1)));
+      }
+    }
+    const interrupted = JSON.parse(buildFinalCardJson('收到满月脸啦。', [], { status: '已中断', elapsed: '2s' }));
+    assert.equal(interrupted.header.title.content, '已中断');
+    assert.equal(interrupted.header.template, 'orange');
+    assert.equal(interrupted.body.elements[0].content, '收到满月脸啦。');
+  });
+
+  it('uses the instruction rather than a location or list marker for the title and keeps every step', () => {
+    for (const [text, expected] of [
+      ['Windows 上，在桌面或文件夹的空白处右键，选「新建 → 文本文档」，输入文件名后按回车就好。双击打开就能写，写完按 Ctrl+S 保存。', '新建文本文档'],
+      ['在手机里，点开右上角，选择「添加 → 联系人」。', '添加联系人'],
+      ['macOS 下，打开终端，然后输入命令。', '打开终端'],
+      ['在设置中，\n1. 点击左侧菜单\n2. 选择需要的选项', '操作步骤'],
+      ['1. 打开设置\n2. 选择账号', '操作步骤'],
+      ['1. 美股小幅上涨\n2. 金价回落', '回复'],
+      ['在这一页上，暂时没有更多信息。', '回复'],
+    ]) {
+      for (const serialized of [buildFinalCardJson(text, [], { status: '已完成', elapsed: '1s' }), buildCardContent(text)]) {
+        const card = JSON.parse(serialized);
+        assert.equal(card.header.title.content, expected);
+        assert.equal(card.body.elements[0].content, text);
+      }
+    }
+    const titled = JSON.parse(buildFinalCardJson('## 备份方法\n在电脑上，选择「导出 → 数据」。', [], null));
+    assert.equal(titled.header.title.content, '备份方法');
+    assert.equal(titled.body.elements[0].content, '在电脑上，选择「导出 → 数据」。');
+    const progress = JSON.parse(buildFinalCardJson('处理中：\n正在等候确认。', [], null));
+    assert.equal(progress.header.title.content, '处理中');
+    assert.equal(progress.body.elements[0].content, '正在等候确认。');
+  });
+
+  it('derives safe tutorial topics without promoting the first instruction or overriding an explicit heading or outcome', () => {
+    const cardFor = (sourceText: string, text: string, status = '已完成') => JSON.parse(buildFinalCardJson(
+      text, [], { status, elapsed: '1s' }, undefined, [], { sourceText },
+    ));
+    for (const [question, answer, title] of [
+      ['请问如何新建一个文件夹？', '1. 打开目录\n2. 选择新建文件夹', '如何新建文件夹'],
+      ['教我怎样导出一份表格。', '打开文件菜单\n选择导出。', '如何导出表格'],
+      ['只说怎么添加一个联系人，不用实际操作。', '在手机上，点击右上角的加号。', '如何添加联系人'],
+    ]) {
+      const card = cardFor(question, answer);
+      assert.equal(card.header.title.content, title);
+      assert.equal(card.body.elements[0].content, answer);
+    }
+    const source = '怎么创建一个文本文件？';
+    const titled = cardFor(source, '## 通过记事本新建文件\n先打开记事本。');
+    assert.equal(titled.header.title.content, '通过记事本新建文件');
+    assert.equal(titled.body.elements[0].content, '先打开记事本。');
+    for (const [status, text, title] of [
+      ['未完成', '暂时无法回答。', '未完成'],
+      ['已中断', '请稍后再试。', '已中断'],
+      ['已完成', '未完成：没有足够信息。', '未完成'],
+    ]) {
+      const card = cardFor(source, text, status);
+      assert.equal(card.header.title.content, title);
+      assert.equal(card.body.elements[0].content, text);
+    }
+    for (const sourceText of [
+      '怎么创建一个小王的薪资文件？', '如何打开 C:\\private\\notes.txt？',
+      '怎么创建一个文件，令牌是 fake-secret？', '怎么添加<at id="ou_private">张三</at>？',
+      '怎么创建一个文件，接着上传到群里？', '帮我创建一个文件。',
+    ]) {
+      const card = cardFor(sourceText, '1. 打开设置\n2. 选择对应选项');
+      assert.equal(card.header.title.content, '操作步骤');
+      assert.doesNotMatch(JSON.stringify(card), /薪资|private|fake-secret|张三|群里/u);
+    }
+  });
+
+  it('retains the reaction title for an explicit sticker acknowledgment or a pictographic reply', () => {
+    for (const text of ['收到你发来的表情包啦！', '🤝', '👋🏽']) {
+      const card = JSON.parse(buildFinalCardJson(text, [], { status: '已完成', elapsed: '1s' }));
+      assert.equal(card.header.title.content, '表情回复');
+      assert.equal(card.body.elements[0].content, text);
+    }
   });
 
   it('ignores reaction hints when summarizing final card titles', () => {

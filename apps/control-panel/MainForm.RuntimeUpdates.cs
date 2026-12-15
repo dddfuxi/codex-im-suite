@@ -14,9 +14,7 @@ internal sealed partial class MainForm
             actionId
         }));
 
-    private string RuntimeManifestDir => string.IsNullOrWhiteSpace(_suiteRoot)
-        ? Path.Combine(_skillDir, "config", "runtime.d")
-        : Path.Combine(_suiteRoot, "config", "runtime.d");
+    private string RuntimeManifestDir => _catalogTarget is null ? "" : Path.Combine(_catalogTarget.ConfigRoot, "runtime.d");
 
     private Dictionary<string, RuntimeUnitManifestDefinition> LoadRuntimeUnitManifestMap()
     {
@@ -81,6 +79,9 @@ internal sealed partial class MainForm
 
     private ResolvedUpdatePlan? ResolveRuntimeUpdatePlan(RuntimeUnitManifestDefinition manifest)
     {
+        if (manifest.Id.Equals("service.feishuCli", StringComparison.OrdinalIgnoreCase)
+            && SuiteUpdateLauncher.IsTarget(AppContext.BaseDirectory, _skillDir, _ctiHome))
+            return new(false, "suite_live_sync", "请使用顶部更新中心，安装已验证的运行版。", "", [], "", []);
         if (!RuntimeUpdateSupport.SupportsSurface(manifest.Update, "service"))
         {
             return null;
@@ -636,7 +637,7 @@ internal sealed partial class MainForm
 
     private static bool HasCopyInstallContentDrift(string sourceRoot, string installRoot)
     {
-        foreach (var relativePath in new[] { "package.json", "package-lock.json", "SKILL.md", Path.Combine("dist", "daemon.mjs"), Path.Combine("scripts", "daemon.ps1") })
+        foreach (var relativePath in new[] { "package.json", "package-lock.json", "SKILL.md", Path.Combine("dist", "daemon.mjs"), Path.Combine("scripts", "daemon.ps1"), Path.Combine("scripts", "workflow-drain.ps1"), Path.Combine("scripts", "supervisor-windows.ps1") })
         {
             var sourcePath = Path.Combine(sourceRoot, relativePath);
             var targetPath = Path.Combine(installRoot, relativePath);

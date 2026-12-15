@@ -7,7 +7,6 @@
 
 import fs from 'node:fs';
 import { execSync } from 'node:child_process';
-import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKMessage, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import { formatPriorityTurnContext, type LLMProvider, type StreamChatParams, type FileAttachment } from 'claude-to-im/host';
 import {
@@ -17,6 +16,7 @@ import {
 import type { PendingPermissions } from './permission-gateway.js';
 
 import { sseEvent } from './sse-utils.js';
+import { beginModelCall, type FinishModelCall } from './turn-model-usage.js';
 
 // ── Environment isolation ──
 
@@ -466,8 +466,15 @@ export class SDKLLMProvider implements LLMProvider {
           const MAX_STDERR = 4096;
           let stderrBuf = '';
           const state: StreamState = { hasReceivedResult: false, hasStreamedText: false, lastAssistantText: '' };
+          let finishCall: FinishModelCall | undefined;
 
           try {
+            params.abortController?.signal.throwIfAborted();
+            // The portable daemon can serve Codex or compatible HTTP without a Claude SDK.
+            const { query } = await import('@anthropic-ai/claude-agent-sdk').catch((cause: unknown) => {
+              throw new Error('Claude Agent SDK 不可用。请安装此 Runtime 的 Claude 依赖，或改选其他模型来源。', { cause });
+            });
+            params.abortController?.signal.throwIfAborted();
             const cleanEnv = buildSubprocessEnv();
             const classifierMode = params.interactionMode === 'classifier';
             const restrictedMode = classifierMode || params.interactionMode === 'response_only';
@@ -556,17 +563,22 @@ export class SDKLLMProvider implements LLMProvider {
             const prompt = buildPrompt(promptText, params.files);
             const inputEvidenceReceipt = buildClaudeInputEvidenceReceipt(params.files);
             state.inputEvidenceReceipt = inputEvidenceReceipt;
+            finishCall = beginModelCall('claude_sdk', typeof queryOptions.model === 'string' ? queryOptions.model : undefined);
             const q = query({
               prompt: prompt as Parameters<typeof query>[0]['prompt'],
               options: queryOptions as Parameters<typeof query>[0]['options'],
             });
 
             for await (const msg of q) {
+              if (msg.type === 'result') finishCall(msg.subtype === 'success' && !msg.is_error ? 'succeeded' : 'failed',
+                msg.usage, msg.total_cost_usd);
               handleMessage(msg, controller, state);
             }
 
+            finishCall(params.abortController?.signal.aborted ? 'cancelled' : 'failed');
             controller.close();
           } catch (err) {
+            finishCall?.(params.abortController?.signal.aborted ? 'cancelled' : 'failed');
             const message = err instanceof Error ? err.message : String(err);
             console.error('[llm-provider] SDK query error:', err instanceof Error ? err.stack || err.message : err);
             if (stderrBuf) {
@@ -730,8 +742,8 @@ export function handleMessage(
             usage: {
               input_tokens: msg.usage.input_tokens,
               output_tokens: msg.usage.output_tokens,
-              cache_read_input_tokens: msg.usage.cache_read_input_tokens ?? 0,
-              cache_creation_input_tokens: msg.usage.cache_creation_input_tokens ?? 0,
+              cache_read_input_tokens: msg.usage.cache_read_input_tokens,
+              cache_creation_input_tokens: msg.usage.cache_creation_input_tokens,
               cost_usd: msg.total_cost_usd,
             },
           }),

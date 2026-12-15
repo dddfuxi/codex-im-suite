@@ -2,19 +2,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { runRuntimeProcess } from './runtime-process.js';
+import { writeUtf8TextAtomic } from './atomic-text-file.js';
+import type { FeishuAuthorizationContinuations } from './feishu-authorization-continuations.js';
+import type { FeishuOAuthManualResumeRequest } from 'claude-to-im/host';
 import {
   buildFeishuOAuthAuthorizationKey,
   mergeFeishuOAuthPendingRequests,
   normalizeFeishuOAuthScopes,
 } from './feishu-oauth-governance.js';
 
-const execFileAsync = promisify(execFile);
 const FEISHU_OAUTH_AUTHORIZE_URL = 'https://accounts.feishu.cn/open-apis/authen/v1/authorize';
 const FEISHU_TOKEN_URL = 'https://accounts.feishu.cn/oauth/v3/token';
 const FEISHU_USER_INFO_URL = 'https://open.feishu.cn/open-apis/authen/v1/user_info';
 const CLOCK_SKEW_MS = 60 * 1000;
+class ExpiredFeishuGrant extends Error {}
 
 export interface StoredFeishuUserTokens {
   accessToken: string;
@@ -60,14 +62,7 @@ export interface FeishuOAuthState {
   pendingRequests?: FeishuOAuthPendingRequest[];
 }
 
-export interface FeishuOAuthPendingRequest {
-  text: string;
-  channelType: string;
-  chatId: string;
-  userId?: string;
-  userDisplayName?: string;
-  messageId?: string;
-}
+export type FeishuOAuthPendingRequest = FeishuOAuthManualResumeRequest;
 
 export interface FeishuOAuthConfig {
   appId?: string;
@@ -82,6 +77,11 @@ export interface FeishuOAuthConfig {
 }
 
 export interface FeishuAuthorizationInput {
+  chatType?: string;
+  sessionId?: string;
+  bindingId?: string;
+  workingDirectory?: string;
+  requesterRole?: string;
   resourceClass: 'cloud_document';
   userId: string;
   chatId: string;
@@ -242,6 +242,16 @@ export class FeishuOAuthStateStore {
     return all[stateValue] ?? null;
   }
 
+  async invalidateChallenge(chatId: string, messageId: string): Promise<void> {
+    await this.enqueueMutation(async () => {
+      const all = await this.readAll();
+      for (const state of Object.values(all)) {
+        if (state.chatId === chatId && state.messageId === messageId) delete state.authorizationKey;
+      }
+      await writeJsonAtomic(this.filePath, all);
+    });
+  }
+
   async findActiveByAuthorizationKey(authorizationKey: string): Promise<FeishuOAuthState | null> {
     return this.enqueueMutation(async () => {
       const all = await this.readAll();
@@ -309,6 +319,7 @@ export class FeishuOAuthService {
     config: FeishuOAuthConfig;
     tokenStore: FeishuOAuthTokenStore;
     stateStore: FeishuOAuthStateStore;
+    continuations?: FeishuAuthorizationContinuations;
     fetch?: typeof fetch;
     now?: () => Date;
   }) {
@@ -317,6 +328,11 @@ export class FeishuOAuthService {
   }
 
   async getAccessToken(userId: string, requiredScopes: string[] = []): Promise<string | null> {
+    // A refresh token can only be spent once, including for overlapping subsets of the same grant.
+    return this.withAuthorizationKeyLock('refresh:' + userId, () => this.readOrRefreshToken(userId, requiredScopes));
+  }
+
+  private async readOrRefreshToken(userId: string, requiredScopes: string[]): Promise<string | null> {
     const tokens = await this.options.tokenStore.getTokens(userId, requiredScopes);
     if (!tokens) return null;
     const storedScopes = new Set(normalizeFeishuOAuthScopes(tokens.scopes || []));
@@ -355,16 +371,21 @@ export class FeishuOAuthService {
         feishuCardJson: buildConfigurationBlockerCard(message),
       };
     }
-    const authorizationKey = buildFeishuOAuthAuthorizationKey(input.userId, requestedScopes);
+    const authorizationKey = JSON.stringify([buildFeishuOAuthAuthorizationKey(input.userId, requestedScopes),
+      input.chatId, input.sessionId, input.bindingId]);
     return this.withAuthorizationKeyLock(authorizationKey, async () => {
       const existing = await this.options.stateStore.findActiveByAuthorizationKey(authorizationKey);
-      if (existing) {
-        const pendingRequest = toPendingRequest(input);
+      if (existing && this.hasWaitingRequest(existing)) {
+        const pendingRequest = await this.preparePending(input, existing.expiresAt);
         const merged = await this.options.stateStore.mergePendingRequest(
           existing.state,
           pendingRequest,
           hashLinkUrls(input.linkUrls),
-        ) || existing;
+        );
+        if (!merged) {
+          if (input.messageId) this.options.continuations?.cancel({ chatId: input.chatId, messageId: input.messageId });
+          return { status: 'auth_required', userMessage: '授权状态已变化，请重新发送原任务。' };
+        }
         const loginUrl = this.buildAuthorizationUrl(merged);
         return {
           status: 'auth_required',
@@ -376,6 +397,7 @@ export class FeishuOAuthService {
         };
       }
 
+      if (existing?.messageId) await this.options.stateStore.invalidateChallenge(existing.chatId, existing.messageId);
       const state = await this.createState(input, requestedScopes, authorizationKey);
       const loginUrl = this.buildAuthorizationUrl(state);
       const manualMode = this.options.config.mode === 'manual';
@@ -437,6 +459,24 @@ export class FeishuOAuthService {
     }
   }
 
+  private async preparePending(input: FeishuAuthorizationInput, expiresAt: string) {
+    const request = toPendingRequest(input);
+    return request && this.options.continuations
+      ? this.options.continuations.stage('document', request, Date.parse(expiresAt)) : request;
+  }
+
+  private hasWaitingRequest(state: FeishuOAuthState): boolean {
+    const journal = this.options.continuations;
+    return !journal || getPendingRequests(state).some(request => journal.waiting('document', request));
+  }
+
+  private settlePending(state: FeishuOAuthState, ok: boolean) {
+    const requests = getPendingRequests(state);
+    if (!this.options.continuations) return { resumes: requests, queued: 0 };
+    const queued = this.options.continuations.authorize('document', requests, state.userId, state.chatId, ok);
+    return { resumes: [], queued };
+  }
+
   async handleOAuthCallback(callbackUrl: URL): Promise<FeishuOAuthCallbackResult> {
     const code = callbackUrl.searchParams.get('code') || '';
     const stateValue = callbackUrl.searchParams.get('state') || '';
@@ -445,14 +485,15 @@ export class FeishuOAuthService {
     }
     const existingState = await this.options.stateStore.get(stateValue);
     const state = await this.options.stateStore.consume(stateValue, existingState?.userId);
-    if (!state) {
+    if (!state || !this.hasWaitingRequest(state)) {
       return { ok: false, message: '飞书授权已过期或无效，请回到聊天里重新发起。' };
     }
     try {
       const exchangedTokens = await this.exchangeAuthorizationCode(code, state);
       const tokens = await this.verifyAuthorizedUserIdentity(state.userId, exchangedTokens);
       await this.options.tokenStore.saveTokens(state.userId, tokens);
-      const resumes = getPendingRequests(state);
+      const { resumes, queued } = this.settlePending(state, true);
+      if (queued) return { ok: true, message: '飞书授权成功，原任务已排队。可在原私聊发送 /authstatus 查看续办状态。' };
       const pending = this.pending.get(state.state);
       if (pending) {
         this.pending.delete(state.state);
@@ -463,37 +504,40 @@ export class FeishuOAuthService {
       }
       return { ok: true, message: '飞书授权成功，可以回到聊天继续。' };
     } catch (error) {
+      this.settlePending(state, false);
       const pending = this.pending.get(state.state);
       if (pending) {
         this.pending.delete(state.state);
         pending.resolve({
           status: 'auth_required',
-          userMessage: `飞书授权失败：${error instanceof Error ? error.message : String(error)}`,
+          userMessage: '飞书授权校验失败，请重新发起。',
         });
       }
-      return { ok: false, message: `飞书授权失败：${error instanceof Error ? error.message : String(error)}` };
+      return { ok: false, message: '飞书授权校验失败，请回原私聊重新发起。' };
     }
   }
 
-  async handleManualCallbackText(input: { text: string; userId?: string }): Promise<FeishuManualCallbackResult> {
+  async handleManualCallbackText(input: { text: string; userId?: string; chatId?: string; chatType?: string }): Promise<FeishuManualCallbackResult> {
     const parsed = parseOAuthCallbackText(input.text);
     if (!parsed) return { status: 'no_callback' };
     const existingState = await this.options.stateStore.get(parsed.state);
     if (!existingState) {
       return { status: 'error', userMessage: '飞书授权已过期或无效，请重新发送原问题后再授权。' };
     }
-    if (input.userId && existingState.userId !== input.userId) {
+    if (!input.userId || existingState.userId !== input.userId || (input.chatId && input.chatId !== existingState.chatId)
+      || (this.options.continuations && (input.chatType !== 'p2p' || input.chatId !== existingState.chatId))) {
       return { status: 'error', userMessage: '授权回传账号与原请求发起人不一致，已拒绝绑定。' };
     }
     const state = await this.options.stateStore.consume(parsed.state, existingState.userId);
-    if (!state) {
+    if (!state || !this.hasWaitingRequest(state)) {
       return { status: 'error', userMessage: '飞书授权已过期或无效，请重新发送原问题后再授权。' };
     }
     try {
       const exchangedTokens = await this.exchangeAuthorizationCode(parsed.code, state);
       const tokens = await this.verifyAuthorizedUserIdentity(state.userId, exchangedTokens);
       await this.options.tokenStore.saveTokens(state.userId, tokens);
-      const resumes = getPendingRequests(state);
+      const { resumes, queued } = this.settlePending(state, true);
+      if (queued) return { status: 'bound', userMessage: '飞书授权成功，原任务已排队。发送 /authstatus 可查看续办状态。' };
       if (resumes.length > 0) {
         return {
           status: 'bound',
@@ -504,11 +548,8 @@ export class FeishuOAuthService {
       }
       return { status: 'bound', userMessage: '飞书授权成功。请回到聊天里重新发送原问题，我会按你的飞书身份读取云文档。' };
     } catch (error) {
-      return {
-        status: 'error',
-        userMessage: `飞书授权失败：${error instanceof Error ? error.message : String(error)}`,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      this.settlePending(state, false);
+      return { status: 'error', userMessage: '飞书授权身份校验失败或账号不一致，请回原私聊重新发起。' };
     }
   }
 
@@ -539,8 +580,9 @@ export class FeishuOAuthService {
       requestedScopes,
       authorizationKey,
       expiresAt: new Date(this.now().getTime() + 5 * 60 * 1000).toISOString(),
-      pendingRequests: mergeFeishuOAuthPendingRequests([], toPendingRequest(input)),
+      pendingRequests: [],
     };
+    state.pendingRequests = mergeFeishuOAuthPendingRequests([], await this.preparePending(input, state.expiresAt));
     await this.options.stateStore.put(state);
     return state;
   }
@@ -590,9 +632,13 @@ export class FeishuOAuthService {
       }, normalizedScopes);
       await this.options.tokenStore.saveTokens(userId, tokens);
       return tokens.accessToken;
-    } catch {
-      await this.options.tokenStore.deleteTokens(userId, scopes);
-      return null;
+    } catch (error) {
+      if (error instanceof ExpiredFeishuGrant) {
+        await this.options.tokenStore.deleteTokens(userId, scopes);
+        return null;
+      }
+      // A timeout or service failure says nothing about whether the refresh grant was revoked.
+      throw new Error('feishu_refresh_unconfirmed');
     }
   }
 
@@ -601,12 +647,13 @@ export class FeishuOAuthService {
     tokens: StoredFeishuUserTokens,
   ): Promise<StoredFeishuUserTokens> {
     const response = await this.fetchImpl(FEISHU_USER_INFO_URL, {
+      signal: AbortSignal.timeout(15000), redirect: 'error',
       method: 'GET',
       headers: { authorization: `Bearer ${tokens.accessToken}` },
     });
     const payload = await response.json() as any;
     if (!response.ok || payload.code !== 0) {
-      throw new Error(`飞书授权身份校验失败：${payload.msg || payload.message || `HTTP ${response.status}`}`);
+      throw new Error('飞书授权身份校验失败');
     }
     const data = payload.data || payload;
     const openId = typeof data.open_id === 'string' ? data.open_id.trim() : '';
@@ -626,16 +673,19 @@ export class FeishuOAuthService {
 
   private async requestToken(body: Record<string, string>, fallbackScopes: string[]): Promise<StoredFeishuUserTokens> {
     const response = await this.fetchImpl(FEISHU_TOKEN_URL, {
+      signal: AbortSignal.timeout(15000), redirect: 'error',
       method: 'POST',
       headers: { 'content-type': 'application/json; charset=utf-8' },
       body: JSON.stringify(body),
     });
     const payload = await response.json() as any;
     if (!response.ok || payload.code !== 0) {
-      throw new Error(payload.msg || payload.message || `HTTP ${response.status}`);
+      if (body.grant_type === 'refresh_token' && (payload.code === 20026 || payload.code === 20037)) throw new ExpiredFeishuGrant();
+      throw new Error('飞书授权令牌校验失败');
     }
     const data = payload.data || payload;
     const nowMs = this.now().getTime();
+    if (typeof data.access_token !== 'string' || !data.access_token.trim()) throw new Error('飞书授权令牌缺失');
     const accessTtlMs = Number(data.expires_in || data.expire || 7200) * 1000;
     const refreshTtlMs = data.refresh_token_expires_in ? Number(data.refresh_token_expires_in) * 1000 : undefined;
     const scopeText = String(data.scope || '').trim();
@@ -678,7 +728,7 @@ export function startFeishuOAuthCallbackServer(
       res.end(renderCallbackHtml(result.ok, result.message));
     } catch (error) {
       res.writeHead(500, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(renderCallbackHtml(false, error instanceof Error ? error.message : String(error)));
+      res.end(renderCallbackHtml(false, '授权暂时无法处理，请回原私聊查看续办状态。'));
     }
   });
   server.on('error', (error) => {
@@ -807,6 +857,8 @@ function toPendingRequest(input: FeishuAuthorizationInput): FeishuOAuthPendingRe
   if (!input.text?.trim()) return undefined;
   return {
     text: input.text,
+    chatType: input.chatType, bindingId: input.bindingId, sessionId: input.sessionId,
+    requesterRole: input.requesterRole, workingDirectory: input.workingDirectory,
     channelType: input.channelType || 'feishu',
     chatId: input.chatId,
     userId: input.userId,
@@ -901,10 +953,21 @@ function normalizeCallbackPath(callbackPath: string): string {
 }
 
 async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  await fs.rename(tmpPath, filePath);
+  writeUtf8TextAtomic(filePath, JSON.stringify(value, null, 2) + '\n');
+}
+
+async function protectTokenViaPipe(script: string, encoded: string) {
+  const command = "$ErrorActionPreference='Stop';$OutputEncoding=[Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false,$true);" + script;
+  const stdinBytes = Buffer.from(encoded, 'ascii');
+  try {
+    const result = await runRuntimeProcess({
+      executable: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')],
+      cwd: process.cwd(), timeoutMs: 10000, maxOutputBytes: 128 * 1024, stdinBytes,
+    });
+    if (result.exitCode !== 0 || !result.stdout.trim()) throw new Error('feishu_protection_failed');
+    return result;
+  } finally { stdinBytes.fill(0); }
 }
 
 function createDefaultTokenProtector(): TokenProtector {
@@ -913,13 +976,11 @@ function createDefaultTokenProtector(): TokenProtector {
       protect: async (value) => {
         const encoded = Buffer.from(value, 'utf8').toString('base64');
         const script = [
-          `$plain=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))`,
+          '$plain=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))',
           '$secure=ConvertTo-SecureString -String $plain -AsPlainText -Force',
           '$secure | ConvertFrom-SecureString',
         ].join(';');
-        const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
-          windowsHide: true,
-        });
+        const { stdout } = await protectTokenViaPipe(script, encoded);
         return `win-dpapi:${Buffer.from(stdout.trim(), 'utf8').toString('base64')}`;
       },
       unprotect: async (value) => {
@@ -928,14 +989,12 @@ function createDefaultTokenProtector(): TokenProtector {
         }
         const encoded = value.slice('win-dpapi:'.length);
         const script = [
-          `$cipher=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))`,
+          '$cipher=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))',
           '$secure=ConvertTo-SecureString -String $cipher',
           '$bstr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)',
           'try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }',
         ].join(';');
-        const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
-          windowsHide: true,
-        });
+        const { stdout } = await protectTokenViaPipe(script, encoded);
         return stdout.trim();
       },
     };

@@ -8,6 +8,12 @@ import {
 } from './codex-model-settings.js';
 
 describe('Codex model settings', () => {
+  it('does not infer a Codex default model or SDK submission for an explicit DeepSeek execution', () => {
+    const snapshot = { modelMode: 'source_default', parameterEvidence: 'sdk_thread_options' } as const;
+    assert.equal(describeCodexWorkflowExecution(snapshot, 'deepseek').model, '未知');
+    assert.equal(describeCodexWorkflowExecution({ ...snapshot, executorId: 'deepseek', model: 'deepseek-v4-flash' }, 'codex').model,
+      'deepseek-v4-flash');
+  });
   it('keeps model, endpoint and reasoning when switching to official', () => {
     const current = {
       codexModelSource: 'external_api',

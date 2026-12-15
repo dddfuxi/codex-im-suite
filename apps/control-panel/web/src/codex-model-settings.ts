@@ -63,7 +63,16 @@ function describeThreadMode(mode: WorkflowExecutionSummaryContract['threadMode']
 
 export function describeCodexWorkflowExecution(
   execution: Partial<WorkflowExecutionSummaryContract> | undefined,
+  fallbackExecutorId?: string,
 ): CodexWorkflowExecutionDescription {
+  if ((execution?.executorId || fallbackExecutorId) === 'deepseek') {
+    return {
+      model: execution?.submittedModel || execution?.model || '未知',
+      reasoning: execution?.submittedReasoningEffort || execution?.requestedReasoningEffort || '未知',
+      thread: '未记录',
+      parameterEvidence: '未记录',
+    };
+  }
   const hasSdkEvidence = execution?.parameterEvidence === 'sdk_thread_options';
   const model = execution?.submittedModel
     ? `${execution.submittedModel}${hasSdkEvidence ? '（已提交给 Codex）' : ''}`

@@ -32,7 +32,9 @@ for (const [name, value] of Object.entries(isolatedPaths)) {
 if (!existingRoot) {
   process.once('exit', () => {
     if (isInside(os.tmpdir(), testRoot)) {
-      fs.rmSync(testRoot, { recursive: true, force: true });
+      // A verified empty native Job may leave a briefly mapped Windows image.
+      // Bounded retries tolerate that OS delay; a live owner still fails cleanup.
+      fs.rmSync(testRoot, { recursive: true, force: true, maxRetries: 30, retryDelay: 100 });
     }
   });
 }

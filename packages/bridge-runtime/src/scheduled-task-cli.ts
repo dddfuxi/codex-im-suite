@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import { CTI_HOME } from './config.js';
 import { assertCleanupProcessesStopped } from './process-stop-guard.js';
+import { isScheduledTaskControlReady, requestScheduledTaskControl } from './scheduled-task-control.js';
 import {
   applyScheduledTaskMigrationPlan,
   buildScheduledTaskMigrationPlan,
@@ -44,10 +45,23 @@ export async function executeScheduledTaskCli(
   argv: string[],
   dependencies: ScheduledTaskCliDependencies = {},
 ): Promise<ScheduledTaskCliResult> {
-  const root = path.join(dependencies.ctiHome || CTI_HOME, 'data', 'scheduled-tasks');
+  const ctiHome = dependencies.ctiHome ?? CTI_HOME;
+  const root = path.join(ctiHome, 'data', 'scheduled-tasks');
   const getStore = () => createFileScheduledTaskStore(root);
   const command = (argv[0] || 'status').trim().toLowerCase();
   try {
+    if (command === 'run-now' || command === 'cancel-run') {
+      const args = argv.at(-1) === '--json' ? argv.slice(0, -1) : argv;
+      const taskId = requireTaskId(args);
+      if (args.length !== 4 || argv[1] !== taskId) throw new Error('计划任务控制参数无效。');
+      if (command === 'run-now' && args[2] === '--expected-version' && /^[1-9][0-9]{0,15}$/u.test(args[3]!)) {
+        return jsonResult(await requestScheduledTaskControl(ctiHome, { command, taskId, expectedVersion: Number(args[3]) }));
+      }
+      if (command === 'cancel-run' && args[2] === '--run-id') {
+        return jsonResult(await requestScheduledTaskControl(ctiHome, { command, taskId, runId: args[3]! }));
+      }
+      throw new Error('计划任务控制参数无效。');
+    }
     if (command === 'migrate-direct-reminders') {
       const memoryRoot = option(argv, '--memory-root')?.trim();
       if (!memoryRoot) throw new Error('direct reminder 迁移需要 --memory-root。');
@@ -95,6 +109,7 @@ export async function executeScheduledTaskCli(
       const quarantined = fs.existsSync(path.join(root, 'quarantine'))
         ? fs.readdirSync(path.join(root, 'quarantine')).filter((name) => name.endsWith('.json')).length
         : 0;
+      const controlReady = isScheduledTaskControlReady(ctiHome);
       return jsonResult({
         root,
         capabilities: {
@@ -103,8 +118,8 @@ export async function executeScheduledTaskCli(
           resume: true,
           delete: true,
           history: true,
-          runNow: false,
-          cancelRun: false,
+          runNow: controlReady,
+          cancelRun: controlReady,
           retryDelivery: false,
         },
         counts: {
@@ -117,7 +132,7 @@ export async function executeScheduledTaskCli(
         },
       });
     }
-    if (['run-now', 'cancel-run', 'retry-delivery'].includes(command)) {
+    if (command === 'retry-delivery') {
       throw new Error(`计划任务命令 ${command} 需要连接正在运行的 Bridge，当前 CLI 尚未开放该能力。`);
     }
     throw new Error(`未知计划任务命令：${command}`);

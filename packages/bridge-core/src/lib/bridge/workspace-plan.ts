@@ -41,6 +41,8 @@ export interface ResolveTurnWorkspacePlanInput {
   registeredProjects?: readonly RegisteredProject[];
   deniedRoots?: readonly DeniedWorkspaceRoot[];
   requiresWrite?: boolean;
+  /** Issued by the in-process Owner gate, only for the exact primary binding. */
+  writablePrimaryProjectId?: string;
   now?: string;
 }
 
@@ -81,7 +83,7 @@ export function extractAbsolutePathCandidates(text: string): string[] {
   const quoted = /["'`]([A-Za-z]:[\\/][^"'`\r\n]+)["'`]/gu;
   const bare = /\b[A-Za-z]:[\\/][^\s"'`<>|?*\r\n，。；;、)）]+/gu;
   for (const match of source.matchAll(quoted)) candidates.push(match[1]);
-  for (const match of source.matchAll(bare)) candidates.push(match[0]);
+  for (const match of source.replace(quoted, ' ').matchAll(bare)) candidates.push(match[0]);
   return uniquePaths(candidates.map((item) => item.replace(/[.,，。；;、]+$/u, '')));
 }
 
@@ -105,11 +107,12 @@ function makeMount(input: {
 }
 
 function mergeRegisteredProjects(input: ResolveTurnWorkspacePlanInput, deniedPaths: readonly string[]): RegisteredProject[] {
-  const structured = (input.registeredProjects || []).filter((project) => (
+  const registered = input.registeredProjects || [];
+  const structured = registered.filter((project) => (
     project.enabled && !deniedPaths.some((denied) => isSameOrChildPath(project.workspaceRoot, denied))
   ));
   const legacy = importLegacyWorkspaceRoots(input.registeredRoots || [], { deniedRoots: deniedPaths });
-  const compatibleLegacy = legacy.filter((legacyProject) => !structured.some((project) => (
+  const compatibleLegacy = legacy.filter((legacyProject) => !registered.some((project) => (
     isSameOrChildPath(legacyProject.workspaceRoot, project.workspaceRoot)
     || isSameOrChildPath(project.workspaceRoot, legacyProject.workspaceRoot)
   )));
@@ -122,12 +125,15 @@ export function resolveTurnWorkspacePlan(input: ResolveTurnWorkspacePlanInput): 
     .map((item) => ({ path: normalizeWorkspacePath(item.path), reason: item.reason }));
   const isDenied = (candidate: string) => deniedRoots.some((item) => isSameOrChildPath(candidate, item.path));
   const projects = mergeRegisteredProjects(input, deniedRoots.map((item) => item.path));
+  if (!projects.length && input.registeredProjects?.length) throw new Error('no safe primary workspace is available for this turn');
   const explicitProjects: RegisteredProject[] = [];
+  let outsideRegistration = false;
 
   for (const candidate of extractAbsolutePathCandidates(input.prompt)) {
-    if (isDenied(candidate)) continue;
+    if (isDenied(candidate)) { outsideRegistration = true; continue; }
     const matchedProject = findRegisteredProjectForPath(projects, candidate);
     if (matchedProject) explicitProjects.push(matchedProject);
+    else outsideRegistration = true;
   }
 
   const distinctExplicitProjects = Array.from(new Map(explicitProjects.map((project) => [project.id, project])).values());
@@ -163,6 +169,10 @@ export function resolveTurnWorkspacePlan(input: ResolveTurnWorkspacePlanInput): 
   }
   const primaryPath = normalizeWorkspacePath(primary.path);
   const resolvedFrom = primary.source;
+  const ownerWrite = !outsideRegistration && input.writablePrimaryProjectId !== undefined && resolvedFrom === 'session_binding'
+    && primary.project?.id === input.writablePrimaryProjectId && primary.project?.accessMode === 'read_write'
+    && !!input.currentWorkingDirectory && compareKey(primaryPath) === compareKey(input.currentWorkingDirectory)
+    && distinctExplicitProjects.every(p => p.id === primary.project?.id);
   const temporaryProjects = distinctExplicitProjects.filter((project) => {
     if (compareKey(project.workspaceRoot) === compareKey(primaryPath)) return false;
     // 主工作区已经覆盖其子目录时，无需重复扩大 Provider 的挂载列表。
@@ -174,7 +184,7 @@ export function resolveTurnWorkspacePlan(input: ResolveTurnWorkspacePlanInput): 
     primaryWorkspace: makeMount({
       path: primaryPath,
       project: primary.project,
-      requiresWrite: input.requiresWrite === true,
+      requiresWrite: input.requiresWrite === true || ownerWrite,
       explicit: resolvedFrom === 'explicit_path',
     }),
     temporaryMounts: temporaryProjects.map((project) => makeMount({

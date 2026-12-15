@@ -1,0 +1,12 @@
+{
+  "id": "tool.aibridge",
+  "displayName": "Unity AIBridge",
+  "kind": "tool",
+  "category": "unity-editor",
+  "enabled": true,
+  "installState": "project-managed",
+  "source": "project-registry",
+  "cwd": "${CTI_PROJECT_REGISTRY_PATH}",
+  "version": "",
+  "description": "在本机桌面面板检查已登记的 Unity 工程。每个工程使用自己的 AIBridge CLI 查询编辑器状态。"
+}

@@ -346,6 +346,113 @@ function Write-SuiteReleaseFingerprint {
     return $path
 }
 
+function Get-SuiteRuntimeDistributionIssues {
+    param([Parameter(Mandatory)][string]$RuntimeRoot)
+
+    # Keep the fixed Windows release requirements aligned with the Runtime build scripts.
+    $required = @(
+        'dist'
+        'dist/daemon.mjs'
+        'dist/local-isolation-check-cli.mjs'
+        'dist/model-api-control-cli.mjs'
+        'dist/mcp-credential-status-cli.mjs'
+        'dist/mcp-credential-set-cli.mjs'
+        'dist/isolated-mcp-worker.cjs'
+        'dist/windows-isolation'
+        'dist/windows-isolation/CodexImSuite.WindowsIsolation.dll'
+        'dist/windows-isolation/CodexImSuite.WindowsIsolationHost.dll'
+        'dist/windows-isolation/CodexImSuite.WindowsIsolationHost.deps.json'
+        'dist/windows-isolation/CodexImSuite.WindowsIsolationHost.runtimeconfig.json'
+    )
+    foreach ($relative in $required) {
+        $item = Get-Item -LiteralPath (Join-Path $RuntimeRoot $relative) -Force -ErrorAction SilentlyContinue
+        $directory = $relative -in @('dist', 'dist/windows-isolation')
+        $status = if ($null -eq $item) {
+            'missing'
+        } elseif (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ($item.PSIsContainer -ne $directory) -or (-not $directory -and $item.Length -le 0)) {
+            'invalid'
+        } else {
+            'same'
+        }
+        if ($status -ne 'same') {
+            [pscustomobject]@{ Path = $relative; Status = $status }
+            if ($directory) {
+                if ($relative -eq 'dist') { return }
+                break
+            }
+        }
+    }
+}
+
+function Assert-SuitePackagedMcpResources {
+    param(
+        [Parameter(Mandatory)][string]$PackageRoot,
+        [Parameter(Mandatory)][string]$Target
+    )
+
+    $root = [System.IO.Path]::GetFullPath($PackageRoot).TrimEnd('\', '/')
+    $prefix = $root + [System.IO.Path]::DirectorySeparatorChar
+    $manifestDir = Join-Path $root 'config\mcp.d'
+    $resourceToken = '${SUITE_ROOT}'
+    if (-not (Test-Path -LiteralPath $manifestDir -PathType Container)) {
+        throw "${Target}: missing built-in config/mcp.d"
+    }
+
+    $manifests = @(Get-ChildItem -LiteralPath $manifestDir -File -Filter '*.json' | Sort-Object Name)
+    if ($manifests.Count -eq 0) { throw "${Target}: built-in config/mcp.d is empty" }
+    $issues = @()
+    foreach ($file in $manifests) {
+        $manifest = Get-Content -LiteralPath $file.FullName -Encoding UTF8 -Raw | ConvertFrom-Json
+        if ($manifest.enabled -eq $false) { continue }
+        foreach ($field in @('source', 'launcher', 'stopLauncher', 'installer', 'bootstrap')) {
+            $reference = [string]$manifest.$field
+            if ([string]::IsNullOrWhiteSpace($reference)) { continue }
+            if ($reference.StartsWith($resourceToken + '\', [StringComparison]::Ordinal) -or
+                $reference.StartsWith($resourceToken + '/', [StringComparison]::Ordinal)) {
+                $candidate = Join-Path $root $reference.Substring($resourceToken.Length + 1)
+            } elseif ($field -in @('installer', 'bootstrap') -and
+                $reference -notmatch '^\$\{' -and -not [System.IO.Path]::IsPathRooted($reference)) {
+                $candidate = Join-Path $manifestDir $reference
+            } else {
+                # User paths, credentials, external packages and remote endpoints are checked at use time.
+                continue
+            }
+            $absolute = [System.IO.Path]::GetFullPath($candidate)
+            $pathType = if ($field -eq 'source') { 'Any' } else { 'Leaf' }
+            if (-not $absolute.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+                -not (Test-Path -LiteralPath $absolute -PathType $pathType)) {
+                $issues += "$($file.Name): $field"
+                continue
+            }
+            $cursor = $absolute
+            while ($cursor.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                if ((Get-Item -LiteralPath $cursor -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    $issues += "$($file.Name): $field"
+                    break
+                }
+                $cursor = [System.IO.Path]::GetDirectoryName($cursor)
+            }
+        }
+    }
+    if ($issues.Count -gt 0) {
+        throw "${Target}: missing or invalid packaged MCP resources: $($issues -join ', ')"
+    }
+}
+
+function Assert-SuiteRuntimeDistribution {
+    param(
+        [Parameter(Mandatory)][string]$RuntimeRoot,
+        [Parameter(Mandatory)][string]$Target
+    )
+
+    $issues = @(Get-SuiteRuntimeDistributionIssues -RuntimeRoot $RuntimeRoot)
+    if ($issues.Count -gt 0) {
+        $details = ($issues | ForEach-Object { "$($_.Path) ($($_.Status))" }) -join ', '
+        throw "Incomplete Windows Runtime distribution (${Target}): $details"
+    }
+}
+
 function Get-SuiteReleaseExpectedContentMap {
     param(
         [string]$SuiteRoot,

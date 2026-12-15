@@ -14,9 +14,14 @@ import {
 import {
   ensureTurnDirectory,
   resolveTurnDirectory,
+  TURN_STORAGE_METADATA_BASENAMES,
   writeAtomicProjection,
   type TurnScope,
 } from './session-scratch.js';
+import { assertUnredirectedPath } from './isolation-lease.js';
+import { isWorkspaceProtectedBasename } from '@codex-im-suite/contracts/windows-isolation';
+import { parseStrictJsonRecord } from '../strict-json-record.js';
+import { getWorkspacePathError, getWorkspacePathPolicyError, type WorkspacePathAccess } from '../workspace-path-access.js';
 
 export interface ArtifactStoreOptions {
   artifactRoot: string;
@@ -26,7 +31,7 @@ export interface ArtifactStoreOptions {
 }
 
 export interface RegisterArtifactsInput extends TurnScope {
-  files: Array<{ filePath: string; mediaType?: string }>;
+  files: Array<{ filePath: string; mediaType?: string; expected?: { sha256: string; sizeBytes: number } }>;
   source: ArtifactSource;
 }
 
@@ -34,6 +39,32 @@ const MANIFEST_NAME = '产物清单.json';
 const MANIFEST_MARKDOWN_NAME = '产物清单.md';
 const PROMOTION_LEDGER_NAME = '提升记录.jsonl';
 const PROMOTION_MARKDOWN_NAME = '提升记录.md';
+const WRITE_LOCK_NAME = '.artifact-write.lock';
+export const ARTIFACT_DENIED_BASENAMES: ReadonlySet<string> = new Set([
+  ...TURN_STORAGE_METADATA_BASENAMES,
+  MANIFEST_NAME, MANIFEST_MARKDOWN_NAME, PROMOTION_LEDGER_NAME, PROMOTION_MARKDOWN_NAME, WRITE_LOCK_NAME,
+].map(name => name.toLowerCase()));
+
+/** Executor-selected outputs; never inspect raw tool replies or stdout here. */
+export function getJsonToolArtifactPaths(tool: string, data: unknown): string[] {
+  if (tool !== 'mcp_call' && tool !== 'unity_mcp_execute_code' && tool !== 'shell_artifact') return [];
+  const outputs = (data as { artifacts?: unknown } | undefined)?.artifacts;
+  return Array.isArray(outputs)
+    ? outputs.slice(0, 12).filter((file): file is string => typeof file === 'string' && path.isAbsolute(file))
+    : [];
+}
+
+/** Candidate admission only; registration and delivery still recheck bytes. */
+export function isAdmittedArtifactSource(file: string, access: WorkspacePathAccess): boolean {
+  try {
+    const policy = { ...access, deniedBasenames: ARTIFACT_DENIED_BASENAMES };
+    if (!path.isAbsolute(file) || getWorkspacePathPolicyError(file, policy)) return false;
+    assertUnredirectedPath(file);
+    if (getWorkspacePathError(file, policy)) return false;
+    const stat = fs.lstatSync(file);
+    return stat.isFile() && stat.nlink === 1;
+  } catch { return false; }
+}
 
 function commitMachineAndHumanProjection(input: {
   machinePath: string;
@@ -100,7 +131,22 @@ function isPathInside(root: string, candidate: string): boolean {
   return relative === '' || (!!relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-function sha256File(filePath: string): string {
+function sha256File(filePath: string, expectedBytes?: number): string {
+  if (expectedBytes !== undefined) {
+    const descriptor = fs.openSync(filePath, 'r');
+    try {
+      const stat = fs.fstatSync(descriptor);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== expectedBytes) throw new Error('artifact_source_changed');
+      const hash = crypto.createHash('sha256'), buffer = Buffer.alloc(64 * 1024);
+      for (let left = expectedBytes; left > 0;) {
+        const bytes = fs.readSync(descriptor, buffer, 0, Math.min(left, buffer.length), null);
+        if (!bytes) throw new Error('artifact_source_changed');
+        hash.update(buffer.subarray(0, bytes)); left -= bytes;
+      }
+      if (fs.readSync(descriptor, buffer, 0, 1, null)) throw new Error('artifact_source_changed');
+      return hash.digest('hex');
+    } finally { fs.closeSync(descriptor); }
+  }
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
@@ -121,8 +167,8 @@ function inferMediaType(filePath: string): string | undefined {
   } as Record<string, string>)[extension];
 }
 
-function readManifest(manifestPath: string, scope: TurnScope): TurnArtifactManifestV1 {
-  if (!fs.existsSync(manifestPath)) {
+function readManifest(manifestPath: string, scope: TurnScope, mustExistBounded = false): TurnArtifactManifestV1 {
+  if (!mustExistBounded && !fs.existsSync(manifestPath)) {
     return {
       schema: 'codex-im-suite/turn-artifacts/v1',
       sessionId: scope.sessionId,
@@ -132,7 +178,29 @@ function readManifest(manifestPath: string, scope: TurnScope): TurnArtifactManif
     };
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TurnArtifactManifestV1;
+    let parsed: TurnArtifactManifestV1;
+    if (mustExistBounded) {
+      assertUnredirectedPath(manifestPath);
+      const descriptor = fs.openSync(manifestPath, 'r');
+      try {
+        const stat = fs.fstatSync(descriptor);
+        const limit = 1024 * 1024;
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) throw new Error('invalid');
+        const bytes = Buffer.alloc(limit + 1);
+        let length = 0;
+        while (length < bytes.length) {
+          const read = fs.readSync(descriptor, bytes, length, bytes.length - length, null);
+          if (!read) break;
+          length += read;
+        }
+        if (length > limit || length !== stat.size) throw new Error('invalid');
+        parsed = parseStrictJsonRecord(bytes.subarray(0, length)) as unknown as TurnArtifactManifestV1;
+      } finally {
+        fs.closeSync(descriptor);
+      }
+    } else {
+      parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TurnArtifactManifestV1;
+    }
     if (
       parsed.schema !== 'codex-im-suite/turn-artifacts/v1'
       || parsed.sessionId !== scope.sessionId
@@ -146,7 +214,7 @@ function readManifest(manifestPath: string, scope: TurnScope): TurnArtifactManif
 }
 
 function withManifestLock<T>(turnDirectory: string, action: () => T): T {
-  const lockPath = path.join(turnDirectory, '.artifact-write.lock');
+  const lockPath = path.join(turnDirectory, WRITE_LOCK_NAME);
   let descriptor: number;
   try {
     descriptor = fs.openSync(lockPath, 'wx');
@@ -199,6 +267,48 @@ export class ArtifactStore {
     return ensureTurnDirectory(this.scratchRoot, scope, 'scratch');
   }
 
+  /** Require a registered tool receipt for a caller-selected path in this turn. */
+  getToolResultHash(scope: TurnScope, filePath: string, toolName: string): string {
+    const directory = resolveTurnDirectory(this.artifactRoot, scope);
+    const manifest = readManifest(path.join(directory, MANIFEST_NAME), scope, true);
+    const pathsEqual = (value: string) => path.relative(filePath, value) === '';
+    const matches = manifest.artifacts.filter(record => record?.source?.toolName === toolName
+      && typeof record.filePath === 'string' && pathsEqual(record.filePath));
+    if (matches.length !== 1) throw new Error('artifact_receipt_invalid');
+    const [receipt] = this.resolveTimeoutArtifacts(scope, [matches[0].id]);
+    if (!pathsEqual(receipt.filePath)) throw new Error('artifact_receipt_invalid');
+    return receipt.sha256;
+  }
+
+  /** Resolve opaque receipts from exactly this turn; never scan other manifests. */
+  resolveTimeoutArtifacts(scope: TurnScope, ids: readonly string[]): Array<{ filePath: string; sha256: string }> {
+    if (!ids.length || ids.length > 12 || new Set(ids).size !== ids.length
+      || ids.some((id) => !/^artifact-[a-f0-9]{24}$/u.test(id))) throw new Error('timeout_artifact_selection_invalid');
+    const directory = resolveTurnDirectory(this.artifactRoot, scope);
+    const manifestPath = path.join(directory, MANIFEST_NAME);
+    const manifest = readManifest(manifestPath, scope, true);
+    const seenPaths = new Set<string>();
+    return ids.map((id) => {
+      const matches = manifest.artifacts.filter((record) => record?.id === id);
+      const record = matches[0];
+      if (matches.length !== 1 || record.sessionId !== scope.sessionId || record.turnId !== scope.turnId
+        || record.source?.kind !== 'tool_result' || !record.source.toolUseId || !record.source.toolName
+        || !/^[a-f0-9]{64}$/u.test(record.sha256) || typeof record.filePath !== 'string'
+        || !path.isAbsolute(record.filePath)) throw new Error('timeout_artifact_receipt_invalid');
+      const filePath = path.resolve(record.filePath);
+      const relative = path.relative(directory, filePath).replace(/\\/gu, '/');
+      const pathKey = process.platform === 'win32' ? relative.toLowerCase() : relative;
+      if (!relative || !isPathInside(directory, filePath) || record.relativePath !== relative || record.fileName !== path.basename(filePath)
+        || relative.split('/').some((part) => isWorkspaceProtectedBasename(part) || ARTIFACT_DENIED_BASENAMES.has(part.toLowerCase())) || seenPaths.has(pathKey)
+        || makeArtifactId(scope, relative, record.sha256) !== id) throw new Error('timeout_artifact_receipt_invalid');
+      assertUnredirectedPath(filePath);
+      const file = fs.lstatSync(filePath);
+      if (!file.isFile() || file.nlink !== 1 || file.size !== record.sizeBytes) throw new Error('timeout_artifact_receipt_invalid');
+      seenPaths.add(pathKey);
+      return { filePath, sha256: record.sha256 };
+    });
+  }
+
   registerArtifacts(input: RegisterArtifactsInput): TurnArtifactRecord[] {
     const turnDirectory = this.getArtifactDirectory(input);
     return withManifestLock(turnDirectory, () => {
@@ -210,10 +320,14 @@ export class ArtifactStore {
       try {
         for (const file of input.files) {
           const sourcePath = path.resolve(file.filePath);
-          if (!fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile() || fs.lstatSync(sourcePath).isSymbolicLink()) {
+          const blocked = (file: string) => file.split(path.sep).some(name => isWorkspaceProtectedBasename(name) || ARTIFACT_DENIED_BASENAMES.has(name.toLowerCase()));
+          if (blocked(sourcePath) || !fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile()
+            || fs.lstatSync(sourcePath).isSymbolicLink() || blocked(fs.realpathSync.native(sourcePath))) {
             throw new Error('artifact_source_invalid');
           }
-          const digest = sha256File(sourcePath);
+          if (file.expected) assertUnredirectedPath(sourcePath);
+          const digest = sha256File(sourcePath, file.expected?.sizeBytes);
+          if (file.expected && digest !== file.expected.sha256) throw new Error('artifact_source_changed');
           let managedPath = sourcePath;
           if (!isPathInside(turnDirectory, sourcePath)) {
             managedPath = path.join(turnDirectory, `${digest.slice(0, 12)}-${safeFileName(sourcePath)}`);
@@ -221,6 +335,7 @@ export class ArtifactStore {
               const temporaryPath = `${managedPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
               try {
                 fs.copyFileSync(sourcePath, temporaryPath, fs.constants.COPYFILE_EXCL);
+                if (file.expected && sha256File(temporaryPath, file.expected.sizeBytes) !== digest) throw new Error('artifact_source_changed');
                 fs.renameSync(temporaryPath, managedPath);
                 createdManagedPaths.push(managedPath);
               } finally {
@@ -228,7 +343,7 @@ export class ArtifactStore {
                   try { fs.unlinkSync(temporaryPath); } catch { /* 原始错误优先 */ }
                 }
               }
-            } else if (sha256File(managedPath) !== digest) {
+            } else if (sha256File(managedPath, file.expected?.sizeBytes) !== digest) {
               throw new Error('artifact_target_collision');
             }
           } else {

@@ -7,9 +7,13 @@ import {
   classifyToolResultQuality,
   classifyExecutionRequirement,
   isExecutionEvidenceSatisfied,
+  isUnsupportedPermissionClaim,
+  mayReplanWithoutEvidence,
   shouldReplaceWithNoExecutionEvidenceText,
   buildNoExecutionEvidenceText,
   hasDeferredBridgeExecutionAction,
+  hasAssistantExecutionClaim,
+  ToolEvidenceLedger,
 } from '../../lib/bridge/execution-requirement.js';
 
 function withStrictToolRouting<T>(fn: () => T): T {
@@ -24,6 +28,91 @@ function withStrictToolRouting<T>(fn: () => T): T {
 }
 
 describe('execution requirement classifier', () => {
+  it('treats a bare read-only excuse as unverified, never as authorization to replay an attempted action', () => {
+    const requirement = classifyExecutionRequirement({ userText: '请运行 npm test' });
+    for (const answer of ['当前工作区是只读模式，无法执行。', '本轮仍是只读。', '现在的沙箱为只读，不能写文件。']) {
+      assert.equal(isUnsupportedPermissionClaim(answer), true, answer);
+      assert.equal(shouldReplaceWithNoExecutionEvidenceText(requirement, { toolResultCount: 0, successfulToolResultCount: 0 }, answer), true);
+    }
+    assert.equal(isUnsupportedPermissionClaim('修复了只读模式的显示问题。'), false);
+    assert.equal(mayReplanWithoutEvidence({ toolUseCount: 1, toolResultCount: 0, permissionRequestCount: 0 }), false);
+    assert.equal(mayReplanWithoutEvidence({ toolUseCount: 0, toolResultCount: 0, permissionRequestCount: 0, replayBlocked: true }), false);
+  });
+  it('distinguishes an explanation or a plan from an independent execution instruction', () => {
+    withStrictToolRouting(() => {
+      for (const userText of ['教我用 PowerShell 创建文件', '请问如何在本地创建文件？', '创建文件需要什么权限？',
+        '只给我一个方案：创建文件并上传到飞书', '怎么用 Unity MCP 查看当前场景？', '只解释如何查看当前目录，不要执行']) {
+        assert.equal(classifyExecutionRequirement({ userText, workingDirectory: process.cwd() }).kind, 'none', userText);
+      }
+      assert.equal(classifyExecutionRequirement({ userText: '解释一下怎么创建文件，然后帮我创建 real.txt' }).kind, 'artifact_required');
+    });
+  });
+  it('verifies completion statements without mistaking instructions for receipts', () => {
+    for (const answer of ['可以用 New-Item 创建文件。', '第一步：创建文件，第二步：保存文件。', '如果已创建文件，可以打开它。',
+      '我会创建文件，需要先确认保存位置。', '如何创建文件？下面是步骤。', '运行后会提示“已创建文件”。']) {
+      assert.equal(hasAssistantExecutionClaim(answer), false, answer);
+    }
+    for (const answer of ['已创建文件。', '我已经帮你保存文件了。', '文件创建成功，上传失败。', '我创建了文件，但没有权限上传。', 'I have created the file.']) {
+      assert.equal(hasAssistantExecutionClaim(answer), true, answer);
+    }
+  });
+  it('does not borrow a successful read to validate an unsuccessful MCP call', () => {
+    const requirement = classifyExecutionRequirement({ userText: '用 Unity MCP 查看当前场景' });
+    assert.equal(isExecutionEvidenceSatisfied(requirement, { successfulToolResultCount: 1,
+      toolNames: ['Read', 'JsonTool:mcp_call'], successfulToolNames: ['Read'] }), false);
+  });
+  it('requires direct command evidence with default routing, but leaves tutorials alone', () => {
+    const previous = process.env.CTI_STRICT_TOOL_ROUTING;
+    delete process.env.CTI_STRICT_TOOL_ROUTING;
+    try {
+      for (const userText of ['请运行 npm test', '麻烦你执行一下 git status', '在当前目录执行命令：python check.py']) {
+        const requirement = classifyExecutionRequirement({ userText });
+        assert.equal(requirement.kind, 'tool_required', userText);
+        assert.equal(shouldReplaceWithNoExecutionEvidenceText(requirement, { toolResultCount: 0, successfulToolResultCount: 0 }, '没有权限执行。'), true);
+        assert.equal(isExecutionEvidenceSatisfied(requirement, { successfulToolResultCount: 1, toolNames: ['Read'] }), false);
+        assert.equal(isExecutionEvidenceSatisfied(requirement, { successfulToolResultCount: 1, toolNames: ['Bash'] }), true);
+      }
+      for (const userText of ['怎么运行 npm test？', '运行 npm test 会怎样？', '只解释 git status，不要执行', '不要运行 npm test']) {
+        assert.equal(classifyExecutionRequirement({ userText }).kind, 'none', userText);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.CTI_STRICT_TOOL_ROUTING;
+      else process.env.CTI_STRICT_TOOL_ROUTING = previous;
+    }
+  });
+  it('requires a matching successful action family for text edits and Unity calls', () => {
+    const verify = (userText: string, name: string) => isExecutionEvidenceSatisfied(
+      classifyExecutionRequirement({ userText, workingDirectory: 'C:\\project' }),
+      { successfulToolResultCount: 1, successfulToolNames: [name] },
+    );
+    const edit = '请修改 README.md 的第一行';
+    for (const name of ['Read', 'Bash', 'Delete', 'JsonTool:read_file', 'mcp__vendor__edit_file']) assert.equal(verify(edit, name), false, name);
+    for (const name of ['Edit', 'Write', 'JsonTool:edit_file']) assert.equal(verify(edit, name), true, name);
+    const unity = '请查看 Unity 当前场景的节点';
+    for (const name of ['JsonTool:mcp_call', 'mcp__weather__manage_scene', 'mcp__unityCatalog__search', 'unity-helper']) assert.equal(verify(unity, name), false, name);
+    for (const name of ['mcp__unityMCP__manage_scene', 'mcp__mcp-for-unity__get_editor_state', 'JsonTool:unity_mcp_execute_code']) {
+      assert.equal(verify(unity, name), true, name);
+    }
+    const ledger = new ToolEvidenceLedger();
+    for (const server of ['weather', 'unityMCP']) {
+      ledger.observe(server, 'JsonTool:mcp_call', { manifestHint: 'unityMCP', tool: 'manage_scene' });
+      const result = ledger.settle(server, JSON.stringify({ ok: true, tool: 'mcp_call', data: { server, tool: 'manage_scene' } }), false);
+      assert.equal(verify(unity, result!.evidenceName!), server === 'unityMCP');
+    }
+  });
+  it('separates a Unity process question from an editor action or MCP connectivity check', () => {
+    for (const text of ['是不是没开unity', '是不是没打开 Unity？', 'Unity 编辑器现在开着吗？']) {
+      const requirement = classifyExecutionRequirement({ userText: text });
+      assert.deepEqual(requirement.requiredToolFamilies, ['shell'], text);
+      assert.equal(isExecutionEvidenceSatisfied(requirement, { successfulToolResultCount: 2, toolNames: ['Bash'] }), true);
+      assert.equal(isExecutionEvidenceSatisfied(requirement, { successfulToolResultCount: 0, toolNames: ['Bash'] }), false);
+      assert.equal(isExecutionEvidenceSatisfied(requirement, { successfulToolResultCount: 1, toolNames: ['Bash', 'Read'] }), false);
+      assert.match(buildExecutionRequirementPrompt(requirement), /without a project match/u);
+    }
+    for (const text of ['Unity MCP 连上了吗？', '是不是没开 Unity？帮我打开', '帮我截一张 Unity Game view']) {
+      assert.ok(classifyExecutionRequirement({ userText: text }).requiredToolFamilies.includes('unity-mcp'), text);
+    }
+  });
   it('classifies tool result quality from structured protocol fields instead of text phrases', () => {
     const protocolError = classifyToolResultQuality('plain diagnostic text', true);
     assert.equal(protocolError.ok, false);
@@ -55,6 +144,18 @@ describe('execution requirement classifier', () => {
       assert.equal(commandRequirement.kind, 'tool_required');
       assert.ok(commandRequirement.requiredToolFamilies.includes('shell'));
     });
+  });
+
+  it('routes named text file edits separately from advice, read-only requests and attachment delivery', () => {
+    const requirement = (userText: string) => classifyExecutionRequirement({ userText, workingDirectory: 'C:\\project' });
+    for (const text of ['先读取项目文件 note.txt，然后把旧值替换成新值。', '请在工作区 note.md 写入这行内容。', 'Replace the old title in README.md.']) {
+      assert.equal(requirement(text).kind, 'tool_required', text);
+      assert.ok(requirement(text).requiredToolFamilies.includes('text-edit'), text);
+    }
+    for (const text of ['请问怎么编辑 note.txt？', '请读取 note.txt，不要替换任何文字。', 'Do not edit README.md.',
+      '删除 README.md', '生成一个 README.md 文件作为附件并发给我。', '用 PowerShell 修改 note.txt。']) {
+      assert.equal(requirement(text).requiredToolFamilies.includes('text-edit'), false, text);
+    }
   });
 
   it('treats terse directory questions as agent tool tasks without gating descriptive mentions', () => {
@@ -117,6 +218,17 @@ describe('execution requirement classifier', () => {
       assert.ok(requirement.requiredToolFamilies.includes('unity-mcp'));
       assert.ok(requirement.requiredToolFamilies.includes('artifact'));
     });
+  });
+
+  it('requires a real image artifact for an explicit Prefab thumbnail, while keeping advice and negation out of routing', () => {
+    for (const userText of ['用 Unity 生成这个预制体的缩略图', '生成 Assets/Prefabs/Room.prefab 的预览图', 'Generate a PNG thumbnail for Assets/Prefabs/Room.prefab']) {
+      const requirement = classifyExecutionRequirement({ userText });
+      assert.equal(requirement.kind, 'artifact_required', userText);
+      assert.deepEqual(requirement.requiredToolFamilies, ['unity-mcp', 'artifact'], userText);
+    }
+    for (const userText of ['解释怎么生成 Unity 预制体的缩略图', '不要生成 Unity 预制体的缩略图', 'Please do not generate a Prefab thumbnail']) {
+      assert.equal(classifyExecutionRequirement({ userText }).kind, 'none', userText);
+    }
   });
 
   it('requires provider-accepted input evidence for read-only image analysis', () => {
@@ -184,6 +296,23 @@ describe('execution requirement classifier', () => {
     const prompt = buildExecutionRequirementPrompt(requirement);
     assert.match(prompt, /structured input evidence/i);
     assert.doesNotMatch(prompt, /call an appropriate real tool/i);
+  });
+
+  it('checks the actual attached file without converting a read-only question into workspace tooling', () => {
+    const file = { id: 'file-1', name: 'inventory.csv', type: 'text/csv', size: 5, data: 'YSxiCjE=' };
+    const common = { files: [file], workingDirectory: 'C:\\project' };
+    for (const userText of ['读取附件里的第一行', '这份表里一共有几条记录？']) {
+      const requirement = classifyExecutionRequirement({ ...common, userText });
+      assert.equal(requirement.kind, 'input_evidence_required', userText);
+      assert.deepEqual(requirement.requiredInputEvidenceKinds, ['file']);
+      assert.deepEqual(requirement.requiredInputEvidenceIds, [file.id]);
+    }
+    assert.equal(classifyExecutionRequirement({ ...common, userText: '根据附件生成并保存一份文档' }).kind, 'artifact_required');
+    withStrictToolRouting(() => {
+      for (const userText of ['分析附件，再读取工作目录里的配置文件', '分析这份表，然后读取 README.md']) {
+        assert.equal(classifyExecutionRequirement({ ...common, userText }).kind, 'local_read_required', userText);
+      }
+    });
   });
 
   it('treats an attached screenshot noun as read-only input evidence', () => {
@@ -483,6 +612,29 @@ describe('execution requirement classifier', () => {
     assert.ok(requirement.requiredToolFamilies.includes('unity-mcp'));
   });
 
+  it('keeps explicit file output out of text-only routing while excluding explanations and negations', () => {
+    const previous = process.env.CTI_STRICT_TOOL_ROUTING;
+    process.env.CTI_STRICT_TOOL_ROUTING = 'false';
+    try {
+      for (const userText of ['生成一个真实文本文件作为附件', '请新建 report.txt', '把结果保存为文件',
+        '先生成一份文本报告，再读取刚生成的报告生成一份明细，两个真实文件都作为附件发给我。',
+        '生成一份清单，作为附件发给我']) {
+        const requirement = classifyExecutionRequirement({ userText });
+        assert.equal(requirement.kind, 'artifact_required', userText);
+        assert.ok(requirement.requiredToolFamilies.includes('artifact'), userText);
+      }
+      for (const userText of ['如何生成文本文件', '说明生成文件的步骤', '不要生成文本文件，只解释内容',
+        '生成一份报告，直接写在聊天里，不要作为附件发给我',
+        '说明如何生成一份报告，作为附件发给我',
+        '不要生成一份新报告，把现有报告作为附件发给我']) {
+        assert.equal(classifyExecutionRequirement({ userText }).kind, 'none', userText);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.CTI_STRICT_TOOL_ROUTING;
+      else process.env.CTI_STRICT_TOOL_ROUTING = previous;
+    }
+  });
+
   it('does not treat an image noun without actual input as an artifact action', () => {
     const requirement = classifyExecutionRequirement({
       userText: '分析一下图片里的关键信息',
@@ -513,7 +665,7 @@ describe('execution requirement classifier', () => {
       assert.equal(
         isExecutionEvidenceSatisfied(requirement, {
           successfulToolResultCount: 1,
-          toolNames: ['JsonTool:mcp_call'],
+          toolNames: ['mcp__unityMCP__manage_camera'],
         }),
         true,
       );

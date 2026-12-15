@@ -345,11 +345,19 @@ export function inferIgnisFastIntent(
   return null;
 }
 
+export function matchDirectMcpToolCall(prompt: string): { target: string; toolName: string; rawArgs: string } | null {
+  const match = prompt.trim().match(/^(?:(?:请|帮我)\s*){0,2}调用\s+([^\r\n]{1,128}?)\s*mcp\s*工具\s+([A-Za-z0-9_:-]{1,128})\s*(?:参数|params?)\s*([\s\S]*)$/i);
+  return match ? { target: match[1].trim(), toolName: match[2], rawArgs: match[3] } : null;
+}
+
 export function inferMcpFastIntent(
   prompt: string,
   assessment = assessMcpInteraction(prompt),
 ): McpFastIntent | null {
   const text = prompt.trim();
+  // A tool argument can contain lifecycle vocabulary or names of other servers.
+  // It is data for the explicit call, never a start/stop/lookup instruction.
+  if (matchDirectMcpToolCall(text)) return 'tool_call';
   const mentionsMcp = MCP_SYSTEM_RULES.some((rule) => rule.pattern.test(text));
   if (!mentionsMcp) return null;
   if (assessment.interactionIntent === 'explain') return null;
@@ -357,9 +365,9 @@ export function inferMcpFastIntent(
   const directStatusPattern = /(状态|连接|在线|离线|健康|连通|可用|能用|启动了吗|运行了吗|帮助|工具列表|有哪些工具|tools\/list)/i;
   const simpleStatusPattern = /^(?:帮我|请)?\s*(?:看看|看下|看一眼|检查一下|检查)\s*(?:一下)?\s*(?:mcp|unity\s*mcp|blender\s*mcp|picture\s*mcp|prefab\s*mcp|ignis\s*mcp|unitymcp|blendermcp|picturemcp|prefabmcp|ignismcp)\s*(?:状态)?\s*$/i;
   if (assessment.interactionIntent === 'action') {
+    if (/(调用\s+.*?mcp\s*工具|tool call|tools\/call)/i.test(text)) return 'tool_call';
     if (/(启动|拉起|连接|重启)/i.test(text)) return 'start';
     if (/(停止|关闭)/i.test(text)) return 'stop';
-    if (/(调用\s+.*?mcp\s*工具|tool call|tools\/call)/i.test(text)) return 'tool_call';
   }
   if (/(工具列表|列出.*工具|有哪些工具|tools\/list)/i.test(text)) return 'list_tools';
   if (asksDomainWork && !directStatusPattern.test(text)) return null;

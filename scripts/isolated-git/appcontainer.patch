@@ -1,0 +1,122 @@
+diff --git a/setup.c b/setup.c
+index a8ac949..45ebcb9 100644
+--- a/setup.c
++++ b/setup.c
+@@ -2249,6 +2249,13 @@ const char *resolve_gitdir_gently(const char *suspect, int *return_error_code)
+ /* if any standard file descriptor is missing open it to /dev/null */
+ void sanitize_stdfds(void)
+ {
++#ifdef GIT_WINDOWS_NATIVE
++	/* STARTF_USESTDHANDLES may already supply three usable streams. */
++	if (GetFileType(GetStdHandle(STD_INPUT_HANDLE)) != FILE_TYPE_UNKNOWN &&
++		GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_UNKNOWN &&
++		GetFileType(GetStdHandle(STD_ERROR_HANDLE)) != FILE_TYPE_UNKNOWN)
++		return;
++#endif
+ 	int fd = xopen("/dev/null", O_RDWR);
+ 	while (fd < 2)
+ 		fd = xdup(fd);
+diff --git a/compat/mingw.c b/compat/mingw.c
+index 9c5a514..5e21f0e 100644
+--- a/compat/mingw.c
++++ b/compat/mingw.c
+@@ -284,8 +284,8 @@ int core_fscache;
+ 
+ int are_long_paths_enabled(void)
+ {
+-	/* default to `false` during initialization */
+-	static const int fallback = 0;
++	/* Projected repositories can be nested beneath a long path. */
++	static const int fallback = 1;
+ 
+ 	static int enabled = -1;
+ 
+@@ -297,7 +297,7 @@ int are_long_paths_enabled(void)
+ 		if (the_repository->config &&
+ 		    the_repository->config->hash_initialized &&
+ 		    repo_config_get_bool(the_repository, "core.longpaths", &enabled) < 0)
+-			enabled = 0;
++			enabled = fallback;
+ 	}
+ 
+ 	return enabled < 0 ? fallback : enabled;
+@@ -1741,7 +1741,7 @@ realpath_failed:
+ 
+ char *mingw_getcwd(char *pointer, int len)
+ {
+-	wchar_t cwd[MAX_PATH], wpointer[MAX_PATH];
++	wchar_t cwd[MAX_LONG_PATH], wpointer[MAX_LONG_PATH];
+ 	DWORD ret = GetCurrentDirectoryW(ARRAY_SIZE(cwd), cwd);
+ 	HANDLE hnd;
+ 
+@@ -1754,8 +1754,19 @@ char *mingw_getcwd(char *pointer, int len)
+ 			  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+ 	if (hnd != INVALID_HANDLE_VALUE) {
+ 		ret = GetFinalPathNameByHandleW(hnd, wpointer, ARRAY_SIZE(wpointer), 0);
+-		CloseHandle(hnd);
+-		if (!ret || ret >= ARRAY_SIZE(wpointer)) {
++		if (!ret && GetLastError() == ERROR_ACCESS_DENIED)
++			ret = GetFinalPathNameByHandleW(hnd, wpointer, ARRAY_SIZE(wpointer), FILE_NAME_OPENED);
++		if (!ret && GetLastError() == ERROR_ACCESS_DENIED) {
++			BY_HANDLE_FILE_INFORMATION info;
++			if (GetFileInformationByHandle(hnd, &info) &&
++				(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
++				!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
++				wcscpy(wpointer, cwd);
++				ret = wcslen(wpointer);
++			}
++		}
++		CloseHandle(hnd);
++		if (!ret || ret >= ARRAY_SIZE(wpointer)) {
+ 			ret = GetLongPathNameW(cwd, wpointer, ARRAY_SIZE(wpointer));
+ 			if (!ret || ret >= ARRAY_SIZE(wpointer)) {
+ 				errno = ret ? ENAMETOOLONG : err_win_to_posix(GetLastError());
+diff --git a/abspath.c b/abspath.c
+index 0c17e98..44d708e 100644
+--- a/abspath.c
++++ b/abspath.c
+@@ -96,8 +96,21 @@ static char *strbuf_realpath_1(struct strbuf *resolved, const char *path,
+ 	if (platform_strbuf_realpath(resolved, path))
+ 		return resolved->buf;
+ 
+-	strbuf_addstr(&remaining, path);
+-	get_root_part(resolved, &remaining);
++	strbuf_addstr(&remaining, path);
++#ifdef GIT_WINDOWS_NATIVE
++	if (is_absolute_path(path)) {
++		struct strbuf cwd = STRBUF_INIT;
++		if (!strbuf_getcwd(&cwd) && starts_with(remaining.buf, cwd.buf) &&
++			(remaining.len == cwd.len || is_dir_sep(remaining.buf[cwd.len]))) {
++			strbuf_swap(resolved, &cwd);
++			strbuf_remove(&remaining, 0, resolved->len);
++		} else {
++			get_root_part(resolved, &remaining);
++		}
++		strbuf_release(&cwd);
++	} else
++#endif
++		get_root_part(resolved, &remaining);
+ 
+ 	if (!resolved->len) {
+ 		/* relative path; can use CWD as the initial resolved path */
+diff --git a/path.c b/path.c
+index 08da7fb..7c119d2 100644
+--- a/path.c
++++ b/path.c
+@@ -835,6 +835,16 @@ static enum scld_error safe_create_leading_directories_1(struct repository *repo
+ 	char *next_component = path + offset_1st_component(path);
+ 	enum scld_error ret = SCLD_OK;
+ 
++#ifdef GIT_WINDOWS_NATIVE
++	if (is_absolute_path(path)) {
++		struct strbuf cwd = STRBUF_INIT;
++		if (!strbuf_getcwd(&cwd) && starts_with(path, cwd.buf) &&
++		    is_dir_sep(path[cwd.len]))
++			next_component = path + cwd.len + 1;
++		strbuf_release(&cwd);
++	}
++#endif
++
+ 	while (ret == SCLD_OK && next_component) {
+ 		struct stat st;
+ 		char *slash = next_component, slash_character;

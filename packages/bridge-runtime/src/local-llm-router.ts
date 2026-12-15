@@ -1,4 +1,5 @@
 import type { StreamChatParams } from 'claude-to-im/host';
+export { LIGHT_CONVERSATION_COORDINATOR_RESPONSE_SCHEMA, type LightConversationDecision } from './light-conversation-contract.js';
 
 import type { Config } from './config.js';
 import type { LocalRouterMode } from './local-llm-status.js';
@@ -111,6 +112,25 @@ export function getLocalRouterMode(config: Config): LocalRouterMode {
 
 export function shouldRunPreCodexLocalFastPath(mode: LocalRouterMode): boolean {
   return mode === 'local_only';
+}
+
+/** A standalone transformation of user-supplied text never needs a project,
+ * chat history, privileged actions or a cloud classifier. */
+export function localTextTask(params: StreamChatParams, config: Config): 'summarize' | 'explain' | undefined {
+  if (params.interactionMode !== 'agent' || params.executionRequirement?.kind !== 'none'
+    || params.files?.length || params.noEvidenceRetryAttempted || params.responseSchema
+    || params.prompt.length > 800 || !config.localLlmEnabled
+    || !(config.localAiModel || config.ollamaModel || config.localLlmModel)?.trim()) return;
+  try {
+    const target = new URL(config.localAiBaseUrl || config.ollamaBaseUrl || config.localLlmBaseUrl || '');
+    if (!['http:', 'https:'].includes(target.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname)
+      || target.username || target.password) return;
+  } catch { return; }
+  const prompt = params.prompt.trim();
+  if (HARD_EXCLUDE_PATTERNS.some(rule => rule.pattern.test(prompt)) || READABLE_CONTEXT_OBJECT_RE.test(prompt)
+    || /(?:https?:|@|\x60\x60\x60|上文|之前|刚才|继续|补充|同时|然后|执行|生成|创建|发送|导出|写入|删除|修改|密码|凭证|密钥|授权|token|secret|api.?key)/iu.test(prompt)) return;
+  const match = /^(?:请|帮我|请帮我)?(总结|概括|提炼|解释|翻译|分类)(?:一下)?(?:以下|下面|这段|这条)?(?:文字|内容|文本|短文|报错|错误)?\s*[：:]\s*(\S[\s\S]+)$/u.exec(prompt);
+  if (match) return /总结|概括|提炼/u.test(match[1]) ? 'summarize' : 'explain';
 }
 
 export function getRouterMaxInputChars(config: Config): number {

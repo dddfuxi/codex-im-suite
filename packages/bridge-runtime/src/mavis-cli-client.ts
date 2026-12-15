@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import type { Config } from './config.js';
+import { buildRuntimeProcessEnvironment } from './runtime-process.js';
 
 export interface MavisClientOptions {
   cliPath: string;             // default 'mavis'
@@ -258,6 +259,9 @@ function buildMavisSpawnSpec(
   if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(cliPath.trim())) {
     const shim = resolveSimpleWindowsCmdShim(cliPath, args);
     if (shim) return shim;
+    if (process.env.CTI_MANAGED_BOT === 'true' || process.env.CTI_BOT_PINNED_HARNESS === 'true') {
+      throw new Error('managed_bot_mavis_shim_unsupported');
+    }
     return {
       command: comSpec || 'cmd.exe',
       args: ['/d', '/s', '/c', cliPath, ...args],
@@ -334,7 +338,14 @@ function expandBatchShimToken(token: string, shimDir: string, env: Record<string
   const shimDirWithSep = shimDir.endsWith(path.sep) ? shimDir : `${shimDir}${path.sep}`;
   return token
     .replace(/%~dp0/gi, shimDirWithSep)
-    .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (_match, key: string) => env[key] ?? process.env[key] ?? '');
+    .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (_match, key: string) => env[key] ?? buildRuntimeProcessEnvironment()[key] ?? '');
+}
+
+function mavisProcessEnvironment(shim?: Record<string, string>): NodeJS.ProcessEnv {
+  const env = buildRuntimeProcessEnvironment();
+  for (const key of Object.keys(env)) if (/^cti_/i.test(key)) delete env[key];
+  if (shim?.ELECTRON_RUN_AS_NODE === '1') env.ELECTRON_RUN_AS_NODE = '1';
+  return env;
 }
 
 function buildMavisListSessionsArgs(agentName?: string): string[] {
@@ -380,7 +391,7 @@ async function runMavis(
       child = spawn(spawnSpec.command, spawnSpec.args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
-        env: spawnSpec.env ? { ...process.env, ...spawnSpec.env } : process.env,
+        env: mavisProcessEnvironment(spawnSpec.env),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -698,6 +709,7 @@ export const __internals = {
   extractFirstCompleteJson,
   sliceAndParse,
   buildMavisSpawnSpec,
+  mavisProcessEnvironment,
   buildMavisListSessionsArgs,
   buildMavisCreateSessionArgs,
   buildMavisCommunicationMessagesArgs,

@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 
 import type { SettingsProvider } from './host.js';
+import { resolvePreferredFeishuScopeRequirements } from './channels/feishu/permissions/scope-policy.js';
 
 type ScopeRequirement = string | string[];
 
@@ -299,12 +300,8 @@ function defaultFeishuCliProbe(cliPath: string): FeishuCliProbeResult {
 export function getFeishuRecommendedScopes(): string[] {
   const all = new Set<string>();
   for (const capability of CAPABILITIES) {
-    for (const requirement of capability.requiredScopes) {
-      if (Array.isArray(requirement)) {
-        for (const scope of requirement) all.add(scope);
-      } else {
-        all.add(requirement);
-      }
+    for (const scope of resolvePreferredFeishuScopeRequirements(capability.requiredScopes)) {
+      all.add(scope);
     }
   }
   return Array.from(all).sort();

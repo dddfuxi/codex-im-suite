@@ -1,12 +1,14 @@
 import type {
   OutboundMention,
   RunSummary,
+  StreamingCardTurnContext,
   ToolCallInfo,
 } from '../../../types.js';
 import {
   buildFinalCardJson,
   buildStreamingTypewriterContent,
   extractStreamingFinalResponse,
+  type FeishuCardPresentationOptions,
   formatElapsed,
   getStreamingCurrentStep,
 } from '../../../markdown/feishu.js';
@@ -41,6 +43,7 @@ export interface FeishuStreamingCardLifecycleOptions {
     footer: { status: string; elapsed: string },
     summary?: RunSummary,
     mentions?: OutboundMention[],
+    presentation?: FeishuCardPresentationOptions,
   ) => string;
   formatElapsed?: (elapsedMs: number) => string;
   onStreamingUpdate?: (state: FeishuStreamingCardState, sequence: number) => void;
@@ -77,6 +80,11 @@ export interface FinalizeFeishuStreamingCardInput {
   chatId: string;
   status: FeishuStreamingCardStatus;
   responseText: string;
+  sourceMessageId?: string;
+  sourceText?: string;
+  pendingOutcome?: StreamingCardTurnContext['pendingOutcome'];
+  noticeOnly?: boolean;
+  startedAt?: number;
   summary?: RunSummary;
   mentions?: OutboundMention[];
   hooks: FeishuStreamingCardFinalizationHooks;
@@ -181,16 +189,20 @@ export class FeishuStreamingCardLifecycle {
 
       const visibleText = this.extractFinalResponse(input.responseText);
       const finalText = await input.hooks.resolveFinalResponse(state, visibleText, input.responseText);
-      const elapsedMs = this.now() - state.startTime;
+      const startedAt = input.startedAt && input.startedAt <= state.startTime ? input.startedAt : state.startTime;
+      const elapsedMs = Math.max(0, this.now() - startedAt);
       const finalCardJson = this.renderFinalCard(
         finalText,
         state.toolCalls,
         {
-          status: STATUS_LABELS[input.status],
+          status: input.status === 'error' && input.pendingOutcome ? input.pendingOutcome : STATUS_LABELS[input.status],
           elapsed: this.formatElapsed(elapsedMs),
         },
         input.summary,
         input.mentions ?? [],
+        input.noticeOnly ? { preserveMessageContent: true }
+        : input.status === 'completed' && state.sourceMessageId && state.sourceMessageId === input.sourceMessageId
+          ? { sourceText: input.sourceText } : undefined,
       );
 
       state.sequence += 1;

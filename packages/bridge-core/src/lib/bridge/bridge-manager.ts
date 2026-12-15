@@ -8,6 +8,10 @@
  */
 
 import type { BridgeStatus, ChannelBinding, InboundLifecycleControl, InboundMessage, OutboundMessage, OutboundMention, StreamingPreviewState, ToolCallInfo, UploadedFileLink, VerifiedMediaAction } from './types.js';
+import { PLATFORM_LIMITS } from './types.js';
+import { describeProviderTerminalFailure, describeWorkspaceReviewAvailability } from './host.js';
+import { hasExplicitMemoryWriteIntent, isMemoryOnlyTurn, normalizeMemoryIntentForTurn } from './application/memory-intent-routing-policy.js';
+import { classifyStandaloneAdvice, standaloneAdviceIdentity } from './application/standalone-advice.js';
 import type {
   AnswerReviewInput,
   ConversationMemoryEvent,
@@ -35,11 +39,19 @@ import type { TurnEvidenceEnvelope, TurnEvidenceItem, TurnFocusDecision } from '
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { buildBridgeCommandHelpLines } from './application/command-help.js';
+import { cancelProjectActions, handleOwnerDevelopment, ownerProjectRequest, PROJECT_ACTION, projectCommand, resetProjectActions } from './application/owner-development.js';
+import { cancelPanelActions, handleOwnerPanel, ownerPanelCommand, PANEL_ACTION } from './application/owner-panel.js';
+import { canScheduleComputerInspection, isComputerInspectionCommand, runComputerInspection } from './application/computer-inspection.js';
+import { observeFeishuDesktopDispatch } from './application/feishu-desktop-dispatch.js';
+import { isFreshFeishuPrivateUserText, MCP_CREDENTIAL_MAINTENANCE_AUDIT_SUMMARY, parseMcpCredentialMaintenanceCommand, runMcpCredentialMaintenanceCommand } from './application/mcp-credential-maintenance-policy.js';
+import { isWorkspaceChangeCommandText, runWorkspaceChangeCommand } from './application/workspace-change-commands.js';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { parseProjectRegistryDocument, type RegisteredProject } from '@codex-im-suite/contracts';
+import type { RegisteredProject } from '@codex-im-suite/contracts';
 import { createAdapter, getRegisteredTypes } from './channel-adapter.js';
+import { cancelTurnAction, captureFeishuTurnAuthority, redeliverTurnAction } from './application/feishu-turn-actions.js';
 import type {
   AdapterAssistantIdentity,
   BaseChannelAdapter,
@@ -65,6 +77,7 @@ import {
 } from './application/reminders.js';
 import {
   extractBareFeishuAtTargets,
+  isCurrentFeishuSenderMentionRequest,
   extractExplicitFeishuMentionTargetsFromRequest,
   hasStructuredMentions,
   isFeishuPlaceholderMentionTarget,
@@ -93,6 +106,10 @@ import {
   type StickerAnnotationPayload,
 } from './application/stickers.js';
 import {
+  buildFeishuCloudDraftPrompt,
+  buildFeishuCloudReadAudit,
+  formatFeishuCloudDraft,
+  isPrivateCloudDocumentRequest,
   buildFeishuOAuthRequestAuditInput,
   buildFeishuDocumentMemoryAgentPrompt,
   buildFeishuDocumentRewritePrompt,
@@ -108,6 +125,7 @@ import {
   buildFeishuDocumentCreationPlan,
   buildFeishuDocumentFailureMessage,
   buildFeishuDocumentGuideMeta,
+  buildFeishuDocumentIndexFailureMessage,
   buildFeishuDocumentGuideSyncPlan,
   buildFeishuDocumentRecordInput,
   buildFeishuDocumentSuccessMessage,
@@ -145,13 +163,16 @@ import * as router from './channel-router.js';
 import * as engine from './conversation-engine.js';
 import * as broker from './permission-broker.js';
 import { deliver, deliverRendered } from './delivery-layer.js';
+import { dispatchReplyDelivery, inspectReplyAttachments, ReplyAttachmentInspectionError, waitForReplyOperation } from './application/reply-delivery.js';
 import { markdownToTelegramChunks } from './markdown/telegram.js';
 import { markdownToDiscordChunks } from './markdown/discord.js';
-import { formatVisibleToolName } from './markdown/feishu.js';
+import { formatCompactFeishuAnswer, formatVisibleToolName, isCompactFeishuQuestion } from './markdown/feishu.js';
 import {
   classifyExecutionRequirement,
+  hasAssistantExecutionClaim,
   isFeishuStickerMessageKind,
   isExecutionEvidenceSatisfied,
+  isUnityEditorStatusQuestion,
   type ExecutionRequirement,
 } from './execution-requirement.js';
 import {
@@ -161,6 +182,8 @@ import {
   isSystemAffectingReminderRequest,
 } from './agent-architecture.js';
 import { getBridgeContext } from './context.js';
+import { canUseGroupFeature, deniedGroupEntry, getGroupAccess, groupDenial } from './application/feishu-group-policy.js';
+import { classifyFeishuHostAddressRequest } from './channels/feishu/host-network-privacy.js';
 import { escapeHtml } from './adapters/telegram-utils.js';
 import {
   splitWorkspacePathList,
@@ -171,10 +194,7 @@ import {
   validateMode,
 } from './security/validators.js';
 import {
-  getFeishuDocumentGuideMetaPath,
-  getFeishuDocumentGuidePath,
-  recordFeishuDocumentMemory,
-  renderFeishuDocumentMemoryList,
+  readFeishuDocumentMemoryEvidence,
 } from './feishu-document-memory.js';
 import { buildFeishuCapabilityReport } from './feishu-capabilities.js';
 import { resolveStructuredTurnContext } from './turn-context-broker.js';
@@ -183,8 +203,11 @@ import {
   buildWorkspaceChatCatalog,
   parseWorkspaceChatCommand,
   resolveWorkspaceChatTarget,
+  workspaceBindingKey,
+  WorkspaceSelectionCards,
   type WorkspaceChatCatalogEntry,
 } from './workspace-chat-policy.js';
+import { inspectWorkspaceRoot, permitsBoundWorkspace, readWorkspaceRegistry } from './workspace-registry-access.js';
 
 const choicePromptRegistry = new ChoicePromptRegistry();
 import {
@@ -246,14 +269,6 @@ interface StreamConfig {
 interface ProgressPulseConfig {
   enabled: boolean;
   intervalMs: number;
-}
-
-interface UnityMcpHealthConfig {
-  endpoints: string[];
-  startCommand: string;
-  probeTimeoutMs: number;
-  startTimeoutMs: number;
-  retryCount: number;
 }
 
 function getReplyEndMarker(): string {
@@ -827,6 +842,10 @@ async function executeScheduledTaskActionFromReply(
     }
     if (extracted.action.taskAction.kind === 'controlled_tool' && !isOwnerMessage(msg)) {
       return { handled: true, text: buildOwnerRequiredMessage(msg) };
+    }
+    if (extracted.action.taskAction.kind === 'controlled_tool' && extracted.action.taskAction.toolName === 'computer.inspect'
+      && !canScheduleComputerInspection(msg)) {
+      return { handled: true, text: '未创建巡检计划。请由 Owner 在飞书私聊中明确说明巡检周期；单次检查请发 /inspect。' };
     }
     if (
       extracted.action.taskAction.kind === 'agent_turn'
@@ -1403,11 +1422,8 @@ interface MemoryIntentPreflight {
   blocker?: string;
 }
 
-const EXPLICIT_MEMORY_WRITE_REQUEST_RE = /(?:记住|记一下|记下来|记入|保存到?记忆|写入记忆|更新记忆|记录下来|以后(?:都|统一|默认)?按)/u;
-const NEGATED_MEMORY_WRITE_REQUEST_RE = /(?:不要|不用|不必|别|无需|无须|禁止).{0,12}(?:记住|记录|保存|写入记忆)/u;
-
 function isExplicitMemoryWriteRequestText(text: string): boolean {
-  return EXPLICIT_MEMORY_WRITE_REQUEST_RE.test(text) && !NEGATED_MEMORY_WRITE_REQUEST_RE.test(text);
+  return hasExplicitMemoryWriteIntent(text);
 }
 
 function resolveInboundMemoryActorKind(msg: InboundMessage): MemoryWriteClassification['actorKind'] {
@@ -1435,6 +1451,7 @@ async function prepareModelPlannedMemoryWrite(
   binding: ChannelBinding,
   text: string,
   rawText: string,
+  cancelled?: () => boolean,
 ): Promise<MemoryIntentPreflight | null> {
   const context = getBridgeContext();
   const { store } = context;
@@ -1464,6 +1481,7 @@ async function prepareModelPlannedMemoryWrite(
 
   // A classifier outage or an ambiguous result must never fall back to a
   // regex/structured-text write. The ordinary agent turn can ask the user.
+  decision = normalizeMemoryIntentForTurn(rawText, decision);
   if (!decision || decision.action === 'ignore') return null;
   if (decision.action === 'clarify') {
     return {
@@ -1501,6 +1519,7 @@ async function prepareModelPlannedMemoryWrite(
   const modelCandidates = decision.confidence >= 0.55
     ? usableMemoryCandidates(decision.candidates)
     : [];
+  if (cancelled?.()) return null;
   const memoryWrite = persistMemoryWrite({
     sessionId: binding.codepilotSessionId,
     channelType: binding.channelType,
@@ -2229,15 +2248,12 @@ function writeFinalEnvelopeStatus(status: FinalEnvelopeStatusRecord): void {
 }
 
 const CONCRETE_EXECUTION_REQUEST_RE = /(ignis|unity|blender|mcp|截图|图片|图像|关机|关闭电脑|shutdown|文件|文档|txt|\.txt|\.md|\.json|(?:看一眼|看一下|看看|查看|查一下|查询|列出|列一下|有哪些|有什么|读取|打开|搜索).{0,32}(本地|工作目录|目录|文件夹|文件|项目|仓库|路径|Game|Assets)|(?:生成|创建|新建|写入|保存|删除|移动|复制|上传|下载|导入|导出|安装|启动|停止|重启|运行|执行).{0,32}(文件|文档|图片|图像|截图|txt|项目|服务|bridge|mcp|命令|脚本|本机|电脑|工作区))/i;
-const POSITIVE_EXECUTION_CLAIM_RE = /(已|已经|成功|完成|生成|创建|新建|写入|保存|上传|下载|导入|导出|安装|启动|停止|重启|执行|正在执行|已提交).{0,48}(文件|文档|图片|图像|截图|命令|脚本|操作|任务|请求|shutdown|关机|本地|工作区|路径|生成|创建|写入|保存|执行|完成|成功)/i;
 const NEGATIVE_EXECUTION_RESULT_RE = /(未完成|失败|无法|不能|没有|未能|不可用|阻塞|报错|错误|找不到|不存在|未执行|已拦截)/i;
 
 function requiresExecutionEvidenceForReply(userText: string, answerText: string): boolean {
-  const combined = `${userText}\n${answerText}`;
   if (isMemoryRecallRequestText(userText)) return false;
   if (!CONCRETE_EXECUTION_REQUEST_RE.test(userText) && !isToolExecutionRequestText(userText)) return false;
-  if (NEGATIVE_EXECUTION_RESULT_RE.test(answerText)) return false;
-  return POSITIVE_EXECUTION_CLAIM_RE.test(combined);
+  return hasAssistantExecutionClaim(answerText);
 }
 
 function existingLocalFile(filePath: string): boolean {
@@ -2248,25 +2264,11 @@ function existingLocalFile(filePath: string): boolean {
   }
 }
 
-function formatPathList(paths: string[], limit = 4): string {
-  const listed = paths.slice(0, limit).map((item) => `- ${item}`);
-  if (paths.length > limit) listed.push(`- 另外 ${paths.length - limit} 个路径`);
-  return listed.join('\n');
-}
-
 function buildNoExecutionEvidenceReply(reason: string, evidence: ExecutionEvidence): string {
-  const details = [
-    `未完成：${reason}`,
-    '我已拦截这条可能的假完成回复，没有把它当成真实结果发送。',
-    `本轮工具证据：tool_use=${evidence.toolUseCount}，tool_result=${evidence.toolResultCount}，成功结果=${evidence.successfulToolResultCount}。`,
-  ];
-  if (evidence.toolNames.length > 0) {
-    details.push(`工具：${evidence.toolNames.slice(0, 6).join('、')}`);
+  if (evidence.successfulToolResultCount > 0) {
+    return '未完成：已有部分工具回执，但不足以确认这项任务完成。请在运行历程核对已执行的步骤。';
   }
-  if (evidence.failedToolErrors?.length) {
-    details.push(`失败原因：${evidence.failedToolErrors.slice(0, 3).join('；')}`);
-  }
-  return appendReplyEndMarker(details.join('\n'));
+  return `未完成：${reason}请在运行历程核对具体步骤。`;
 }
 
 function verifyPreparedReplyExecution(
@@ -2279,16 +2281,13 @@ function verifyPreparedReplyExecution(
     bridgeActionToolName?: string;
   },
 ): PreparedBridgeReplyPayload {
-  const missingImages = payload.images.filter((item) => !existingLocalFile(item));
-  const missingFiles = payload.files.filter((item) => !existingLocalFile(item));
-  if (missingImages.length > 0 || missingFiles.length > 0) {
-    const missing = [...missingImages, ...missingFiles];
+  if (payload.images.some((item) => !existingLocalFile(item)) || payload.files.some((item) => !existingLocalFile(item))) {
     return {
       ...payload,
-      text: buildNoExecutionEvidenceReply(`模型声称有本地产物，但这些路径不存在：\n${formatPathList(missing)}`, context.executionEvidence),
+      text: appendReplyEndMarker('未完成：有附件文件不存在，本批附件未发送。'),
       parseMode: 'plain',
-      images: payload.images.filter((item) => !missingImages.includes(item)),
-      files: payload.files.filter((item) => !missingFiles.includes(item)),
+      images: [],
+      files: [],
     };
   }
 
@@ -2296,12 +2295,17 @@ function verifyPreparedReplyExecution(
     context.executionEvidence.requiredEvidenceKind
     && context.executionEvidence.requiredEvidenceKind !== 'none'
     && context.executionEvidence.evidenceSatisfied === false
-    && !NEGATIVE_EXECUTION_RESULT_RE.test(payload.text)
   ) {
+    const alreadyExplainsFailure = NEGATIVE_EXECUTION_RESULT_RE.test(payload.text) && !hasAssistantExecutionClaim(payload.text);
+    const failureText = isExplicitUnfinishedReplyText(payload.text) ? payload.text : `未完成：${payload.text}`;
+    const missingOutput = context.executionEvidence.successfulToolResultCount > 0
+      && context.executionRequirement.kind === 'artifact_required' && !payload.files.length && !payload.images.length;
     return {
       ...payload,
-      text: buildNoExecutionEvidenceReply('模型回答了需要本地工具证据的任务，但本轮没有检测到真实工具执行成功记录。', context.executionEvidence),
-      parseMode: 'plain',
+      text: alreadyExplainsFailure ? failureText
+        : missingOutput ? '未完成：没有收到可发送的图片或文件。已有工具回执，请先在运行历程核对产物。'
+        : buildNoExecutionEvidenceReply('本轮没有检测到真实工具执行成功记录。', context.executionEvidence),
+      parseMode: alreadyExplainsFailure ? payload.parseMode : 'plain',
       images: [],
       files: [],
     };
@@ -2960,9 +2964,10 @@ async function enforceArtifactEncodingBeforeDelivery(
 ): Promise<PreparedBridgeReplyPayload> {
   const { artifactEncoding } = getBridgeContext();
   const attachments = Array.from(new Set([...payload.images, ...payload.files])).filter(existingLocalFile);
-  if (!artifactEncoding || attachments.length === 0) return payload;
+  if (attachments.length === 0) return payload;
 
   try {
+    if (!artifactEncoding) throw new Error('artifact_encoding_inspector_unavailable');
     const result = await artifactEncoding.inspectFiles({ files: attachments });
     if (result.ok && result.issues.length === 0) return payload;
     const details = result.issues.slice(0, 6).map(formatArtifactEncodingIssue);
@@ -2996,9 +3001,16 @@ async function prepareBridgeReplyPayload(
   workingDirectory: string,
   additionalDirectories: string[] = [],
   sourcePrompt = '',
+  deferArtifactInspection = false,
 ): Promise<PreparedBridgeReplyPayload> {
   const candidate = prepareDeliveryCandidate(text, workingDirectory, additionalDirectories);
-  const encodingSafePayload = await enforceArtifactEncodingBeforeDelivery(candidate.payload);
+  // Discover implicit images before encoding and execution checks. A structured envelope
+  // owns its explicit attachment list and must not acquire files from its raw protocol text.
+  if (!candidate.status.parsed) {
+    candidate.payload.images = extractLocalImagePaths(candidate.payload.text, workingDirectory, additionalDirectories);
+  }
+  // Journaled delivery admits paths and hashes in Runtime before any inspector reads bytes.
+  const encodingSafePayload = deferArtifactInspection ? candidate.payload : await enforceArtifactEncodingBeforeDelivery(candidate.payload);
   writeFinalEnvelopeStatus({
     ...candidate.status,
     updatedAt: new Date().toISOString(),
@@ -3020,12 +3032,6 @@ const PROGRESS_PULSE_DEFAULTS: ProgressPulseConfig = {
   enabled: false,
   intervalMs: 60000,
 };
-
-const UNITY_MCP_DEFAULT_ENDPOINTS = [
-  'http://127.0.0.1:8081/mcp',
-  'http://127.0.0.1:8080/mcp',
-  'http://127.0.0.1:8080',
-];
 
 function getStreamConfig(channelType = 'telegram'): StreamConfig {
   const { store } = getBridgeContext();
@@ -3050,137 +3056,6 @@ function getProgressPulseConfig(): ProgressPulseConfig {
     : PROGRESS_PULSE_DEFAULTS.intervalMs;
 
   return { enabled, intervalMs };
-}
-
-function parseEndpointList(raw: string | null | undefined): string[] {
-  if (!raw) return [...UNITY_MCP_DEFAULT_ENDPOINTS];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const token of raw.split(/[,\n;|]/)) {
-    const value = token.trim();
-    if (!value) continue;
-    if (!/^https?:\/\//i.test(value)) continue;
-    const key = value.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(value);
-  }
-  return out.length > 0 ? out : [...UNITY_MCP_DEFAULT_ENDPOINTS];
-}
-
-function getUnityMcpHealthConfig(): UnityMcpHealthConfig {
-  const { store } = getBridgeContext();
-  const endpointRaw = store.getSetting('bridge_unity_mcp_endpoint_list') || process.env.CTI_UNITY_MCP_ENDPOINTS || '';
-  const startCommand = (store.getSetting('bridge_unity_mcp_start_command') || process.env.CTI_UNITY_MCP_START_COMMAND || '').trim();
-  const probeTimeoutCandidate = parseInt(store.getSetting('bridge_unity_mcp_probe_timeout_ms') || '', 10);
-  const startTimeoutCandidate = parseInt(store.getSetting('bridge_unity_mcp_start_timeout_ms') || '', 10);
-  const retryCountCandidate = parseInt(store.getSetting('bridge_unity_mcp_retry_count') || '', 10);
-  return {
-    endpoints: parseEndpointList(endpointRaw),
-    startCommand,
-    probeTimeoutMs: Number.isFinite(probeTimeoutCandidate) && probeTimeoutCandidate >= 800 ? probeTimeoutCandidate : 2500,
-    startTimeoutMs: Number.isFinite(startTimeoutCandidate) && startTimeoutCandidate >= 5000 ? startTimeoutCandidate : 40000,
-    retryCount: Number.isFinite(retryCountCandidate) && retryCountCandidate >= 1 ? Math.min(retryCountCandidate, 6) : 3,
-  };
-}
-
-async function probeUnityMcpEndpoint(endpoint: string, timeoutMs: number): Promise<{ ok: boolean; detail: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(endpoint, {
-      method: 'GET',
-      signal: controller.signal,
-    });
-    return { ok: true, detail: `${endpoint} -> HTTP ${response.status}` };
-  } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : String(err);
-    return { ok: false, detail: `${endpoint} -> ${errorMessage}` };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function executeUnityMcpStartCommand(
-  command: string,
-  workingDirectory: string,
-  timeoutMs: number,
-): Promise<{ ok: boolean; detail: string }> {
-  const { store } = getBridgeContext();
-  const cwd = workingDirectory && fs.existsSync(workingDirectory) ? workingDirectory : process.cwd();
-  const runEnv = {
-    ...process.env,
-    CTI_DEFAULT_WORKDIR: store.getSetting('bridge_default_work_dir') || process.env.CTI_DEFAULT_WORKDIR || cwd,
-    CTI_UNITY_PROJECT_PATH: store.getSetting('bridge_unity_project_path') || process.env.CTI_UNITY_PROJECT_PATH || '',
-  };
-  try {
-    const run = process.platform === 'win32'
-      ? await execFileAsync('powershell.exe', ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
-        cwd,
-        env: runEnv,
-        windowsHide: true,
-        timeout: timeoutMs,
-        maxBuffer: 1024 * 1024 * 4,
-      })
-      : await execFileAsync('sh', ['-lc', command], {
-        cwd,
-        env: runEnv,
-        timeout: timeoutMs,
-        maxBuffer: 1024 * 1024 * 4,
-      });
-    const output = [run.stdout?.trim(), run.stderr?.trim()].filter(Boolean).join('\n');
-    const shortOutput = output.length > 400 ? `${output.slice(0, 397)}...` : output;
-    return { ok: true, detail: shortOutput ? `start command ok: ${shortOutput}` : 'start command ok' };
-  } catch (error) {
-    const err = error as { stdout?: string; stderr?: string; message?: string };
-    const output = [err.stdout?.trim(), err.stderr?.trim(), err.message?.trim()].filter(Boolean).join('\n');
-    const shortOutput = output.length > 400 ? `${output.slice(0, 397)}...` : output;
-    return { ok: false, detail: shortOutput || 'start command failed' };
-  }
-}
-
-async function ensureUnityMcpReady(workingDirectory: string): Promise<{ ok: boolean; summary: string }> {
-  const config = getUnityMcpHealthConfig();
-  const lines: string[] = [];
-  const retryEndpoints = [...config.endpoints];
-
-  for (const endpoint of config.endpoints) {
-    const probe = await probeUnityMcpEndpoint(endpoint, config.probeTimeoutMs);
-    lines.push(`probe: ${probe.detail}`);
-    if (probe.ok) {
-      return { ok: true, summary: lines.join('\n') };
-    }
-  }
-
-  if (!config.startCommand) {
-    lines.push('start: skipped (bridge_unity_mcp_start_command 未配置)');
-    return { ok: false, summary: lines.join('\n') };
-  }
-
-  const startResult = await executeUnityMcpStartCommand(config.startCommand, workingDirectory, config.startTimeoutMs);
-  lines.push(`start: ${startResult.detail}`);
-  const discoveredFromStart = Array.from(startResult.detail.matchAll(/https?:\/\/[^\s)]+/ig)).map((match) => match[0]);
-  for (const endpoint of discoveredFromStart) {
-    if (!retryEndpoints.some((item) => item.toLowerCase() === endpoint.toLowerCase())) {
-      retryEndpoints.push(endpoint);
-    }
-  }
-  if (startResult.ok && /mcp_ready/i.test(startResult.detail)) {
-    return { ok: true, summary: lines.join('\n') };
-  }
-
-  for (let attempt = 1; attempt <= config.retryCount; attempt++) {
-    await new Promise((resolve) => setTimeout(resolve, 1600));
-    for (const endpoint of retryEndpoints) {
-      const probe = await probeUnityMcpEndpoint(endpoint, config.probeTimeoutMs);
-      lines.push(`retry#${attempt}: ${probe.detail}`);
-      if (probe.ok) {
-        return { ok: true, summary: lines.join('\n') };
-      }
-    }
-  }
-
-  return { ok: false, summary: lines.join('\n') };
 }
 
 /**
@@ -3233,6 +3108,27 @@ import type { ChannelAddress, SendResult } from './types.js';
  * Telegram: Markdown → HTML chunks via deliverRendered.
  * Other channels: plain text via deliver (no HTML).
  */
+async function sendJournaledLocalFile(
+  adapter: BaseChannelAdapter, address: ChannelAddress, file: string, index: number,
+  replyToMessageId: string | undefined, sessionId: string | undefined, journal: import('./host.js').ReplyDeliveryJournal,
+): Promise<SendResult> {
+  const sent = await adapter.sendLocalFile(address.chatId, file, replyToMessageId);
+  if (sent.ok || !needsArtifactLinkDelivery(adapter, file, sent.error || '')) return sent;
+  const upload = async () => {
+    const access = getGroupAccess(address);
+    if (!access.attachments || !access.documents) throw new Error('group_denied_upload');
+    if (getArtifactDeliveryConfig().mode === 'feishu_docx' && adapter.channelType === 'feishu') {
+      const link = await adapter.uploadLocalFileForLink(file);
+      if (!link) throw new Error('artifact_link_missing');
+      return formatPlatformFileLinkNotice(link, file);
+    }
+    return formatArtifactLinkNotice(uploadLocalArtifact(file));
+  };
+  // A confirmed upload is restored from its receipt, never uploaded again after a failed notice.
+  const notice = journal.guardEffect ? await journal.guardEffect(`artifact:upload:${index}`, upload) : await upload();
+  return deliver(adapter, { address, text: appendReplyEndMarker(notice), parseMode: 'plain', replyToMessageId }, { sessionId });
+}
+
 async function deliverResponse(
   adapter: BaseChannelAdapter,
   address: ChannelAddress,
@@ -3244,6 +3140,7 @@ async function deliverResponse(
   mentions?: OutboundMention[],
   feishuCardJson?: string,
   verifiedMediaAction?: VerifiedMediaAction,
+  feishuRun?: OutboundMessage['feishuRun'],
 ): Promise<SendResult> {
   const prepared = alreadyPrepared
     ? {
@@ -3284,11 +3181,12 @@ async function deliverResponse(
     return deliver(adapter, {
       address,
       text: finalText,
-      parseMode: prepared.parseMode === 'plain' ? 'Markdown' : prepared.parseMode,
+      parseMode: prepared.parseMode === 'plain' && !alreadyPrepared ? 'Markdown' : prepared.parseMode,
       replyToMessageId,
       mentions: prepared.mentions,
       feishuCardJson,
       verifiedMediaAction,
+      feishuRun,
     }, { sessionId });
   }
   // Generic fallback: deliver as plain text (deliver() handles chunking internally)
@@ -3449,6 +3347,17 @@ function extractLocalImagePaths(text: string, workingDirectory: string, addition
         if (fs.existsSync(resolved)) return resolved;
       }
       return path.join(workingDirectory, candidate);
+    })
+    .filter((candidate) => {
+      try {
+        const actual = fs.realpathSync(candidate);
+        return searchDirectories.some((directory) => {
+          try {
+            const relative = path.relative(fs.realpathSync(directory), actual);
+            return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+          } catch { return false; }
+        });
+      } catch { return false; }
     });
 }
 
@@ -3468,64 +3377,69 @@ interface WorkspaceCatalogEntry {
   kind: 'root' | 'project';
 }
 
-function getRegisteredWorkspaceProjects(): RegisteredProject[] {
-  const { store } = getBridgeContext();
-  const rawRegistry = store.getSetting('bridge_project_registry_json');
-  if (!rawRegistry) return [];
-  try {
-    return parseProjectRegistryDocument(JSON.parse(rawRegistry));
-  } catch (error) {
-    console.warn('[bridge-manager] Invalid registered project catalog:', error instanceof Error ? error.message : error);
-    return [];
-  }
-}
+const workspaceCards = new WeakMap<BaseChannelAdapter, WorkspaceSelectionCards>();
+const workspaceRepairHint = '请在中控 → 设置 → 路径 → 管理项目目录与权限核对登记；也可发送“切换工作区”选择其他可用项目。';
 
 function getWorkspaceChatCatalog(currentWorkingDirectory?: string): WorkspaceChatCatalogEntry[] {
-  return buildWorkspaceChatCatalog(getRegisteredWorkspaceProjects(), currentWorkingDirectory);
+  return buildWorkspaceChatCatalog(readWorkspaceRegistry(getBridgeContext().store), currentWorkingDirectory);
 }
 
-function renderRegisteredWorkspaceSummaryLines(currentWorkingDirectory?: string): string[] {
-  const catalog = getWorkspaceChatCatalog(currentWorkingDirectory);
-  const lines = ['当前可用工作区：', ''];
-  if (catalog.length === 0) {
-    lines.push('没有可用的已注册工作区。请先在控制面板“项目注册根”中添加并保存。');
-    return lines;
-  }
-
-  for (const entry of catalog) {
-    const { project } = entry;
-    const current = entry.current ? ' ← 当前' : '';
-    const access = project.accessMode === 'read_write' ? '读写' : '只读';
-    lines.push(`${entry.index}. ${project.displayName} [${project.id}]（${access}）${current}`);
-    lines.push(`   ${project.workspaceRoot}`);
-  }
-  lines.push('');
-  lines.push('切换方式：发送“切换工作区到 <编号 / 项目 ID / 名称>”。切换会创建新的项目会话，避免旧项目上下文串入。');
-  return lines;
+function workspaceAccessLabel(project: RegisteredProject): string {
+  return project.accessMode === 'read_write' ? '读写' : '只读';
 }
 
-function buildWorkspaceSelectionCard(catalog: readonly WorkspaceChatCatalogEntry[]): string {
-  const current = catalog.find((entry) => entry.current);
-  const maxButtons = 20;
-  const visible = catalog.slice(0, maxButtons);
-  return buildFeishuChoiceCard({
+async function presentWorkspaceSelection(
+  adapter: BaseChannelAdapter, msg: InboundMessage, binding: ChannelBinding,
+  catalog: readonly WorkspaceChatCatalogEntry[], detail?: string,
+): Promise<void> {
+  const rows = catalog.map(entry => ({ ...entry, availability: inspectWorkspaceRoot(entry.project.workspaceRoot) }));
+  const current = rows.find(row => row.current);
+  const unavailable = rows.filter(row => row.availability !== 'available');
+  const available = rows.filter(row => row.availability === 'available');
+  const visible = available.slice(0, 20);
+  const label = (entry: WorkspaceChatCatalogEntry) =>
+    (entry.current ? '当前 · ' : '') + entry.index + '. ' + entry.project.displayName + ' [' + entry.project.id
+      + ']（' + workspaceAccessLabel(entry.project) + '）';
+  const hint = '切换方式：发送“切换工作区到 <编号 / 项目 ID / 名称 / 注册路径>”。切换后会创建新会话。';
+  const unavailableLabel = (row: typeof rows[number]) => row.availability === 'restricted' ? '路径受限' : '路径失效或不可访问';
+  const lines = [detail, rows.length ? '已注册工作区：' : '没有已启用的注册工作区。',
+    ...rows.map(row => label(row) + (row.availability === 'available' ? '' : ' · ' + unavailableLabel(row))
+      + '\n   ' + row.project.workspaceRoot),
+    available.length ? hint : '', unavailable.length || !rows.length ? workspaceRepairHint : ''];
+  const text = lines.filter(Boolean).join('\n');
+  const reply = { address: msg.address, parseMode: 'plain' as const, replyToMessageId: msg.messageId };
+  if (adapter.channelType !== 'feishu' || !visible.length) {
+    await deliver(adapter, { ...reply, text });
+    return;
+  }
+  const bindingKey = workspaceBindingKey(binding);
+  const card = buildFeishuChoiceCard({
     title: '选择工作目录',
-    prompt: current
-      ? `当前工作目录：**${current.project.displayName}** \`${current.project.id}\`\n请选择要切换的目录。切换后会创建新的项目会话。`
-      : '当前绑定未命中启用的注册项目。请选择要切换的工作目录；切换后会创建新的项目会话。',
-    options: visible.map((entry) => {
-      const access = entry.project.accessMode === 'read_write' ? '读写' : '只读';
-      return {
-        label: `${entry.current ? '当前 · ' : ''}${entry.index}. ${entry.project.displayName}（${access}）`,
-        description: entry.project.workspaceRoot,
-        callbackData: `workspace:switch:${entry.project.id}`,
-        type: entry.current ? 'default' as const : 'primary' as const,
-      };
-    }),
-    footer: catalog.length > maxButtons
-      ? `还有 ${catalog.length - maxButtons} 个工作区未显示按钮，可发送“切换工作区到 <项目 ID / 名称>”。`
-      : undefined,
+    prompt: [detail, current ? '当前工作目录：' + label(current) : '当前绑定未命中启用的注册项目。',
+      '请选择工作区。切换后会创建新会话。'].filter(Boolean).join('\n'),
+    options: visible.map(entry => ({
+      label: label(entry), description: entry.project.workspaceRoot,
+      callbackData: 'workspace:switch:' + entry.project.id, type: entry.current ? 'default' : 'primary',
+    })),
+    footer: [
+      ...unavailable.slice(0, 8).map(row => label(row) + ' · ' + unavailableLabel(row)),
+      unavailable.length > 8 ? '另有 ' + (unavailable.length - 8) + ' 个工作区不可用。' : '',
+      unavailable.length ? workspaceRepairHint : '',
+      available.length > visible.length ? '另有 ' + (available.length - visible.length) + ' 个可用工作区。' : '',
+      hint,
+    ].filter(Boolean).join('\n'),
   });
+  // Avoid sending the same card once per text chunk for a large registry. Only
+  // the interactive receipt, never a plain fallback, can authorize a click.
+  const result = await deliver(adapter, { ...reply, text: text.length <= PLATFORM_LIMITS.feishu ? text : hint,
+    feishuCardJson: card, feishuRequireInteractive: true }, { auditSummary: '工作区选择卡' });
+  if (!result.ok || !result.messageId) {
+    await deliver(adapter, { ...reply, text });
+    return;
+  }
+  const cards = workspaceCards.get(adapter) ?? new WorkspaceSelectionCards();
+  workspaceCards.set(adapter, cards);
+  cards.remember(msg.address, bindingKey, result.messageId, visible.map(entry => entry.project));
 }
 
 function stripConfiguredReplyEndMarker(text: string): string {
@@ -3595,107 +3509,108 @@ function attachAgentChoicePresentation(input: {
   };
 }
 
-function parseWorkspaceCallback(callbackData: string): { action: 'switch'; projectId: string } | null {
-  const match = /^workspace:switch:([a-z0-9][a-z0-9._-]{0,63})$/u.exec(callbackData.trim());
-  return match ? { action: 'switch', projectId: match[1] } : null;
-}
-
 async function handleWorkspaceChatCommand(
   adapter: BaseChannelAdapter,
   msg: InboundMessage,
   command: NonNullable<ReturnType<typeof parseWorkspaceChatCommand>>,
+  forceNew = false,
 ): Promise<void> {
-  const replyToMessageId = msg.callbackMessageId || msg.messageId;
-  if (!isOwnerMessage(msg)) {
-    await deliver(adapter, {
-      address: msg.address,
-      text: buildOwnerRequiredMessage(msg),
-      parseMode: 'plain',
-      replyToMessageId,
-    });
-    return;
+  const { store } = getBridgeContext();
+  const { address } = msg;
+  const reply = async (text: string) => {
+    await deliver(adapter, { address, text, parseMode: 'plain', replyToMessageId: msg.callbackMessageId || msg.messageId });
+  };
+  const authorized = () => adapter.channelType === address.channelType && !!address.userId
+    && isOwnerMessage(msg) && adapter.isAuthorized(address.userId, address.chatId) && canUseGroupFeature(address, 'tools');
+  if (!authorized()) return reply(buildOwnerRequiredMessage(msg));
+  const expired = '未切换：选择卡已失效或项目不可用。' + workspaceRepairHint;
+  const fromCard = !!msg.callbackData;
+  const original = store.getChannelBinding(address.channelType, address.chatId);
+  const currentBinding = fromCard || (original && router.hasCurrentBindingSession(original)) ? original : router.resolve(address);
+  if (!currentBinding?.active || currentBinding.chatId !== address.chatId || currentBinding.channelType !== address.channelType
+    || (fromCard && (!msg.callbackMessageId || adapter.channelType !== 'feishu'
+      || (address.chatType && address.chatType !== currentBinding.chatType) || !router.hasCurrentBindingSession(currentBinding)))) {
+    return reply(expired);
+  }
+  const groupAllowed = () => {
+    if (adapter.channelType !== 'feishu' || (address.chatType || currentBinding.chatType) === 'p2p') return true;
+    const policy = store.getSetting('bridge_feishu_group_policy') || 'open';
+    return policy === 'open' || (policy === 'allowlist' && (store.getSetting('bridge_feishu_group_allow_from') || '')
+      .split(',').some(id => id.trim() === address.chatId));
+  };
+  if (!groupAllowed()) return reply('未切换：当前群聊不允许此操作。');
+  const bindingKey = workspaceBindingKey(currentBinding);
+  let catalog: WorkspaceChatCatalogEntry[];
+  try {
+    catalog = getWorkspaceChatCatalog(currentBinding.workingDirectory);
+  } catch {
+    return reply('未切换：项目注册表无效或包含受限路径。' + workspaceRepairHint);
+  }
+  if (command.kind === 'list') return presentWorkspaceSelection(adapter, msg, currentBinding, catalog);
+  let entry: WorkspaceChatCatalogEntry;
+  if (fromCard) {
+    // Callback IDs are never looked up as names, list positions or substrings.
+    const selected = catalog.find(row => row.project.id === command.target);
+    const granted = workspaceCards.get(adapter)?.consume(address, currentBinding, msg.callbackMessageId!, command.target, selected?.project);
+    if (!selected || !granted) {
+      return reply(expired);
+    }
+    entry = selected;
+  } else {
+    const resolution = resolveWorkspaceChatTarget(catalog, command.target);
+    if (resolution.kind !== 'resolved') {
+      const detail = resolution.kind === 'ambiguous' ? '目标匹配多个工作区，请使用唯一项目 ID 或注册路径。'
+        : '未找到对应的已启用工作区，请核对项目 ID、名称或注册路径。';
+      return presentWorkspaceSelection(adapter, msg, currentBinding, catalog, detail);
+    }
+    entry = resolution.entry;
   }
 
-  const currentBinding = router.resolve(msg.address);
-  if (command.kind === 'list') {
-    const catalog = getWorkspaceChatCatalog(currentBinding.workingDirectory);
-    const text = renderRegisteredWorkspaceSummaryLines(currentBinding.workingDirectory).join('\n');
-    await deliver(adapter, {
-      address: msg.address,
-      text,
-      parseMode: 'plain',
-      replyToMessageId,
-      ...(adapter.channelType === 'feishu' && catalog.length > 0
-        ? { feishuCardJson: buildWorkspaceSelectionCard(catalog) }
-        : {}),
-    });
-    return;
+  const target = entry.project;
+  const unavailable = '未切换：工作区“' + target.displayName + '”的注册路径已失效、受限或不可访问。' + workspaceRepairHint;
+  if (inspectWorkspaceRoot(target.workspaceRoot) !== 'available') return reply(unavailable);
+  const access = '访问模式：' + workspaceAccessLabel(target) + '。';
+  if (entry.current && !forceNew) {
+    return reply('当前已经绑定工作区“' + target.displayName + '” [' + target.id + ']。\n' + access);
   }
 
-  const catalog = getWorkspaceChatCatalog(currentBinding.workingDirectory);
-  const resolution = resolveWorkspaceChatTarget(catalog, command.target);
-  if (resolution.kind !== 'resolved') {
-    const detail = resolution.kind === 'ambiguous'
-      ? `目标“${command.target}”匹配多个工作区：${resolution.entries.map((entry) => `${entry.project.displayName} [${entry.project.id}]`).join('、')}。请改用项目 ID。`
-      : `未找到工作区“${command.target}”。`;
-    await deliver(adapter, {
-      address: msg.address,
-      text: [detail, '', ...renderRegisteredWorkspaceSummaryLines(currentBinding.workingDirectory)].join('\n'),
-      parseMode: 'plain',
-      replyToMessageId,
-      ...(adapter.channelType === 'feishu' && catalog.length > 0
-        ? { feishuCardJson: buildWorkspaceSelectionCard(catalog) }
-        : {}),
-    });
-    return;
+  const activeTasks = getState().activeTasks;
+  const oldId = currentBinding.codepilotSessionId;
+  const active = activeTasks.get(oldId);
+  if (active) {
+    if (active.chatId !== address.chatId || active.channelType !== address.channelType
+      || !canUseGroupFeature(address, 'cancel')) return reply('未切换：当前工作区有活动任务，请在结束后重试。');
+    await interruptActiveBridgeTask(oldId, '已中断：Owner 正在切换当前聊天的工作区。');
+    if (activeTasks.get(oldId) === active) activeTasks.delete(oldId);
+    const binding = store.getChannelBinding(address.channelType, address.chatId);
+    if (activeTasks.has(oldId) || !binding?.active || workspaceBindingKey(binding) !== bindingKey || !authorized() || !groupAllowed()) {
+      return reply('未切换：会话、活动任务或权限已变化，请重新选择工作区。');
+    }
+    try {
+      const fresh = readWorkspaceRegistry(store).find(project => project.id === target.id);
+      if (JSON.stringify(fresh) !== JSON.stringify(target) || inspectWorkspaceRoot(target.workspaceRoot) !== 'available') {
+        return reply(unavailable);
+      }
+    } catch { return reply(unavailable); }
   }
 
-  const target = resolution.entry.project;
-  if (!fs.existsSync(target.workspaceRoot) || !fs.statSync(target.workspaceRoot).isDirectory()) {
-    await deliver(adapter, {
-      address: msg.address,
-      text: `未完成：工作区“${target.displayName}”的注册路径当前不可访问：${target.workspaceRoot}`,
-      parseMode: 'plain',
-      replyToMessageId,
-    });
-    return;
+  // Native callbacks omit chatType. Preserve the verified original binding instead of
+  // losing its group/private boundary on the next message.
+  const next = router.createBinding({ ...address, chatType: address.chatType || currentBinding.chatType,
+    displayName: address.displayName || currentBinding.displayName }, target.workspaceRoot);
+  const saved = store.getChannelBinding(address.channelType, address.chatId);
+  if (!saved?.active || saved.codepilotSessionId !== next.codepilotSessionId || saved.codepilotSessionId === oldId
+    || saved.sdkSessionId || saved.workingDirectory !== target.workspaceRoot
+    || store.getSession(saved.codepilotSessionId)?.working_directory !== target.workspaceRoot) {
+    return reply('未能核验新会话，' + workspaceRepairHint);
   }
-  if (resolution.entry.current) {
-    await deliver(adapter, {
-      address: msg.address,
-      text: `当前已经绑定工作区“${target.displayName}” [${target.id}]：${target.workspaceRoot}`,
-      parseMode: 'plain',
-      replyToMessageId,
-    });
-    return;
+  if (saved.channelType === 'feishu' && saved.chatType === 'p2p' && address.userId && (fromCard || isFreshFeishuPrivateUserText(msg))) {
+    store.recordPrivateSessionOrigin?.(saved.id, saved.codepilotSessionId, saved.chatId, address.userId);
   }
-
-  const activeTask = getState().activeTasks.get(currentBinding.codepilotSessionId);
-  if (activeTask) {
-    await interruptActiveBridgeTask(currentBinding.codepilotSessionId, '已中断：Owner 正在切换当前聊天的工作区。');
-    getState().activeTasks.delete(currentBinding.codepilotSessionId);
-  }
-
-  // 工作区切换使用新会话，避免旧项目历史、SDK session 和工具状态污染新项目。
-  const newBinding = router.createBinding(msg.address, target.workspaceRoot);
-  getBridgeContext().store.insertAuditLog({
-    channelType: msg.address.channelType,
-    chatId: msg.address.chatId,
-    direction: 'inbound',
-    messageId: msg.messageId,
-    summary: `Owner 切换工作区：${currentBinding.workingDirectory || '(未绑定)'} -> ${target.workspaceRoot}`,
-  });
-  await deliver(adapter, {
-    address: msg.address,
-    text: [
-      `已切换到工作区“${target.displayName}” [${target.id}]。`,
-      `路径：${target.workspaceRoot}`,
-      `新会话：${newBinding.codepilotSessionId.slice(0, 8)}...`,
-      target.accessMode === 'read_only' ? '访问模式：只读；涉及写入时会被工作区策略拒绝。' : '访问模式：读写。',
-    ].join('\n'),
-    parseMode: 'plain',
-    replyToMessageId,
-  });
+  store.insertAuditLog({ channelType: address.channelType, chatId: address.chatId, direction: 'inbound',
+    messageId: msg.messageId, summary: 'Owner 切换工作区：' + target.id });
+  await reply('已切换到工作区“' + target.displayName + '” [' + target.id + ']。\n'
+    + access + '\n已创建新会话：' + saved.codepilotSessionId.slice(0, 8) + '…');
 }
 
 function getConfiguredWorkspaceRoots(): string[] {
@@ -3721,7 +3636,8 @@ function getConfiguredAdditionalDirectories(): string[] {
 function getAccessibleWorkspaceDirectories(primaryWorkingDirectory: string): string[] {
   const seen = new Set<string>();
   const directories: string[] = [];
-  for (const candidate of [primaryWorkingDirectory, ...getConfiguredAdditionalDirectories()]) {
+  // Legacy global additional directories are permission bounds, not this turn's mounts.
+  for (const candidate of [primaryWorkingDirectory]) {
     const validated = validateWorkingDirectory(candidate, getConfiguredWorkspaceRoots());
     if (!validated) continue;
     const dedupeKey = path.resolve(validated).toLowerCase();
@@ -3771,8 +3687,9 @@ function resolveWorkspaceArgument(rawTarget: string): { path?: string; matches?:
   const trimmed = rawTarget.trim().replace(/^["']|["']$/g, '').trim();
   if (!trimmed) return { error: 'empty' };
 
-  // `/new`、`/cwd` 与自然语言入口共享结构化项目目标，避免列表可见但命令无法选择。
-  const registeredResolution = resolveWorkspaceChatTarget(getWorkspaceChatCatalog(), trimmed);
+  let registeredResolution;
+  try { registeredResolution = resolveWorkspaceChatTarget(getWorkspaceChatCatalog(), trimmed); }
+  catch { return { error: 'invalid_registry' }; }
   if (registeredResolution.kind === 'resolved') {
     return { path: registeredResolution.entry.project.workspaceRoot };
   }
@@ -3822,22 +3739,6 @@ function resolveWorkspaceArgument(rawTarget: string): { path?: string; matches?:
   return { error: 'not_found' };
 }
 
-function resolveWorkspaceArgumentForMessage(
-  rawTarget: string,
-  msg: InboundMessage,
-): { path?: string; matches?: string[]; error?: string } {
-  const resolved = resolveWorkspaceArgument(rawTarget);
-  if (resolved.path || resolved.error !== 'not_allowed' || !isOwnerMessage(msg)) {
-    return resolved;
-  }
-
-  const normalized = validateWorkingDirectory(rawTarget.trim().replace(/^["']|["']$/g, '').trim(), []);
-  if (normalized && fs.existsSync(normalized) && fs.statSync(normalized).isDirectory()) {
-    return { path: normalized };
-  }
-  return resolved;
-}
-
 function detectWorkspaceOverrideFromText(text: string, allowOwnerOverride = false): string | null {
   const absoluteMatches = text.match(/[A-Za-z]:\\[^\s"'<>|?*]+/g) || [];
   for (const candidate of absoluteMatches) {
@@ -3870,49 +3771,6 @@ function detectWorkspaceOverrideFromText(text: string, allowOwnerOverride = fals
   }
 
   return matched.size === 1 ? Array.from(matched)[0] : null;
-}
-
-function renderWorkspaceSummaryLines(currentWorkingDirectory?: string): string[] {
-  const registered = getRegisteredWorkspaceProjects();
-  if (registered.length > 0) {
-    return renderRegisteredWorkspaceSummaryLines(currentWorkingDirectory).map((line) => escapeHtml(line));
-  }
-  const roots = getConfiguredWorkspaceRoots();
-  const lines = ['<b>Available Workspaces</b>', ''];
-  if (roots.length === 0) {
-    lines.push('No workspace roots configured.');
-    return lines;
-  }
-
-  const byRoot = new Map<string, string[]>();
-  for (const root of roots) {
-    byRoot.set(root, []);
-  }
-
-  for (const entry of listWorkspaceCatalog()) {
-    if (entry.kind !== 'project') continue;
-    const parent = path.dirname(entry.path);
-    const projects = byRoot.get(parent);
-    if (projects) {
-      projects.push(entry.label);
-    }
-  }
-
-  for (const root of roots) {
-    const projects = (byRoot.get(root) || []).slice(0, 12);
-    lines.push(`<code>${escapeHtml(root)}</code>`);
-    if (projects.length > 0) {
-      lines.push(`Projects: ${escapeHtml(projects.join(', '))}`);
-    }
-  }
-
-  const additionalDirectories = getConfiguredAdditionalDirectories();
-  if (additionalDirectories.length > 0) {
-    lines.push('');
-    lines.push(`Additional directories: <code>${escapeHtml(additionalDirectories.join(' | '))}</code>`);
-  }
-
-  return lines;
 }
 
 function buildFeishuHistoryEvidencePrompt(context: {
@@ -4179,14 +4037,14 @@ function buildUnityQuickActionSystemInstructions(): string {
   return [
     'Unity quick-action mode:',
     '1. This is a simple Unity Editor action request. Prefer the most direct Unity MCP/editor action first.',
-    '2. Mandatory attempt rule: before saying unavailable, execute at least one concrete attempt and show its result (Unity MCP tool call result OR launcher shell command output).',
+    '2. Base readiness on the admitted tool route and a real runtime result. HTTP reachability, a running helper, and launcher output do not prove the Editor is connected.',
     '3. If an existing Unity editor tool/menu/window already exists, use it directly. Do not create temporary scripts, temporary menu items, or project helper code unless the user explicitly asks for code changes.',
     '4. Do not begin with broad project search, repo-wide grep, long script archaeology, or log spelunking.',
     '5. First try one direct action path: menu invocation, window action, scene-object operation, or screenshot confirmation.',
-    '6. If direct Unity MCP tools are missing, run one bootstrap attempt for Unity MCP connection/startup and report exact command + error.',
-    '7. If MCP/bootstrap still cannot perform the operation, fall back to Codex CLI/local desktop automation to simulate the required Unity UI click or keyboard path when it is safe and the target is unambiguous.',
-    '8. UI clicking is the final fallback only after MCP/editor invocation is unavailable or failed; do not skip directly to screenshots or refusal.',
-    '9. For screenshot requests, the requested source is binding: if the user specifies a scene, camera, Game view, or PreviewCamera, do not substitute a Scene View/window crop as success. If exact capture fails, keep repairing via MCP/CLI/UI automation or report the exact failure.',
+    '6. If the Editor is disconnected, report that blocker and the next step to connect the bound project. A normal Unity action does not authorize starting, restarting, or repairing the service.',
+    '7. Use a different approved tool route only before the original action was dispatched and only when the route is authorized for this turn and binds the same project.',
+    '8. After uncertain dispatch, preserve the reported outcome and ask for verification instead of repeating the action.',
+    '9. For screenshot requests, the requested source is binding: if the user specifies a scene, camera, Game view, or PreviewCamera, report the exact failure instead of substituting a Scene View/window crop.',
     '10. After any screenshot capture, verify the actual image content before declaring success. If the image is blank, black, transparent, mostly one color, or clearly the wrong viewport/camera, treat it as failure and continue repair.',
     '11. For a requested camera such as PreviewCamera, success requires: requested scene loaded, target camera found/enabled, output rendered from that camera or Game view, and non-blank image verified.',
     '12. If multiple Unity projects are open, operate only on the project bound to this turn. Do not switch to another open Unity window/project unless the owner explicitly requested that exact path.',
@@ -4205,8 +4063,8 @@ function buildUnityMenuActionSystemInstructions(menuPath: string): string {
     '4. Do not create temporary scripts, temporary menu items, or helper code.',
     '5. If the menu opens an existing window/tool, continue using that existing editor tool.',
     '6. Only if the exact menu invocation fails should you do one narrow fallback to confirm the menu path or the existing window entry.',
-    '7. If MCP cannot invoke the menu/window, use Codex CLI/local desktop automation to simulate the existing Unity UI click path when it is safe and unambiguous.',
-    '8. UI clicking is only the final fallback when direct menu invocation is unavailable.',
+    '7. Consider another approved route only if direct invocation was not dispatched, the same project is verified, and the alternate route is allowed for this turn.',
+    '8. If dispatch is uncertain, report it and do not click or invoke the same menu again.',
     '9. If the user requested an exact camera/source screenshot, never mark a different viewport crop as completed.',
     '10. Verify captured screenshot content is non-blank and from the requested source before reporting success.',
   ].join('\n');
@@ -4236,6 +4094,7 @@ function buildUnityScreenshotPolicyInstructions(text: string): string {
 }
 
 function getFastPathOptions(text: string): { extraSystemPrompt?: string; historyLimit?: number } {
+  if (isUnityEditorStatusQuestion(text)) return { historyLimit: 4 };
   const screenshotPolicy = /(截图|截一张|拍一下|预览图|全览图|横屏|竖屏|screenshot|capture|overview|previewcamera)/i.test(text)
     ? buildUnityScreenshotPolicyInstructions(text)
     : '';
@@ -4507,7 +4366,7 @@ function buildRoleRequiredMessage(msg: InboundMessage, role: PermissionRole): st
   const userId = msg.address.userId || '(unknown)';
   const label = role === 'owner' ? 'owner' : 'operator 或 owner';
   const configHint = role === 'owner'
-    ? '请在控制面板“权限”页把这个 ID 设为 Owner，或加入对应 CTI_*_OWNER_USERS 后重启桥接。'
+    ? '请由本机管理员在中控“权限”页核对这个 ID 的 Owner 角色，保存后重启 Bridge。'
     : '请在控制面板“权限”页把这个 ID 设为 Operator/Owner 后重启桥接。';
   return [
     `这类操作只允许 ${label} 本人发起或批准。`,
@@ -4600,33 +4459,26 @@ async function syncFeishuDocumentGuideBestEffort(
   store: ReturnType<typeof getBridgeContext>['store'],
   ownerUserId?: string,
 ): Promise<{ title: string; url: string } | null> {
-  const guidePath = getFeishuDocumentGuidePath(store);
-  if (!fs.existsSync(guidePath)) return null;
-  const markdown = fs.readFileSync(guidePath, 'utf-8').trim();
-  if (!markdown) return null;
-
-  const metaPath = getFeishuDocumentGuideMetaPath(store);
-  let meta: { documentId?: string; url?: string; title?: string } = {};
+  const documentMemory = getBridgeContext().documentMemory;
+  if (!documentMemory) return null;
   try {
-    meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as typeof meta;
-  } catch {
-    // First guide sync; no local meta yet.
-  }
+    const markdown = documentMemory.readGuide().trim();
+    if (!markdown) return null;
+    const meta = documentMemory.readGuideMeta();
 
-  const configuredGuideId = store.getSetting('bridge_feishu_document_guide_doc_id') || '';
-  const guidePlan = buildFeishuDocumentGuideSyncPlan({
-    configuredDocumentId: configuredGuideId,
-    storedDocumentId: meta.documentId,
-    ownerUserId,
-  });
-  const replaceDoc = (adapter as BaseChannelAdapter & {
-    replaceDocumentFromMarkdown?: (documentId: string, markdown: string, options?: { title?: string; ownerUserId?: string }) => Promise<{ documentId?: string; title: string; url: string }>;
-  }).replaceDocumentFromMarkdown;
-  const createDoc = (adapter as BaseChannelAdapter & {
-    createDocumentFromMarkdown?: (markdown: string, options?: { title?: string; ownerUserId?: string }) => Promise<{ documentId?: string; title: string; url: string }>;
-  }).createDocumentFromMarkdown;
+    const configuredGuideId = store.getSetting('bridge_feishu_document_guide_doc_id') || '';
+    const guidePlan = buildFeishuDocumentGuideSyncPlan({
+      configuredDocumentId: configuredGuideId,
+      storedDocumentId: meta?.documentId,
+      ownerUserId,
+    });
+    const replaceDoc = (adapter as BaseChannelAdapter & {
+      replaceDocumentFromMarkdown?: (documentId: string, markdown: string, options?: { title?: string; ownerUserId?: string }) => Promise<{ documentId?: string; title: string; url: string }>;
+    }).replaceDocumentFromMarkdown;
+    const createDoc = (adapter as BaseChannelAdapter & {
+      createDocumentFromMarkdown?: (markdown: string, options?: { title?: string; ownerUserId?: string }) => Promise<{ documentId?: string; title: string; url: string }>;
+    }).createDocumentFromMarkdown;
 
-  try {
     let guideInfo: { documentId?: string; title: string; url: string } | null = null;
     if (guidePlan.mode === 'replace' && typeof replaceDoc === 'function') {
       guideInfo = await replaceDoc.call(adapter, guidePlan.documentId, markdown, guidePlan.options);
@@ -4635,13 +4487,7 @@ async function syncFeishuDocumentGuideBestEffort(
     }
 
     if (!guideInfo) return null;
-    fs.mkdirSync(path.dirname(metaPath), { recursive: true });
-    fs.writeFileSync(`${metaPath}.tmp`, JSON.stringify(
-      buildFeishuDocumentGuideMeta(guidePlan, guideInfo, new Date().toISOString()),
-      null,
-      2,
-    ), 'utf-8');
-    fs.renameSync(`${metaPath}.tmp`, metaPath);
+    documentMemory.writeGuideMeta(buildFeishuDocumentGuideMeta(guidePlan, guideInfo, new Date().toISOString()), meta);
     return { title: guideInfo.title, url: guideInfo.url };
   } catch (err) {
     console.warn('[bridge-manager] Failed to sync Feishu document guide:', err instanceof Error ? err.message : err);
@@ -4660,6 +4506,7 @@ interface ActiveBridgeTask {
   channelType: string;
   chatId: string;
   sessionId: string;
+  turnId: string;
   sourceMessageId?: string;
   sourceText?: string;
   lifecycleTaskKey?: string;
@@ -4680,6 +4527,7 @@ interface MessageLifecycleTask {
   activeTask?: ActiveBridgeTask;
   cancelled: boolean;
   pauseNotified: boolean;
+  mobileCancel?: boolean;
 }
 
 interface BridgeManagerState {
@@ -4726,6 +4574,7 @@ const DEFAULT_INTERRUPTED_CARD_TEXT = [
 ].join('\n');
 
 const MESSAGE_WITHDRAWN_PAUSED_TEXT = '已暂停：原始消息已被撤回，我不会继续处理这条任务。';
+const MOBILE_CANCELLED_TEXT = '已取消本次任务。已完成的操作不会自动撤销。';
 
 async function finalizeInterruptedTaskCard(task: ActiveBridgeTask, responseText = DEFAULT_INTERRUPTED_CARD_TEXT): Promise<boolean> {
   task.abort.abort();
@@ -4759,6 +4608,37 @@ async function interruptActiveBridgeTask(
   if (!task) return null;
   await finalizeInterruptedTaskCard(task, responseText);
   return task;
+}
+
+export interface ActiveReplyCancelRequest {
+  sessionId: string;
+  turnId: string;
+  channelType?: string;
+  chatId?: string;
+}
+
+export interface ActiveReplyCancelResult {
+  disposition: 'accepted' | 'already_cancelled' | 'not_found' | 'conflict';
+  sessionId: string;
+  turnId: string;
+  detail: string;
+}
+
+/** Trusted Runtime control only; exact turn identity prevents cancelling a newer reply. */
+export async function cancelActiveReply(request: ActiveReplyCancelRequest): Promise<ActiveReplyCancelResult> {
+  const sessionId = request.sessionId?.trim() || '';
+  const turnId = request.turnId?.trim() || '';
+  const result = (disposition: ActiveReplyCancelResult['disposition'], detail: string): ActiveReplyCancelResult =>
+    ({ disposition, sessionId, turnId, detail });
+  if (!sessionId || !turnId) return result('conflict', '终止请求缺少精确回合身份。');
+  const task = getState().activeTasks.get(sessionId);
+  if (!task) return result('not_found', '当前没有对应的活动回复。');
+  if (task.turnId !== turnId || (request.channelType && request.channelType !== task.channelType)
+    || (request.chatId && request.chatId !== task.chatId)) return result('conflict', '活动回复身份已变化，未终止其他回合。');
+  if (task.abort.signal.aborted) return result('already_cancelled', '该回复已经收到终止请求。');
+  // Finalize the captured task, never resolve sessionId again after yielding.
+  await finalizeInterruptedTaskCard(task, '已中断：用户从控制面板终止了当前回复。');
+  return result('accepted', '已向对应回合发出终止信号。');
 }
 
 async function interruptAllActiveBridgeTasks(responseText = DEFAULT_INTERRUPTED_CARD_TEXT): Promise<void> {
@@ -4806,6 +4686,25 @@ async function notifyQueuedBehindActiveTurn(adapter: BaseChannelAdapter, msg: In
 
 function makeMessageLifecycleTaskKey(channelType: string, chatId: string, messageId: string): string {
   return `${channelType}\n${chatId}\n${messageId}`;
+}
+
+/** Capture the exact lifecycle object, not a "latest task" or a session-wide stop operation. */
+function mobileCancellation(actor: ReturnType<typeof captureFeishuTurnAuthority>) {
+  if (!actor) return;
+  const key = makeMessageLifecycleTaskKey('feishu', actor.chatId, actor.sourceMessageId);
+  const task = getState().messageTasks.get(key);
+  if (!task) return;
+  return cancelTurnAction(actor, () => {
+    if (getState().messageTasks.get(key) !== task || task.cancelled || task.sessionId !== actor.sessionId
+      || task.address.userId !== actor.userId || task.abort?.signal.aborted) return false;
+    const active = task.activeTask;
+    if (active && (active.sourceMessageId !== actor.sourceMessageId || active.turnId !== actor.sourceMessageId
+      || getState().activeTasks.get(actor.sessionId) !== active)) return false;
+    task.cancelled = true;
+    task.mobileCancel = true;
+    task.abort?.abort();
+    return true;
+  });
 }
 
 function getInboundLifecycleControl(msg: InboundMessage): InboundLifecycleControl | null {
@@ -4919,6 +4818,11 @@ async function handleInboundLifecycleControl(
   control: InboundLifecycleControl,
 ): Promise<void> {
   if (control.type !== 'message_withdrawn') return;
+  if (adapter.channelType === 'feishu') cancelProjectActions(msg.address.chatId, { messageId: control.targetMessageId });
+  if (adapter.channelType === 'feishu') cancelPanelActions(msg.address.chatId, { messageId: control.targetMessageId });
+  if (adapter.channelType === 'feishu') getBridgeContext().feishuOAuth?.cancelPending?.({
+    chatId: msg.address.chatId, messageId: control.targetMessageId,
+  });
   const task = findMessageLifecycleTask(control, msg);
   const { store } = getBridgeContext();
   if (task) {
@@ -5028,6 +4932,8 @@ export async function start(): Promise<void> {
  * Stop the bridge system gracefully.
  */
 export async function stop(): Promise<void> {
+  resetProjectActions();
+  cancelPanelActions();
   const state = getState();
   if (!state.running) return;
 
@@ -5121,96 +5027,127 @@ export async function deliverProactiveMessage(input: {
   sessionId?: string;
   mentions?: OutboundMention[];
   feishuCardJson?: string;
+  feishuRequireInteractive?: true;
   prepareFinalReply?: boolean;
   workingDirectory?: string;
   additionalDirectories?: string[];
   sourcePrompt?: string;
+  /** Only a trusted Runtime journal may restore a previously validated final payload. */
+  preparedDelivery?: import('./host.js').PreparedReplyDelivery;
+  deliveryJournal?: import('./host.js').ReplyDeliveryJournal;
 }): Promise<import('./types.js').SendResult> {
   const state = getState();
-  const adapter = state.adapters.get(input.address.channelType);
-  if (!adapter || !adapter.isRunning()) {
-    return { ok: false, error: `adapter unavailable: ${input.address.channelType}` };
-  }
 
-  const prepared = input.prepareFinalReply
+  const prepared = !input.preparedDelivery && input.prepareFinalReply
     ? await prepareBridgeReplyPayload(
       input.text,
       input.workingDirectory || '',
       input.additionalDirectories || [],
       input.sourcePrompt || '',
+      Boolean(input.deliveryJournal) || !canUseGroupFeature(input.address, 'attachments'),
     )
     : null;
-  const outboundText = prepared?.text || input.text;
+  const outboundText = prepared?.text ?? input.text;
   const outboundParseMode = prepared?.parseMode || input.parseMode || 'plain';
-  const localImagePaths = input.prepareFinalReply
-    ? Array.from(new Set([
-      ...(prepared?.images || []),
-      ...extractLocalImagePaths(input.text, input.workingDirectory || '', input.additionalDirectories || []),
-    ]))
-    : [];
+  const localImagePaths = input.prepareFinalReply ? Array.from(new Set(prepared?.images || [])) : [];
   const localFilePaths = input.prepareFinalReply
     ? Array.from(new Set(prepared?.files || []))
     : [];
 
-  const sent = await deliver(adapter, {
-    address: input.address,
-    text: outboundText,
-    parseMode: outboundParseMode,
+  const plan: import('./host.js').PreparedReplyDelivery = input.preparedDelivery || {
+    text: outboundText, parseMode: outboundParseMode,
     replyToMessageId: prepared?.replyTo || input.replyToMessageId,
     mentions: prepared?.mentions || input.mentions,
     feishuCardJson: input.feishuCardJson,
-  }, {
-    dedupKey: input.dedupKey,
-    sessionId: input.sessionId,
-  });
-  if (!sent.ok) return sent;
-
-  for (const imagePath of localImagePaths.slice(0, getAutoReplyImageLimit())) {
-    const imageSend = await adapter.sendLocalImage(input.address.chatId, imagePath, prepared?.replyTo || input.replyToMessageId);
-    if (!imageSend.ok) {
-      console.warn(`[bridge-manager] Failed to send proactive local image: ${imagePath}`, imageSend.error);
-      return imageSend;
-    }
-  }
-  for (const filePath of localFilePaths) {
-    const fileSend = await adapter.sendLocalFile(input.address.chatId, filePath, prepared?.replyTo || input.replyToMessageId);
-    if (!fileSend.ok) {
-      console.warn(`[bridge-manager] Failed to send proactive local file: ${filePath}`, fileSend.error);
-      return fileSend;
-    }
-  }
-  return sent;
-}
-
-export async function resumeFeishuOAuthRequest(resume: FeishuOAuthManualResumeRequest): Promise<void> {
-  const state = getState();
-  const adapter = state.adapters.get(resume.channelType);
-  if (!adapter || !adapter.isRunning()) {
-    console.warn(`[bridge-manager] Cannot resume Feishu OAuth request; adapter unavailable: ${resume.channelType}`);
-    return;
-  }
-  const address = {
-    channelType: resume.channelType,
-    chatId: resume.chatId,
-    userId: resume.userId || resume.chatId,
-    displayName: resume.userDisplayName || resume.userId || resume.chatId,
+    images: localImagePaths.slice(0, getAutoReplyImageLimit()), files: localFilePaths,
   };
-  await deliver(adapter, {
-    address,
-    text: '已收到，正在处理中。',
-    parseMode: 'plain',
-    replyToMessageId: resume.messageId,
-  });
-  await handleMessage(adapter, {
-    messageId: `${resume.messageId || `oauth-${Date.now()}`}:oauth-callback`,
-    text: resume.text,
-    address,
-    timestamp: Date.now(),
-    raw: {
-      feishuSender: resume.userId ? { openId: resume.userId } : undefined,
-      feishuOAuthResume: { authorized: true, source: 'callback' },
+  const adapter = state.adapters.get(input.address.channelType);
+  const deliveryAccess = getGroupAccess(input.address);
+  if (deliveryAccess.invalid || (!deliveryAccess.attachments && (plan.images.length || plan.files.length || plan.verifiedMediaAction))) {
+    return { ok: false, error: 'group_denied_delivery' };
+  }
+  if (!adapter || !adapter.isRunning()) {
+    return { ok: false, error: `adapter unavailable: ${input.address.channelType}` };
+  }
+  const dispatch = () => dispatchReplyDelivery({ plan, journal: input.deliveryJournal,
+    // A restored ordinary reply still needs its attachment receipts before a
+    // completion notice. One-use media retains its separate authorization gate.
+    attachmentsFirst: Boolean(input.preparedDelivery && input.deliveryJournal && input.address.channelType === 'feishu'
+      && plan.textTransport === 'response' && !plan.verifiedMediaAction && (plan.images.length || plan.files.length)
+      && !isExplicitUnfinishedReplyText(plan.text)),
+    inspectAttachments: input.preparedDelivery || input.deliveryJournal
+      ? (files) => inspectReplyAttachments(files, getBridgeContext().artifactEncoding) : undefined,
+    sendText: async () => {
+      let mediaAction = plan.verifiedMediaAction;
+      if (mediaAction) {
+        if (input.address.channelType !== 'feishu') throw new Error('restored_sticker_channel_invalid');
+        const authorization = await getBridgeContext().stickerSemantics?.authorizeSelection({
+          channelType: 'feishu', chatId: input.address.chatId, userId: input.address.userId,
+          fileKey: mediaAction.key, contextText: input.sourcePrompt || '',
+        });
+        if (authorization?.fileKey !== mediaAction.key) throw new Error('restored_sticker_authorization_required');
+        mediaAction = { ...mediaAction, semanticRevisionId: authorization.semanticRevisionId, contextHash: authorization.contextHash };
+      }
+      return plan.textTransport === 'response'
+        ? deliverResponse(adapter, input.address, plan.text, input.sessionId || '', plan.replyToMessageId, true, plan.parseMode, plan.mentions, plan.feishuCardJson, mediaAction)
+        : deliver(adapter, { address: input.address, text: plan.text, parseMode: plan.parseMode,
+          replyToMessageId: plan.replyToMessageId, mentions: plan.mentions, feishuCardJson: plan.feishuCardJson, verifiedMediaAction: mediaAction,
+          feishuRequireInteractive: input.feishuRequireInteractive,
+        }, { sessionId: input.sessionId, dedupKey: input.dedupKey });
+    },
+    sendImage: async (file) => {
+      if (!canUseGroupFeature(input.address, 'attachments')) throw new Error('group_denied_attachments');
+      return adapter.sendLocalImage(input.address.chatId, file, plan.replyToMessageId);
+    },
+    sendFile: async (file, index) => {
+      if (!canUseGroupFeature(input.address, 'attachments')) throw new Error('group_denied_attachments');
+      return input.deliveryJournal
+        ? sendJournaledLocalFile(adapter, input.address, file, index, plan.replyToMessageId, input.sessionId, input.deliveryJournal)
+        : adapter.sendLocalFile(input.address.chatId, file, plan.replyToMessageId);
     },
   });
+  try { return await dispatch(); }
+  catch (error) {
+    if (!(error instanceof ReplyAttachmentInspectionError)) throw error;
+    // This is a diagnostic send, never a receipt for the frozen original plan.
+    await deliver(adapter, { address: input.address, text: '未完成：文件编码检查失败，未发送。',
+      parseMode: 'plain', replyToMessageId: plan.replyToMessageId }, { sessionId: input.sessionId });
+    return { ok: false, error: 'artifact_encoding_inspection_failed' };
+  }
+}
+
+export async function resumeFeishuOAuthRequest(
+  resume: FeishuOAuthManualResumeRequest,
+  claim: () => boolean,
+): Promise<'offline' | 'blocked' | 'handed_off'> {
+  if (resume.channelType !== 'feishu' || resume.chatType !== 'p2p' || !resume.sessionId || !resume.bindingId
+    || !resume.chatId || !resume.userId || !resume.messageId || !resume.text.trim()) return 'blocked';
+  const state = getState();
+  const adapter = state.adapters.get('feishu');
+  if (!adapter?.isRunning()) return 'offline';
+  const address = { channelType: 'feishu', chatType: 'p2p', chatId: resume.chatId, userId: resume.userId };
+  const message: InboundMessage = {
+    messageId: resume.messageId, text: resume.text, address, timestamp: Date.now(),
+    raw: { feishuSender: { openId: resume.userId }, feishuOAuthResume: { authorized: true, source: 'callback',
+      expectedSessionId: resume.sessionId, expectedBindingId: resume.bindingId } },
+  };
+  let outcome: 'offline' | 'blocked' | 'handed_off' = 'blocked';
+  await processWithSessionLock(resume.sessionId, async () => {
+    if (!adapter.isRunning() || state.adapters.get('feishu') !== adapter) { outcome = 'offline'; return; }
+    const { store } = getBridgeContext();
+    const binding = store.getChannelBinding('feishu', resume.chatId);
+    const session = store.getSession(resume.sessionId!);
+    if (!binding?.active || !session || binding.id !== resume.bindingId || binding.codepilotSessionId !== resume.sessionId
+      || binding.chatType !== 'p2p' || binding.chatId !== resume.chatId || binding.channelType !== 'feishu'
+      || (binding.workingDirectory || session.working_directory || '') !== resume.workingDirectory
+      || !router.canResumeBinding(binding) || !adapter.isAuthorized(resume.userId!, resume.chatId)
+      || (getPermissionRoleForMessage(message) || 'viewer') !== resume.requesterRole
+      || (resume.resumeKind === 'shared_cli' && !isOwnerMessage(message)) || !claim()) return;
+    // Keep the original platform ID: reply-to and withdrawal must refer to a real Feishu message.
+    await handleMessage(adapter, message, 'claimed_continuation');
+    outcome = 'handed_off';
+  });
+  return outcome;
 }
 
 /**
@@ -5274,8 +5211,12 @@ function runAdapterLoop(adapter: BaseChannelAdapter): void {
         // the session lock. The current session is blocked waiting for the
         // permission to be resolved; if "1" enters the session lock queue it
         // deadlocks (permission waits for "1", "1" waits for lock release).
-        if (
+        if (msg.callbackData?.startsWith(PROJECT_ACTION) || msg.callbackData?.startsWith(PANEL_ACTION)) {
+          // An approved fetch can take time. The Host owns its session lock and revalidates before writing.
+          void handleMessage(adapter, msg).catch(() => console.warn('[bridge-manager] Project authorization response unavailable.'));
+        } else if (
           msg.callbackData ||
+          (adapter.channelType === 'feishu' && !!ownerPanelCommand(msg.text)) ||
           msg.text.trim().startsWith('/') ||
           isNumericPermissionShortcut(adapter.channelType, msg.text.trim(), msg.address.chatId)
         ) {
@@ -5394,17 +5335,23 @@ async function handleScheduledTaskCallback(
     await deliver(adapter, { address: msg.address, text: `未完成：${current.error || '计划任务不存在或无权访问。'}`, parseMode: 'plain', replyToMessageId: msg.callbackMessageId });
     return;
   }
-  const task = current.task as { name?: string; action?: { kind?: string } };
+  const task = current.task as { name?: string; action?: { kind?: string; toolName?: string }; owner?: { userId?: string }; delivery?: { chatId?: string } };
   const requiredRole = resolveScheduledTaskRequiredRole(task.action?.kind);
   if (requiredRole && !hasRole(msg, requiredRole)) {
     await deliver(adapter, { address: msg.address, text: buildRoleRequiredMessage(msg, requiredRole), parseMode: 'plain', replyToMessageId: msg.callbackMessageId });
     return;
   }
+  const inspecting = task.action?.kind === 'controlled_tool' && task.action.toolName === 'computer.inspect';
+  if (inspecting && (msg.address.channelType !== 'feishu' || msg.address.chatType !== 'p2p'
+      || task.owner?.userId !== actor.userId || task.delivery?.chatId !== msg.address.chatId)) {
+    await deliver(adapter, { address: msg.address, text: '请由创建者在原飞书私聊中管理巡检。', parseMode: 'plain' });
+    return;
+  }
   if (callback.action === 'history') {
     const history = await host.history({ taskId: callback.id, actor, limit: 10 });
-    const runs = history.runs as Array<{ queuedAt?: string; executionStatus?: string; deliveryStatus?: string; error?: string }>;
+    const runs = history.runs as Array<{ queuedAt?: string; executionStatus?: string; deliveryStatus?: string; error?: string; summary?: string }>;
     const text = history.ok
-      ? [`计划任务历史：${task.name || callback.id}`, ...runs.map((run) => `- ${run.queuedAt || '-'} · 执行 ${run.executionStatus || '-'} · 投递 ${run.deliveryStatus || '-'}${run.error ? ` · ${run.error}` : ''}`)].join('\n')
+      ? [`计划任务历史：${task.name || callback.id}`, ...runs.map((run) => `- ${run.queuedAt || '-'} · 执行 ${run.executionStatus || '-'} · 投递 ${run.deliveryStatus || '-'}${run.error ? ` · ${run.error}` : ''}${inspecting && run.summary ? `\n${run.summary}` : ''}`)].join('\n')
       : `未完成：${history.error || '读取运行历史失败。'}`;
     await deliver(adapter, { address: msg.address, text, parseMode: 'plain', replyToMessageId: msg.callbackMessageId });
     return;
@@ -5430,15 +5377,25 @@ async function handleScheduledTaskCallback(
 async function handleMessage(
   adapter: BaseChannelAdapter,
   msg: InboundMessage,
+  internalDispatch?: 'claimed_continuation' | 'manual_callback',
 ): Promise<void> {
   const turnStartedAt = Date.now();
   const { store } = getBridgeContext();
+  const workspaceChangeCommand = !msg.callbackData && isWorkspaceChangeCommandText(msg.text);
+  const ownerCommand = adapter.channelType === 'feishu' && !msg.callbackData ? projectCommand(msg.text.trim()) : undefined;
+  const panelCommand = adapter.channelType === 'feishu' && !msg.callbackData
+    && !((msg.address.chatType !== 'p2p' || !isOwnerMessage(msg)) && /^\/new$/iu.test(msg.text.trim())) ? ownerPanelCommand(msg.text) : undefined;
+  const panelEntry = !!panelCommand || msg.callbackData?.startsWith(PANEL_ACTION);
+  const credentialMaintenanceCommand = parseMcpCredentialMaintenanceCommand(msg.text);
+  const auditText = shouldHandleFeishuOAuthCallback(adapter.channelType, msg.text) ? '飞书授权回调'
+    : credentialMaintenanceCommand !== undefined ? MCP_CREDENTIAL_MAINTENANCE_AUDIT_SUMMARY
+    : panelEntry ? '当前私聊中控操作' : workspaceChangeCommand ? '工作区变更审批命令' : ownerCommand ? '当前项目权限请求' : msg.text;
   recordBridgeRuntimeInbound(makeInboundSummary({
     messageId: msg.messageId,
     chatId: msg.address.chatId,
     channelType: adapter.channelType,
     displayName: msg.address.displayName || msg.address.userId || msg.address.chatId,
-    text: msg.text,
+    text: auditText,
     chatType: msg.address.chatType,
   }));
   let activeRequest = makeRequestSummary({
@@ -5446,7 +5403,7 @@ async function handleMessage(
     chatId: msg.address.chatId,
     channelType: adapter.channelType,
     displayName: msg.address.displayName || msg.address.userId || msg.address.chatId,
-    text: msg.text,
+    text: auditText,
     stage: 'message_received',
   });
   markBridgeRuntimeStage('message_received', { activeRequest });
@@ -5500,6 +5457,8 @@ async function handleMessage(
       chatType?: string;
     };
     feishuOAuthResume?: {
+      expectedSessionId?: string;
+      expectedBindingId?: string;
       authorized?: boolean;
       source?: 'callback' | 'manual';
     };
@@ -5546,6 +5505,58 @@ async function handleMessage(
     ack();
     return;
   }
+  const groupAccess = getGroupAccess(msg.address);
+  const groupRestriction = (entryText: string, access = getGroupAccess(msg.address, groupAccess)) => {
+    if (access.ask && access.tools && access.cancel && access.redeliver) return;
+    const denied = deniedGroupEntry(access, {
+      text: entryText, callback: msg.callbackData,
+      toolCommand: credentialMaintenanceCommand !== undefined || workspaceChangeCommand || !!ownerCommand || !!panelEntry
+        || isShutdownConfirmation(entryText) || isShutdownRequest(entryText) || !!parseWorkspaceChatCommand(entryText)
+        || isNumericPermissionShortcut(adapter.channelType, entryText, msg.address.chatId),
+      documentRead: isFeishuDocumentListRequest(entryText) || shouldResolveFeishuCloudLinks(adapter.channelType, entryText),
+      documentWrite: !!rawData?.feishuDocRequest || isFeishuDocGenerationRequest(entryText) || isFeishuDocGenerationRequestStrict(entryText),
+    }) || (groupAccess.tools && !access.tools ? 'tools' : null);
+    return denied ? { denied, text: groupDenial(access, denied) } : undefined;
+  };
+  const rejectGroupEntry = async (block: NonNullable<ReturnType<typeof groupRestriction>>,
+    closeNotice?: (notice: string) => Promise<boolean>) => {
+    auditTerminalState = 'failed';
+    failBridgeRuntimeRequest(new Error('group_denied_' + block.denied), activeRequest);
+    if (closeNotice && await closeNotice(block.text)) return;
+    await deliver(adapter, { address: msg.address, text: block.text, parseMode: 'plain',
+      replyToMessageId: msg.callbackMessageId || msg.messageId }, { auditSummary: '群聊操作受限：' + block.denied });
+  };
+  const entryBlock = groupRestriction(msg.text.trim(), groupAccess);
+  if (entryBlock) {
+    await rejectGroupEntry(entryBlock);
+    ack();
+    return;
+  }
+  if (panelEntry) {
+    await handleOwnerPanel(adapter, msg, panelCommand, !internalDispatch && isOwnerMessage(msg),
+      (id, global) => global ? !!(getState().activeTasks.size || getState().sessionLocks.size)
+        : getState().activeTasks.has(id) || getState().sessionLocks.has(id));
+    ack();
+    return;
+  }
+  if (credentialMaintenanceCommand !== undefined) {
+    const text = await runMcpCredentialMaintenanceCommand({ command: credentialMaintenanceCommand, message: msg,
+      isOwner: adapter.channelType === 'feishu' && isOwnerMessage(msg), host: getBridgeContext().mcpCredentialMaintenance });
+    // A native reply can quote the original message. Credential commands never quote it.
+    await deliver(adapter, { address: msg.address, text, parseMode: 'plain' }, { auditSummary: 'MCP 凭证维护响应' });
+    ack();
+    return;
+  }
+  if (workspaceChangeCommand) {
+    // The Runtime host owns the strict current role check; legacy role fallbacks do not apply.
+    const sessionId = adapter.channelType === 'feishu' && msg.feishuLivePrivateUserText === true
+      ? store.getChannelBinding('feishu', msg.address.chatId)?.codepilotSessionId : undefined;
+    await deliver(adapter, { address: msg.address, text: await runWorkspaceChangeCommand({ message: msg, sessionId,
+      host: getBridgeContext().turnStorage?.workspaceChangeApproval }), parseMode: 'plain', replyToMessageId: msg.messageId },
+    { auditSummary: '工作区变更审批响应' });
+    ack();
+    return;
+  }
 
   // 通用选择按钮会被还原成当前用户的一条结构化自然语言消息，再进入正常 Agent 链路。
   // 回调必须命中 Bridge 短期注册表，并与原聊天、原用户和原会话一致。
@@ -5587,6 +5598,13 @@ async function handleMessage(
     ].filter(Boolean).join('\n');
     msg.messageKind = 'choice_selection';
     msg.callbackData = undefined;
+    // The opaque button can resolve to a document link. Authorize the resolved request as well.
+    const choiceBlock = groupRestriction(msg.text);
+    if (choiceBlock) {
+      await rejectGroupEntry(choiceBlock);
+      ack();
+      return;
+    }
     activeRequest = makeRequestSummary({
       messageId: msg.messageId,
       chatId: msg.address.chatId,
@@ -5600,6 +5618,11 @@ async function handleMessage(
 
   // Handle callback queries (permission buttons)
   if (msg.callbackData) {
+    if (msg.callbackData.startsWith(PROJECT_ACTION)) {
+      await handleOwnerDevelopment(adapter, msg, !internalDispatch && isOwnerMessage(msg), 'click');
+      ack();
+      return;
+    }
     if (msg.callbackData.startsWith('reminder:complete:')) {
       await handleReminderCompleteCallback(adapter, msg);
       ack();
@@ -5623,9 +5646,8 @@ async function handleMessage(
       ack();
       return;
     }
-    const workspaceCallback = parseWorkspaceCallback(msg.callbackData);
-    if (workspaceCallback) {
-      await handleWorkspaceChatCommand(adapter, msg, { kind: 'switch', target: workspaceCallback.projectId });
+    if (msg.callbackData.startsWith('workspace:switch:')) {
+      await handleWorkspaceChatCommand(adapter, msg, { kind: 'switch', target: msg.callbackData.slice('workspace:switch:'.length) });
       ack();
       return;
     }
@@ -5651,7 +5673,10 @@ async function handleMessage(
   let hasAttachments = !!(msg.attachments && msg.attachments.length > 0);
   const ownerMessage = isOwnerMessage(msg);
 
-  const inboundClaim = claimInboundForExecution(adapter, msg, rawText, hasAttachments);
+  // The durable, single-use claim owns deduplication for this internal call. Never
+  // derive this exception from a platform field, or change the reply-to message ID.
+  const inboundClaim = internalDispatch === 'claimed_continuation'
+    ? { duplicate: false } : claimInboundForExecution(adapter, msg, rawText, hasAttachments);
   if (inboundClaim.duplicate) {
     console.warn('[bridge-manager] Duplicate inbound message ignored:', JSON.stringify({
       channelType: adapter.channelType,
@@ -5685,10 +5710,50 @@ async function handleMessage(
     return;
   }
 
+  if (ownerCommand && (ownerCommand !== 'intent' || !hasAttachments)) {
+    const key = makeMessageLifecycleTaskKey(adapter.channelType, msg.address.chatId, msg.messageId);
+    const task = getState().messageTasks.get(key);
+    if (task) task.abort = new AbortController();
+    const desktop = !internalDispatch && ownerCommand === 'access'
+      ? observeFeishuDesktopDispatch(adapter, msg, ownerMessage, undefined, 'access') : undefined;
+    try {
+      const receipt = await handleOwnerDevelopment(adapter, msg, !internalDispatch && ownerMessage, ownerCommand, task?.abort?.signal, desktop);
+      desktop?.finish(receipt?.ok, task?.abort?.signal.aborted);
+    } finally { desktop?.end('failed'); cleanupMessageLifecycleTask(task); }
+    ack();
+    return;
+  }
+  if (adapter.channelType === 'feishu' && isComputerInspectionCommand(rawText)) {
+    const desktop = !internalDispatch ? observeFeishuDesktopDispatch(adapter, msg, ownerMessage, undefined, 'inspect') : undefined;
+    try {
+      const text = await runComputerInspection(msg, buildScheduledTaskActor(msg), getBridgeContext().scheduledTasks, desktop);
+      const receipt = await deliver(adapter, { address: msg.address, text, parseMode: 'plain', replyToMessageId: msg.messageId },
+        { auditSummary: '电脑只读巡检响应' });
+      desktop?.finish(receipt.ok);
+    } finally { desktop?.finish(); }
+    ack();
+    return;
+  }
+
+  const networkAddressRequest = adapter.channelType === 'feishu' ? classifyFeishuHostAddressRequest(rawText) : null;
+  if (networkAddressRequest) {
+    await deliver(adapter, {
+      address: msg.address,
+      text: networkAddressRequest === 'network_selector'
+        ? '如果你指的是运行机器的网络地址，我不会在飞书查询或披露。若指某个项目或服务，请说明对象。'
+        : '我不会在飞书查询或披露运行机器的网络地址。请在本机查看。',
+      parseMode: 'plain',
+      replyToMessageId: msg.messageId,
+    }, { auditSummary: '飞书宿主网络地址查询：未派发工具' });
+    ack();
+    return;
+  }
+
   if (shouldHandleFeishuOAuthCallback(adapter.channelType, rawText)) {
     const feishuOAuth = getBridgeContext().feishuOAuth;
     if (feishuOAuth) {
       const result = await feishuOAuth.handleManualCallbackText({
+        chatType: msg.address.chatType,
         text: rawText,
         channelType: adapter.channelType,
         chatId: msg.address.chatId,
@@ -5707,7 +5772,9 @@ async function handleMessage(
           const resumes = result.resumes?.length ? result.resumes : result.resume ? [result.resume] : [];
           // 一次官方 OAuth 授权可以解除多个等待任务；逐个恢复以保持原消息 reply 关系和会话隔离。
           for (const resume of resumes) {
-            if (!resume.text?.trim()) continue;
+            if (!resume.text?.trim() || resume.channelType !== 'feishu' || resume.chatId !== msg.address.chatId
+              || !resume.userId || resume.userId !== msg.address.userId || msg.address.chatType === 'group'
+              || feishuOAuth.cancelPending) continue;
             const resumeMessage: InboundMessage = {
               messageId: `${resume.messageId || msg.messageId}:oauth-resume`,
               address: {
@@ -5724,7 +5791,7 @@ async function handleMessage(
                 feishuOAuthResume: { authorized: true, source: 'manual' },
               },
             };
-            await handleMessage(adapter, resumeMessage);
+            await handleMessage(adapter, resumeMessage, 'manual_callback');
           }
         }
         ack();
@@ -5881,10 +5948,6 @@ async function handleMessage(
         return;
       }
       // pendingLinks.length === 0: no pending permissions, fall through as normal message
-    } else if (rawText !== normalized && /^[123]$/.test(rawText) === false) {
-      // Log when normalization changed the text — helps diagnose encoding issues
-      const codePoints = [...rawText].map(c => 'U+' + c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0'));
-      console.log(`[bridge-manager] Normalized inbound text codepoints: ${codePoints.join(' ')} → normalized: "${normalized}"`);
     }
   }
 
@@ -5929,10 +5992,25 @@ async function handleMessage(
   }
 
   const binding = router.resolve(msg.address);
+  const resumed = internalDispatch ? rawData?.feishuOAuthResume : undefined;
+  if (!internalDispatch && getBridgeContext().ownerDevelopment && binding.channelType === 'feishu' && binding.chatType === 'p2p'
+    && !permitsBoundWorkspace(store, binding.workingDirectory)) {
+    await deliver(adapter, { address: msg.address, parseMode: 'plain', replyToMessageId: msg.messageId,
+      text: '未完成：原工作区已失效或受限，未改用其他项目。' + workspaceRepairHint });
+    cleanupMessageLifecycleTask(getState().messageTasks.get(makeMessageLifecycleTaskKey(adapter.channelType, msg.address.chatId, msg.messageId)));
+    ack();
+    return;
+  }
+  if (resumed?.expectedSessionId && (resumed.expectedSessionId !== binding.codepilotSessionId || resumed.expectedBindingId !== binding.id)) {
+    ack();
+    throw new Error('authorization_binding_changed');
+  }
   const inboundMessageKind = getInboundMessageKind(msg, rawData);
   const adapterIdentity = adapter.getAssistantIdentity?.() ?? null;
-  const adapterIdentityPrompt = buildAdapterAssistantIdentityPrompt(adapter, msg.address);
   const feishuMentionIntentOptions = getFeishuMentionIntentOptions(adapter, msg);
+  const mobileActor = !internalDispatch ? captureFeishuTurnAuthority(msg, binding, getPermissionRoleForMessage) : undefined;
+  const mobileCancelled = () => !!mobileActor && !!getState().messageTasks.get(
+    makeMessageLifecycleTaskKey('feishu', mobileActor.chatId, mobileActor.sourceMessageId))?.mobileCancel;
   let activeTask: ActiveBridgeTask | null = null;
   let processingCardStarted = false;
   let lightStatusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -5948,7 +6026,7 @@ async function handleMessage(
     if (processingCardStarted) return;
     processingCardStarted = true;
     if (activeTask) activeTask.cardStarted = true;
-    adapter.onMessageStart?.(msg.address.chatId);
+    adapter.onMessageStart?.(msg.address.chatId, { sourceMessageId: msg.messageId, mobileAction: mobileCancellation(mobileActor) });
   };
   const endProcessingCard = () => {
     clearLightStatusTimer();
@@ -5956,17 +6034,39 @@ async function handleMessage(
     processingCardStarted = false;
     adapter.onMessageEnd?.(msg.address.chatId);
   };
+  // A preflight can finish without starting the agent. Close any in-flight
+  // CardKit creation before releasing the registry; never put OAuth details
+  // in a streamed continuation or interpret a partial draft as a media hint.
+  const closeFeedbackNotice = async (notice: string, pendingOutcome?: '部分完成' | '等待授权' | '投递失败') => {
+    clearLightStatusTimer();
+    if ((!lightStatusCardStarted && !workflowCardStarted) || !adapter.onStreamEnd || activeTask?.interruptionFinalized) return false;
+    lightStatusCardStarted = false;
+    try {
+      return await adapter.onStreamEnd(msg.address.chatId, 'error', notice, undefined, undefined, undefined, {
+        sourceMessageId: msg.messageId, noticeOnly: true, pendingOutcome, startedAt: turnStartedAt,
+      });
+    } catch { return false; }
+  };
   const smallTalkReply = !hasAttachments ? buildSmallTalkReply(rawText, adapterIdentity) : '';
   if (smallTalkReply) {
     store.addMessage(binding.codepilotSessionId, 'user', text || rawText);
     store.addMessage(binding.codepilotSessionId, 'assistant', smallTalkReply);
     recordConversationMemoryEvent(msg, binding, 'user', text || rawText);
     recordConversationMemoryEvent(msg, binding, 'assistant', smallTalkReply);
-    await deliverResponse(adapter, msg.address, smallTalkReply, binding.codepilotSessionId, msg.messageId);
+    const desktop = !internalDispatch && !truncated ? observeFeishuDesktopDispatch(adapter, msg, ownerMessage, binding) : undefined;
+    desktop?.stage('delivering', 'answered');
+    try {
+      const receipt = await deliverResponse(adapter, msg.address, smallTalkReply, binding.codepilotSessionId, msg.messageId);
+      desktop?.finish(receipt.ok);
+    } finally { desktop?.finish(); }
     ack();
     return;
   }
 
+  // This changes presentation only. An actual tool, permission or evidence event
+  // promotes the turn immediately; a slow answer still gets a single live card.
+  const compactQuestion = adapter.channelType === 'feishu' && !hasAttachments && !inboundMessageKind
+    && !internalDispatch && isCompactFeishuQuestion(rawText);
   // Arm user-visible feedback before any model-backed preflight. The delayed
   // start avoids flashing a card for truly immediate replies, while ensuring
   // memory, cloud and provider waits cannot leave the user without a signal.
@@ -5979,7 +6079,7 @@ async function handleMessage(
       console.log(`[bridge-manager] Turn feedback started: messageId=${msg.messageId}, elapsed=${feedbackElapsedMs}ms`);
       updateBridgeRuntimeActiveRequest(activeRequest, 'feedback_started');
       try { adapter.onStreamText!(msg.address.chatId, '正在处理…'); } catch { /* non-critical */ }
-    }, getTurnFeedbackDelayMs());
+    }, compactQuestion ? 12_000 : getTurnFeedbackDelayMs());
     lightStatusTimer.unref?.();
   }
 
@@ -5997,6 +6097,13 @@ async function handleMessage(
     }
     hasAttachments = !!(msg.attachments && msg.attachments.length > 0);
 
+    const preparationBlock = groupRestriction(rawText);
+    if (preparationBlock) {
+      await rejectGroupEntry(preparationBlock, closeFeedbackNotice);
+      endProcessingCard();
+      ack();
+      return;
+    }
     if (rawData?.userVisibleError) {
       clearLightStatusTimer();
       let cardFinalized = false;
@@ -6025,14 +6132,19 @@ async function handleMessage(
     }
   }
 
-  const memoryIntentPreflight = !hasAttachments && !isFeishuStickerMessageKind(inboundMessageKind)
+  const localMemoryDecision = !internalDispatch && !truncated && !inboundMessageKind && text === rawText
+    && !isMemoryRecallRequestText(rawText) && !shouldAttachRecentConversationMedia(rawText)
+    ? classifyStandaloneAdvice(msg, store) : undefined;
+  const memoryIntentPreflight = groupAccess.tools && !mobileCancelled() && !localMemoryDecision && !hasAttachments && !isFeishuStickerMessageKind(inboundMessageKind)
     ? await prepareModelPlannedMemoryWrite(
       msg,
       binding,
       text || rawText,
       rawText,
+      mobileCancelled,
     )
     : null;
+  const memoryOnlyTurn = isMemoryOnlyTurn(rawText, Boolean(memoryIntentPreflight));
   const preparedMemoryWrite = memoryIntentPreflight?.preparedWrite;
 
   let memoryRecallExtraSystemPrompt = '';
@@ -6062,8 +6174,16 @@ async function handleMessage(
   }
   let feishuDocumentMemoryPrompt = '';
   if (adapter.channelType === 'feishu' && isFeishuDocumentListRequest(rawText)) {
-    feishuDocumentMemoryPrompt = buildFeishuDocumentMemoryAgentPrompt(renderFeishuDocumentMemoryList(store), rawText);
-    preExecutionProgressSteps.push('已读取飞书文档索引，交给 agent 按当前问题整理。');
+    const indexBlock = groupRestriction(rawText);
+    if (indexBlock) {
+      await rejectGroupEntry(indexBlock, closeFeedbackNotice);
+      endProcessingCard();
+      ack();
+      return;
+    }
+    const evidence = readFeishuDocumentMemoryEvidence(getBridgeContext().documentMemory);
+    feishuDocumentMemoryPrompt = buildFeishuDocumentMemoryAgentPrompt(evidence.text, rawText);
+    preExecutionProgressSteps.push(evidence.available ? '已读取飞书文档索引，交给 agent 按当前问题整理。' : '文档索引不可用，交给 agent 说明实际阻塞。');
   }
   if (!hasAttachments && isMemoryRecallRequestText(rawText) && store.decideMemoryReply) {
     const memoryDecision = store.decideMemoryReply({
@@ -6094,15 +6214,17 @@ async function handleMessage(
     }
   }
 
-  const turnWorkspaceOverride = detectWorkspaceOverrideFromText(rawText, ownerMessage);
+  const boundOwner = !internalDispatch && !truncated && getBridgeContext().ownerDevelopment
+    ? ownerProjectRequest(msg, binding, ownerMessage) : undefined;
+  const turnWorkspaceOverride = boundOwner ? null : detectWorkspaceOverrideFromText(rawText, ownerMessage);
   if (turnWorkspaceOverride && turnWorkspaceOverride !== binding.workingDirectory && !ownerMessage) {
-    endProcessingCard();
-    await deliver(adapter, {
+    if (!await closeFeedbackNotice(buildOwnerRequiredMessage(msg))) await deliver(adapter, {
       address: msg.address,
       text: buildOwnerRequiredMessage(msg),
       parseMode: 'plain',
       replyToMessageId: msg.messageId,
     });
+    endProcessingCard();
     ack();
     return;
   }
@@ -6116,7 +6238,11 @@ async function handleMessage(
     'running',
   );
   if (messageLifecycleTask?.cancelled) {
-    await pauseMessageLifecycleTask(messageLifecycleTask);
+    if (messageLifecycleTask.mobileCancel) {
+      clearLightStatusTimer();
+      try { await adapter.onStreamEnd?.(msg.address.chatId, 'interrupted', MOBILE_CANCELLED_TEXT); }
+      finally { endProcessingCard(); }
+    } else await pauseMessageLifecycleTask(messageLifecycleTask);
     cleanupMessageLifecycleTask(messageLifecycleTask);
     ack();
     return;
@@ -6128,10 +6254,13 @@ async function handleMessage(
   };
   updateBridgeRuntimeActiveRequest(activeRequest, 'message_bound');
   const usesTransientWorkspaceOverride = effectiveBinding.workingDirectory !== binding.workingDirectory;
+  const desktop = !internalDispatch && !truncated && !usesTransientWorkspaceOverride
+    ? observeFeishuDesktopDispatch(adapter, msg, ownerMessage, effectiveBinding) : undefined;
+  try {
   const accessibleWorkspaceDirectories = getAccessibleWorkspaceDirectories(
     effectiveBinding.workingDirectory || store.getSession(effectiveBinding.codepilotSessionId)?.working_directory || '',
   );
-  if (effectiveBinding.id && effectiveBinding.sdkSessionId && shouldForceFreshThreadForFastPath(rawText)) {
+  if (groupAccess.tools && !localMemoryDecision && effectiveBinding.id && effectiveBinding.sdkSessionId && shouldForceFreshThreadForFastPath(rawText)) {
     try {
       store.updateChannelBinding(effectiveBinding.id, { sdkSessionId: '' });
       effectiveBinding.sdkSessionId = '';
@@ -6139,49 +6268,13 @@ async function handleMessage(
       // best effort
     }
   }
-  const directFeishuDocRequest =
-    adapter.channelType === 'feishu'
-    && !isFeishuDocumentListRequest(rawText)
-    && (isFeishuDocGenerationRequest(rawText) || isFeishuDocGenerationRequestStrict(rawText))
-    && !rawData?.feishuDocRequest;
-  let feishuCloudSystemPrompt = '';
-
-  if (!directFeishuDocRequest && shouldResolveFeishuCloudLinks(adapter.channelType, rawText)) {
-    const feishuCloudDocuments = getBridgeContext().feishuCloudDocuments;
-    if (feishuCloudDocuments) {
-      const feishuSender = rawData?.feishuSender;
-      const resolved = await feishuCloudDocuments.resolveFeishuCloudLinks({
-        text: rawText,
-        channelType: adapter.channelType,
-        chatId: msg.address.chatId,
-        userId: feishuSender?.openId || msg.address.userId,
-        userDisplayName: msg.address.displayName,
-        messageId: msg.messageId,
-        authorizationResume: rawData?.feishuOAuthResume?.authorized === true,
-      });
-      const resolutionDecision = decideFeishuCloudResolution(resolved);
-      if (resolutionDecision.kind === 'resolved') {
-        feishuCloudSystemPrompt = resolutionDecision.systemPrompt;
-      } else if (resolutionDecision.kind === 'blocked') {
-        endProcessingCard();
-        recordFeishuOAuthRequestAudit(msg, resolved);
-        await deliver(adapter, {
-          address: msg.address,
-          text: resolutionDecision.text,
-          parseMode: 'plain',
-          replyToMessageId: msg.messageId,
-          feishuCardJson: resolutionDecision.feishuCardJson,
-        }, { sessionId: effectiveBinding.codepilotSessionId });
-        ack();
-        return;
-      }
-    } else {
-      console.warn('[bridge-manager] Feishu cloud link detected, but cloud document host is not configured.');
-    }
-  }
-
   // Create an AbortController so /stop can cancel this task externally
   const taskAbort = new AbortController();
+  let turnDelivery: import('./host.js').TurnDeliveryLifecycle | undefined;
+  let turnJournal: import('./host.js').ReplyDeliveryJournal | undefined;
+  let turnDeliverySettled = false;
+  let partialArtifactCount = 0;
+  let turnOutcomeError: unknown;
   const state = getState();
   activeTask = {
     abort: taskAbort,
@@ -6189,6 +6282,7 @@ async function handleMessage(
     channelType: adapter.channelType,
     chatId: msg.address.chatId,
     sessionId: effectiveBinding.codepilotSessionId,
+    turnId: msg.messageId?.trim() || crypto.randomUUID(),
     sourceMessageId: msg.messageId,
     sourceText: rawText,
     lifecycleTaskKey: messageLifecycleTask?.key,
@@ -6201,13 +6295,162 @@ async function handleMessage(
   }
   state.activeTasks.set(effectiveBinding.codepilotSessionId, activeTask);
   if (messageLifecycleTask?.cancelled) {
+    desktop?.end('cancelled');
     await pauseMessageLifecycleTask(messageLifecycleTask);
     ack();
     return;
   }
+  const directFeishuDocRequest =
+    adapter.channelType === 'feishu'
+    && !isFeishuDocumentListRequest(rawText)
+    && (isFeishuDocGenerationRequest(rawText) || isFeishuDocGenerationRequestStrict(rawText))
+    && !rawData?.feishuDocRequest;
+  let feishuCloudSystemPrompt = '';
+
+  if (shouldResolveFeishuCloudLinks(adapter.channelType, rawText)) {
+    const { feishuCloudDocuments, llm } = getBridgeContext();
+    const sessionId = effectiveBinding.codepilotSessionId;
+    const privateChat = isPrivateCloudDocumentRequest(msg.address.chatType, msg.address.userId, rawData?.feishuSender);
+    let continueTurn = false;
+    try {
+      const readBlock = groupRestriction(rawText);
+      if (readBlock) {
+        await rejectGroupEntry(readBlock, closeFeedbackNotice);
+        return;
+      }
+      const resolved: FeishuCloudLinkResolveResult = feishuCloudDocuments
+        ? await feishuCloudDocuments.resolveFeishuCloudLinks({
+          text: rawText, channelType: adapter.channelType, chatId: msg.address.chatId,
+          chatType: privateChat ? msg.address.chatType : 'group',
+          userId: msg.address.userId, userDisplayName: msg.address.displayName, messageId: msg.messageId,
+          sessionId, bindingId: effectiveBinding.id, requesterRole: getPermissionRoleForMessage(msg) || 'viewer',
+          disableAuthorizationResume: hasAttachments || usesTransientWorkspaceOverride,
+          workingDirectory: effectiveBinding.workingDirectory || store.getSession(sessionId)?.working_directory || undefined,
+          signal: taskAbort.signal, authorizationResume: resumed?.authorized === true,
+        }).catch(() => ({ status: 'error' as const }))
+        : { status: 'error', userMessage: '未完成：当前未启用飞书云文档读取，请联系管理员。' };
+      if (taskAbort.signal.aborted) return;
+      const resolvedBlock = groupRestriction(rawText);
+      if (resolvedBlock) {
+        await rejectGroupEntry(resolvedBlock, closeFeedbackNotice);
+        return;
+      }
+      const decision = decideFeishuCloudResolution(resolved, privateChat);
+      const recordGoal = (notice: 'delivered' | 'unconfirmed' | 'not_applicable') => {
+        try {
+          feishuCloudDocuments?.recordGoal?.({
+            sessionId, chatId: msg.address.chatId, messageId: msg.messageId, steps: resolved.steps || [],
+            resumed: resumed?.authorized === true,
+            waiting: !!resolved.authorizationRequestId && notice === 'delivered', notice,
+          });
+        } catch { console.warn('[bridge-manager] document goal evidence could not be recorded'); }
+      };
+      store.insertAuditLog({
+        channelType: adapter.channelType, chatId: msg.address.chatId, direction: 'inbound', messageId: msg.messageId,
+        summary: buildFeishuCloudReadAudit(resolved),
+      });
+      if (decision.kind === 'resolved') {
+        if (resumed?.authorized) recordGoal('not_applicable');
+        feishuCloudSystemPrompt = decision.systemPrompt;
+        continueTurn = true;
+      } else {
+        if (privateChat) recordFeishuOAuthRequestAudit(msg, resolved);
+        let deliveryOk = true;
+        const sendNotice = async (notice: { text: string; feishuCardJson?: string }, auditSummary: string, partial = false) => {
+          if (taskAbort.signal.aborted) return;
+          clearLightStatusTimer();
+          const challenge = privateChat && !!(resolved.authorizationRequestId || resolved.loginUrl) && !partial;
+          desktop?.stage('delivering', challenge ? 'authorization' : partial ? 'incomplete' : 'failed');
+          if (!challenge && !notice.feishuCardJson
+            && await closeFeedbackNotice(notice.text, partial ? '部分完成' : undefined)) return;
+          let sent = false;
+          try {
+            const receipt = await deliver(adapter, {
+              address: msg.address, text: notice.text, parseMode: 'plain', replyToMessageId: msg.messageId,
+              feishuCardJson: notice.feishuCardJson,
+              feishuRequireInteractive: challenge && notice.feishuCardJson ? true : undefined,
+            }, { sessionId, auditSummary });
+            sent = receipt.ok;
+          } catch {
+            // Keep the notification unconfirmed. Do not print the platform request.
+          } finally {
+            deliveryOk = deliveryOk && sent;
+            if (!sent && challenge && resolved.authorizationRequestId) {
+              await getBridgeContext().feishuOAuth?.invalidateChallenge?.(msg.address.chatId, msg.messageId);
+            }
+          }
+          if (taskAbort.signal.aborted) return;
+          if (challenge && !sent) {
+            const failureText = '未完成：飞书未确认授权入口送达。请检查机器人发卡权限，或将文档分享给应用后重试。';
+            if (!await closeFeedbackNotice(failureText, '投递失败')) await deliver(adapter, {
+              address: msg.address, text: failureText, parseMode: 'plain', replyToMessageId: msg.messageId,
+            }, { sessionId, auditSummary: '飞书云文档授权入口未确认送达' });
+          } else if (challenge) {
+            await closeFeedbackNotice('需要本人在飞书中完成授权，原任务尚未完成。', '等待授权');
+          } else if (notice.feishuCardJson) {
+            await closeFeedbackNotice('未完成：云文档读取受阻，请核对应用配置或资源权限。');
+          }
+        };
+        if (decision.kind === 'partial') {
+          let draft: string | undefined;
+          try {
+            draft = await feishuCloudDocuments?.draftPartial?.(llm, {
+              prompt: buildFeishuCloudDraftPrompt(rawText, decision.progressText), systemPrompt: decision.systemPrompt,
+              sessionId, model: effectiveBinding.model || store.getSession(sessionId)?.model || undefined, signal: taskAbort.signal,
+            });
+          } catch { /* The trusted read receipts and authorization challenge remain useful. */ }
+          if (taskAbort.signal.aborted) return;
+          const draftBlock = groupRestriction(rawText);
+          if (draftBlock) {
+            await rejectGroupEntry(draftBlock, closeFeedbackNotice);
+            return;
+          }
+          const text = formatFeishuCloudDraft(decision.progressText, draft);
+          // Store only the visible draft in the original conversation. No OAuth URL,
+          // source prompt, tool actions, attachment extraction or final document write.
+          store.addMessage(sessionId, 'user', sanitizeFeishuCloudDocumentLinks(rawText, '[云文档]'));
+          store.addMessage(sessionId, 'assistant', text);
+          await sendNotice({ text }, '飞书云文档部分结果', true);
+          if (decision.challenge) await sendNotice(decision.challenge, '飞书云文档授权提示');
+        } else {
+          await sendNotice(decision.kind === 'blocked' ? decision : { text: '未完成：未能识别有效的飞书云文档资源，请核对链接。' },
+            '飞书云文档读取受阻');
+        }
+        auditTerminalState = 'failed';
+        recordGoal(deliveryOk ? 'delivered' : 'unconfirmed');
+        desktop?.end(taskAbort.signal.aborted ? 'cancelled' : privateChat && (resolved.authorizationRequestId || resolved.loginUrl) && deliveryOk
+          ? 'authorization' : decision.kind === 'partial' ? 'incomplete' : 'failed', deliveryOk && !taskAbort.signal.aborted);
+        failBridgeRuntimeRequest(new Error(!deliveryOk ? 'cloud_notice_delivery_failed'
+          : resolved.authorizationRequestId ? 'cloud_authorization_pending'
+          : decision.kind === 'partial' ? 'cloud_partial' : 'cloud_read_blocked'), activeRequest);
+        return;
+      }
+    } finally {
+      if (!continueTurn) {
+        clearLightStatusTimer();
+        if (taskAbort.signal.aborted && lightStatusCardStarted && !activeTask.interruptionFinalized) {
+          try {
+            await adapter.onStreamEnd?.(msg.address.chatId, 'interrupted',
+              mobileCancelled() || messageLifecycleTask?.mobileCancel ? MOBILE_CANCELLED_TEXT : DEFAULT_INTERRUPTED_CARD_TEXT,
+              undefined, undefined, undefined, { noticeOnly: true, sourceMessageId: msg.messageId, startedAt: turnStartedAt });
+          } catch { /* Preserve cancellation even when the platform is unavailable. */ }
+        }
+        endProcessingCard();
+        if (state.activeTasks.get(sessionId) === activeTask) state.activeTasks.delete(sessionId);
+        cleanupMessageLifecycleTask(messageLifecycleTask);
+        if (taskAbort.signal.aborted) {
+          desktop?.end('cancelled');
+          getBridgeContext().feishuOAuth?.cancelPending?.({ chatId: msg.address.chatId, messageId: msg.messageId });
+          auditTerminalState = 'failed';
+          failBridgeRuntimeRequest(new Error('cloud_read_cancelled'), activeRequest);
+        }
+        ack();
+      }
+    }
+  }
   const progressPulse = await startProgressPulse(adapter, msg, effectiveBinding.codepilotSessionId);
   updateBridgeRuntimeActiveRequest(activeRequest, 'engine_started');
-  const directFeishuDocSourceMarkdown = directFeishuDocRequest
+  const directFeishuDocSourceMarkdown = directFeishuDocRequest && !feishuCloudSystemPrompt
     ? extractAssistantMarkdown(
       [...store.getMessages(effectiveBinding.codepilotSessionId, { limit: 20 }).messages]
         .reverse()
@@ -6216,7 +6459,7 @@ async function handleMessage(
     : '';
   const feishuDocRequest = rawData?.feishuDocRequest ?? (
     directFeishuDocRequest
-      ? { title: undefined, scopeText: '上一条回复整理' }
+      ? { title: undefined, scopeText: feishuCloudSystemPrompt ? '已核验云文档' : '上一条回复整理' }
       : undefined
   );
   const feishuConversationContextPrompt = rawData?.feishuConversationContext?.prompt?.trim() || '';
@@ -6273,18 +6516,27 @@ async function handleMessage(
     workingDirectory: effectiveBinding.workingDirectory || store.getSession(effectiveBinding.codepilotSessionId)?.working_directory || undefined,
     files: executionEvidenceAttachments,
     memoryPlan: memoryReviewContext.memoryPlan,
-    memoryIntentHandled: Boolean(memoryIntentPreflight),
+    memoryIntentHandled: memoryOnlyTurn,
     messageKind: inboundMessageKind,
     hasPreResolvedEvidence,
   });
-  if (directFeishuDocRequest && !directFeishuDocSourceMarkdown) {
+  const standaloneAdvice = localMemoryDecision?.action === 'ignore' && uiExecutionRequirement.kind === 'none'
+    && !hasPreResolvedEvidence && !providerAttachments?.length && !feishuDocRequest && !usesTransientWorkspaceOverride;
+  const preferCompactAnswer = (compactQuestion || standaloneAdvice) && uiExecutionRequirement.kind === 'none'
+    && !memoryOnlyTurn && !hasPreResolvedEvidence && !providerAttachments?.length && !feishuDocRequest
+    && !preExecutionProgressSteps.length;
+  if (directFeishuDocRequest && !directFeishuDocSourceMarkdown && !feishuCloudSystemPrompt) {
     progressPulse?.stop();
-    await deliver(adapter, {
+    const notice = '当前会话里没有可整理成飞书文档的上一条有效回复。先让我产出一段总结或正文，再让我生成飞书文档。';
+    if (!await closeFeedbackNotice(notice)) await deliver(adapter, {
       address: msg.address,
-      text: '当前会话里没有可整理成飞书文档的上一条有效回复。先让我产出一段总结或正文，再让我生成飞书文档。',
+      text: notice,
       parseMode: 'plain',
       replyToMessageId: msg.messageId,
     }, { sessionId: effectiveBinding.codepilotSessionId });
+    endProcessingCard();
+    if (state.activeTasks.get(effectiveBinding.codepilotSessionId) === activeTask) state.activeTasks.delete(effectiveBinding.codepilotSessionId);
+    cleanupMessageLifecycleTask(messageLifecycleTask);
     ack();
     return;
   }
@@ -6403,14 +6655,16 @@ async function handleMessage(
   } : undefined;
 
   const onStreamCardText = supportsStreamingCards ? (fullText: string) => {
+    if (preferCompactAnswer && !workflowCardStarted && !lightStatusCardStarted) return;
     providerProgressText = fullText;
     if (!sanitizeProgressCardDetail(providerProgressText)) return;
     if (!ensureWorkflowCard()) return;
     try { adapter.onStreamText!(msg.address.chatId, renderProgressCardText()); } catch { /* non-critical */ }
   } : undefined;
 
-  const onToolEvent = supportsStreamingCards ? (toolId: string, toolName: string, status: 'running' | 'complete' | 'error', toolInput?: unknown) => {
-    if (!ensureWorkflowCard()) return;
+  const onToolEvent = supportsStreamingCards || desktop ? (toolId: string, toolName: string, status: 'running' | 'complete' | 'error', toolInput?: unknown) => {
+    desktop?.tool(toolId, toolName, status);
+    if (!supportsStreamingCards || !ensureWorkflowCard()) return;
     if (toolName) {
       const existing = toolCallTracker.get(toolId);
       toolCallTracker.set(toolId, {
@@ -6446,7 +6700,8 @@ async function handleMessage(
     // during streaming (the stream blocks until permission is resolved).
     // Use text or empty string for image-only messages (prompt is still required by streamClaude)
     const basePromptText = directFeishuDocRequest
-      ? buildFeishuDocumentRewritePrompt(directFeishuDocSourceMarkdown, rawText)
+      ? buildFeishuDocumentRewritePrompt(feishuCloudSystemPrompt ? '请使用本轮系统提示中已核验的云文档正文。' : directFeishuDocSourceMarkdown,
+          feishuCloudSystemPrompt ? sanitizeFeishuCloudDocumentLinks(rawText) : rawText)
       : isStickerMessage
         ? buildStickerChatPrompt(text || rawText, Boolean(providerAttachments?.length))
         : (rawData?.feishuHistoryContext?.originalPrompt?.trim() || text || (providerAttachments?.length ? buildImageOnlyIntentPrompt() : ''));
@@ -6473,24 +6728,6 @@ async function handleMessage(
         extraSystemPrompt: [fastPathOptions.extraSystemPrompt, memoryRecallExtraSystemPrompt].filter(Boolean).join('\n\n'),
       };
     }
-    if (shouldUseUnityQuickActionFastPath(rawText)) {
-      const unityMcpCheck = await ensureUnityMcpReady(
-        effectiveBinding.workingDirectory || store.getSession(effectiveBinding.codepilotSessionId)?.working_directory || process.cwd(),
-      );
-      const precheckPrompt = [
-        'Unity MCP precheck (factual runtime diagnostics):',
-        unityMcpCheck.summary,
-        'Use these diagnostics as ground truth for this turn.',
-        unityMcpCheck.ok
-          ? 'Unity MCP endpoint is reachable; proceed with the requested Unity operation.'
-          : 'Unity MCP precheck is not fully healthy, but do not stop here. Continue the turn, run concrete diagnostics or repair commands when safe, and only report failure after at least one additional actionable attempt.',
-      ].join('\n');
-      fastPathOptions = {
-        ...fastPathOptions,
-        extraSystemPrompt: [fastPathOptions.extraSystemPrompt, precheckPrompt].filter(Boolean).join('\n\n'),
-      };
-    }
-
     const storedUserText = rawData?.feishuHistoryContext?.originalPrompt?.trim() || text || rawText;
     const preMaintenanceWorkingDirectory = effectiveBinding.workingDirectory
       || store.getSession(effectiveBinding.codepilotSessionId)?.working_directory
@@ -6499,7 +6736,7 @@ async function handleMessage(
       .reverse()
       .find((entry) => entry.role === 'assistant')?.content;
     const hasPreviousAssistant = Boolean(previousAssistantText?.trim());
-    if (shouldRunCorrectionMaintenance({
+    if (groupAccess.tools && shouldRunCorrectionMaintenance({
       currentUserText: storedUserText,
       previousAssistantText,
     })) {
@@ -6522,12 +6759,13 @@ async function handleMessage(
       });
     }
     recordConversationMemoryEvent(msg, effectiveBinding, 'user', storedUserText);
-    const providerPromptText = memoryIntentPreflight
+    const providerPromptText = memoryOnlyTurn
       ? '请根据本轮系统提示中的受控记忆裁决，生成准确、简洁的用户回复。'
       : feishuCloudSystemPrompt && !directFeishuDocRequest
       ? sanitizeFeishuCloudDocumentLinks(rawText) || '请基于已读取的飞书云文档上下文回答当前请求。'
       : basePromptText;
     const resolvedTurnContext = await resolveStructuredTurnContext({
+      providerPrompt: providerPromptText,
       sessionId: effectiveBinding.codepilotSessionId,
       channelType: adapter.channelType,
       chatId: msg.address.chatId,
@@ -6556,7 +6794,7 @@ async function handleMessage(
         { id: 'document:memory', kind: 'document', source: 'document_retrieval', content: feishuDocumentMemoryPrompt },
         { id: 'document:cloud', kind: 'document', source: 'document_retrieval', content: feishuCloudSystemPrompt },
       ],
-      resolver: getBridgeContext().turnReferences,
+      resolver: standaloneAdvice ? undefined : getBridgeContext().turnReferences,
     });
     // Context Broker / 解析 Agent 可能发生异步等待。若 bridge 在此期间已停止，
     // 任务 signal 会先被置为 aborted；此时不得再启动新的 provider stream。
@@ -6576,7 +6814,7 @@ async function handleMessage(
     if (taskAbort.signal.aborted) return;
     let stickerExpressionPromptSection: Awaited<ReturnType<NonNullable<ReturnType<typeof getBridgeContext>['stickerSemantics']>['buildExpressionPromptSection']>> = null;
     const stickerSemanticsHost = getBridgeContext().stickerSemantics;
-    if (adapter.channelType === 'feishu' && stickerSemanticsHost) {
+    if (!standaloneAdvice && adapter.channelType === 'feishu' && stickerSemanticsHost) {
       try {
         stickerExpressionPromptSection = await stickerSemanticsHost.buildExpressionPromptSection({
           channelType: 'feishu',
@@ -6594,7 +6832,15 @@ async function handleMessage(
       feishuMentionResolutionPrompt,
       feishuAvatarEvidencePrompt,
     ].filter(Boolean).join('\n\n');
+    if (taskAbort.signal.aborted) return;
+    const providerBlock = groupRestriction(rawText);
+    if (providerBlock) {
+      await rejectGroupEntry(providerBlock, closeFeedbackNotice);
+      return;
+    }
+    desktop?.stage('thinking');
     const result = await engine.processMessage(effectiveBinding, providerPromptText, async (perm) => {
+      desktop?.stage('checking', 'authorization');
       emitProgressCardStep?.(`等待 ${formatVisibleToolName(perm.toolName) || '工具'} 授权。`);
       updateBridgeRuntimeActiveRequest({
         permissionRequestId: perm.permissionRequestId,
@@ -6612,11 +6858,30 @@ async function handleMessage(
         msg.messageId,
       );
     }, taskAbort.signal, providerAttachments, onPartialText, onStreamCardText, onToolEvent, {
+      onDeliveryLifecycle: (lifecycle) => {
+        turnDelivery?.fail(new Error('execution_attempt_superseded'));
+        turnDelivery = lifecycle;
+      },
+      onExecutionResult: async (result) => {
+        if (taskAbort.signal.aborted) turnDelivery?.cancel();
+        else if (result.hasError) {
+          const failure = result.providerTerminalFailure;
+          if (failure && result.recoverableArtifactIds?.length) {
+            try {
+              partialArtifactCount = await turnDelivery?.preparePartialArtifacts?.(failure, result.recoverableArtifactIds) || 0;
+            } catch (error) {
+              console.warn('[bridge-manager] Partial artifact checkpoint unavailable:', error instanceof Error ? error.name : 'unknown_error');
+            }
+          }
+          turnDelivery?.fail(new Error(result.errorMessage || 'execution_failed'));
+        }
+        else turnJournal = turnDelivery?.begin(result.responseText);
+      },
       storedUserText,
-      historyLimit: fastPathOptions.historyLimit,
+      historyLimit: standaloneAdvice ? 0 : fastPathOptions.historyLimit,
       memoryMode: providerMemoryMode,
-      priorityTurnContext,
-      extraSystemPrompt: [
+      priorityTurnContext: standaloneAdvice ? undefined : priorityTurnContext,
+      extraSystemPrompt: standaloneAdvice ? standaloneAdviceIdentity(adapterIdentity?.displayName) : [
         // Sticker receive/annotation rules must stay at the retained prefix so
         // a generated evidence sentence like “用户发送了一个表情包” cannot be
         // reinterpreted as an outbound sticker-send command.
@@ -6627,7 +6892,7 @@ async function handleMessage(
         feishuStickerLibraryContextPrompt,
         stickerCandidateAnalysisSystemPrompt,
         feishuAvatarEvidencePrompt,
-        adapterIdentityPrompt,
+        buildAdapterAssistantIdentityPrompt(adapter, msg.address),
         assistantMaintainerContextPrompt,
         inboundActorContextPrompt,
         feishuMentionResolutionPrompt,
@@ -6650,27 +6915,84 @@ async function handleMessage(
         content: stickerExpressionPromptSection.content,
       }] : [],
       memoryPlan: memoryReviewContext.memoryPlan,
-      memoryIntentHandled: Boolean(memoryIntentPreflight),
-      responseOnly: Boolean(memoryIntentPreflight),
+      memoryIntentHandled: memoryOnlyTurn,
+      responseOnly: memoryOnlyTurn || standaloneAdvice || !groupAccess.tools,
+      groupTextOnly: !groupAccess.tools,
+      ownerProject: boundOwner,
+      standaloneAdvice,
       memoryUserId: msg.address.userId,
       memoryUserDisplayName: msg.address.displayName,
+      turnId: activeTask.turnId,
       sourceMessageId: msg.messageId,
       sourceChannelType: msg.address.channelType,
       sourceChatId: msg.address.chatId,
       messageKind: inboundMessageKind,
+      cloudDocumentEvidence: feishuCloudSystemPrompt ? true : undefined,
       hasPreResolvedEvidence,
     });
     updateBridgeRuntimeActiveRequest(activeRequest, 'provider_streaming');
+
+    const providerTerminalFailure = result.hasError ? result.providerTerminalFailure : undefined;
+    if (providerTerminalFailure) {
+      desktop?.stage('delivering', 'failed');
+      // No provider final exists. Retain tool evidence, but don't interpret partial
+      // text as a reply, an attachment plan, or authorization for a bridge action.
+      clearLightStatusTimer();
+      turnDeliverySettled = true; // onExecutionResult already recorded the failure.
+      if (taskAbort.signal.aborted) return; // finally closes any remaining card as interrupted.
+      const failureReason = describeProviderTerminalFailure(providerTerminalFailure);
+      const reviewNotice = 'workspaceReviewEntries' in providerTerminalFailure
+        ? describeWorkspaceReviewAvailability(providerTerminalFailure.workspaceReviewEntries) : '';
+      const noSdkToolActivity = providerTerminalFailure.kind === 'codex_sdk'
+        && !result.executionEvidence.toolUseCount && !result.executionEvidence.toolResultCount
+        && !result.executionEvidence.permissionRequestCount && !partialArtifactCount;
+      const recoveryHint = noSdkToolActivity
+        ? (providerTerminalFailure.reason === 'startup_failed' ? '请稍后重试。' : '本轮不会自动重跑。')
+        : providerTerminalFailure.kind === 'runtime_tool_plan'
+        || (providerTerminalFailure.kind !== 'codex_sdk' && providerTerminalFailure.phase === 'answering') ? '' : '已执行的步骤不会自动重跑。'
+        + (partialArtifactCount ? `已登记 ${partialArtifactCount} 个产物，可在中控面板的运行历程选择「补交产物」。` : '')
+        + reviewNotice
+        + (!partialArtifactCount && !reviewNotice && providerTerminalFailure.kind !== 'runtime_mcp' ? '请先核对已有结果。' : '');
+      const notice = `未完成：${failureReason}。${recoveryHint}`;
+      const mobileAction = partialArtifactCount && !usesTransientWorkspaceOverride
+        ? redeliverTurnAction(mobileActor, msg.messageId, turnDelivery) : undefined;
+      let finalized = false;
+      if ((workflowCardStarted || lightStatusCardStarted) && adapter.onStreamEnd) {
+        try {
+          finalized = await waitForReplyOperation(() => adapter.onStreamEnd!(msg.address.chatId, 'error', notice,
+            result.runSummary, undefined, undefined, {
+              mobileAction, startedAt: turnStartedAt, noticeOnly: true,
+              codepilotSessionId: effectiveBinding.codepilotSessionId, sourceMessageId: msg.messageId, sourceText: storedUserText,
+            }), taskAbort.signal) ?? false;
+        } catch (error) {
+          console.warn('[bridge-manager] Provider failure card finalize failed:', error instanceof Error ? error.name : 'unknown_error');
+        }
+      }
+      if (!finalized && !taskAbort.signal.aborted) {
+        const receipt = await waitForReplyOperation(() => deliver(adapter, { address: msg.address, text: notice, parseMode: 'plain',
+          feishuRedeliveryAction: mobileAction,
+          feishuRun: result.runSummary ? { summary: result.runSummary, elapsedMs: Date.now() - turnStartedAt, failed: true } : undefined,
+          replyToMessageId: msg.messageId }, { sessionId: effectiveBinding.codepilotSessionId }), taskAbort.signal);
+        finalized = receipt?.ok === true;
+      }
+      desktop?.end(taskAbort.signal.aborted ? 'cancelled' : 'failed', finalized);
+      auditTerminalState = 'failed';
+      failBridgeRuntimeRequest(new Error(result.errorMessage), activeRequest);
+      ack();
+      return;
+    }
 
     const feishuCliAuthorizationChallenge = adapter.channelType === 'feishu'
       ? result.executionEvidence.feishuCliUserAuthorizationChallenges?.[0]
       : undefined;
     if (feishuCliAuthorizationChallenge) {
       clearLightStatusTimer();
-      const ownerAuthorized = isOwnerMessage(msg);
+      const ownerAuthorized = isOwnerMessage(msg) && isFreshFeishuPrivateUserText(msg)
+        && !internalDispatch && result.executionEvidence.toolUseCount === 1
+        && result.executionEvidence.toolResultCount === 1 && !msg.attachments?.length;
       let authorizationText = ownerAuthorized
         ? '未完成：当前运行时没有配置飞书 CLI 用户授权接管能力。'
-        : '未完成：本机 lark-cli 用户身份由所有任务共享，只允许 Owner 发起授权。请联系 Owner 完成授权后再重试。';
+        : '未完成：本机 lark-cli 用户身份由所有任务共享，只允许 Owner 在本人私聊发起授权。已有其他执行步骤或附件时，请先核对结果，再单独发送未完成的任务。';
       let authorizationCardJson: string | undefined;
       const authorizationStatus: 'error' = 'error';
       let authorizationAuditStatus = ownerAuthorized ? 'host_missing' : 'owner_required';
@@ -6682,6 +7004,9 @@ async function handleMessage(
           try {
             const authorization = await authHost.beginAuthorization({
               challenge: feishuCliAuthorizationChallenge,
+              chatType: msg.address.chatType, sessionId: effectiveBinding.codepilotSessionId,
+              bindingId: effectiveBinding.id, requesterRole: 'owner',
+              workingDirectory: effectiveBinding.workingDirectory || store.getSession(effectiveBinding.codepilotSessionId)?.working_directory || '',
               text: rawText,
               channelType: adapter.channelType,
               chatId: msg.address.chatId,
@@ -6716,52 +7041,50 @@ async function handleMessage(
         ].join(' '),
       });
 
-      // 授权 challenge 一旦被治理层接管，模型正文中的二维码文字和本地图片声明均作废。
-      // streaming card 仅收口到高层状态，实际授权入口始终单独投递为交互卡。
+      // Only a confirmed interactive reply or the verified private CLI URL
+      // constitutes a delivered challenge. Neither is persisted in status text.
+      let deliveredChallenge = false;
+      if (authorizationCardJson && !taskAbort.signal.aborted) {
+        const sendChallenge = (text: string, card?: string) => deliver(adapter, {
+          address: msg.address, text, parseMode: 'plain', replyToMessageId: msg.messageId,
+          feishuCardJson: card, feishuRequireInteractive: card ? true : undefined,
+        }, { sessionId: effectiveBinding.codepilotSessionId, auditSummary: '飞书 CLI 本人授权入口' })
+          .then(receipt => receipt.ok, () => false);
+        deliveredChallenge = await sendChallenge(authorizationText, authorizationCardJson);
+        if (!deliveredChallenge && ownerAuthorized && !taskAbort.signal.aborted) {
+          deliveredChallenge = await sendChallenge('请打开飞书官方授权链接，完成后将继续原任务：\n'
+            + feishuCliAuthorizationChallenge.verificationUrl);
+        }
+        authorizationText = deliveredChallenge
+          ? '等待本人完成飞书授权，原任务尚未完成。'
+          : '未完成：未能确认飞书授权入口送达，请先核对机器人发卡权限。';
+        if (!deliveredChallenge) {
+          getBridgeContext().feishuOAuth?.cancelPending?.({ chatId: msg.address.chatId, userId: msg.address.userId, messageId: msg.messageId });
+        }
+      }
+      if (taskAbort.signal.aborted) return;
       let statusCardFinalized = false;
       if ((workflowCardStarted || lightStatusCardStarted) && adapter.onStreamEnd) {
         try {
-          statusCardFinalized = await adapter.onStreamEnd(
-            msg.address.chatId,
-            authorizationStatus,
-            authorizationText,
-            result.runSummary,
-            undefined,
-            undefined,
-            {
-              codepilotSessionId: effectiveBinding.codepilotSessionId,
-              sourceMessageId: msg.messageId,
-              sourceText: storedUserText,
-            },
-          );
-        } catch (error) {
-          console.warn('[bridge-manager] Feishu CLI auth status card finalize failed:', error instanceof Error ? error.message : error);
-        }
+          statusCardFinalized = await adapter.onStreamEnd(msg.address.chatId, authorizationStatus, authorizationText,
+            result.runSummary, undefined, undefined, {
+              codepilotSessionId: effectiveBinding.codepilotSessionId, sourceMessageId: msg.messageId,
+              sourceText: storedUserText, noticeOnly: true, startedAt: turnStartedAt,
+              pendingOutcome: deliveredChallenge || authorizationAuditStatus === 'reused'
+                ? '等待授权' : authorizationCardJson ? '投递失败' : undefined,
+            });
+        } catch { console.warn('[bridge-manager] Feishu CLI authorization status update failed'); }
       }
-      if (!statusCardFinalized || authorizationCardJson) {
-        const authorizationSend = await deliver(adapter, {
-          address: msg.address,
-          text: authorizationText,
-          parseMode: 'plain',
-          replyToMessageId: msg.messageId,
-          feishuCardJson: authorizationCardJson,
-        }, { sessionId: effectiveBinding.codepilotSessionId });
-        if (!authorizationSend.ok && authorizationCardJson) {
-          await deliver(adapter, {
-            address: msg.address,
-            text: [
-              authorizationText,
-              '',
-              `授权链接：${feishuCliAuthorizationChallenge.verificationUrl}`,
-              '',
-              '完成授权后我会自动继续原任务。',
-            ].join('\n'),
-            parseMode: 'plain',
-            replyToMessageId: msg.messageId,
-          }, { sessionId: effectiveBinding.codepilotSessionId });
-        }
+      if (!statusCardFinalized && !deliveredChallenge && !taskAbort.signal.aborted) {
+        const receipt = await deliver(adapter, { address: msg.address, text: authorizationText, parseMode: 'plain', replyToMessageId: msg.messageId },
+          { sessionId: effectiveBinding.codepilotSessionId, auditSummary: '飞书 CLI 授权状态' });
+        statusCardFinalized = receipt.ok;
       }
+      desktop?.end(taskAbort.signal.aborted ? 'cancelled' : deliveredChallenge || authorizationAuditStatus === 'reused'
+        ? 'authorization' : 'incomplete', authorizationCardJson ? deliveredChallenge : statusCardFinalized);
       recordConversationMemoryEvent(msg, effectiveBinding, 'assistant', authorizationText);
+      turnDelivery?.fail(new Error('platform_authorization_required'));
+      turnDeliverySettled = true;
       ack();
       return;
     }
@@ -6855,6 +7178,15 @@ async function handleMessage(
         });
       }
     }
+    // Recheck after a long model call. Never execute a bridge-owned action under an expired ceiling.
+    const dispatchAccess = getGroupAccess(msg.address, groupAccess);
+    const dispatchBlock = groupRestriction(rawText, dispatchAccess);
+    if (dispatchBlock) {
+      turnDelivery?.fail(new Error('group_denied_' + dispatchBlock.denied));
+      turnDeliverySettled = true;
+      await rejectGroupEntry(dispatchBlock, closeFeedbackNotice);
+      return;
+    }
     const providerVisibleResponseText = stickerCandidateAnalysisResult.text;
     const bridgeControlAction = providerVisibleResponseText
       ? await executeBridgeControlActionFromReply(providerVisibleResponseText, msg, rawText)
@@ -6868,7 +7200,7 @@ async function handleMessage(
         providerVisibleResponseText,
         msg,
         rawText,
-        verifiedStickerAction,
+        dispatchAccess.attachments ? verifiedStickerAction : undefined,
       )
       : { handled: false, text: '' };
     const scheduledTaskAction = !bridgeControlAction.handled && !artifactPromotionAction.handled && !directMessageAction.handled && providerVisibleResponseText
@@ -6909,13 +7241,21 @@ async function handleMessage(
       uiExecutionRequirement,
     );
     let preparedReply = responseText
-      ? await prepareBridgeReplyPayload(responseText, resolvedWorkingDirectory, accessibleWorkspaceDirectories, rawText)
+      ? await prepareBridgeReplyPayload(responseText, resolvedWorkingDirectory, accessibleWorkspaceDirectories, rawText,
+        Boolean(turnJournal) || !dispatchAccess.attachments)
       : null;
     const bridgeActionCardJson = bridgeControlAction.feishuCardJson
       || directMessageAction.feishuCardJson
       || scheduledTaskAction.feishuCardJson;
     if (preparedReply && bridgeActionCardJson) {
       preparedReply.feishuCardJson = bridgeActionCardJson;
+    }
+    if (!dispatchAccess.attachments && (preparedReply?.images.length || preparedReply?.files.length || preparedReply?.speech
+        || preparedReply?.cardHero || verifiedStickerAction || hasLeadingFeishuStickerHint(preparedReply?.text || ''))) {
+      verifiedStickerAction = undefined;
+      responseText = groupDenial(dispatchAccess, 'attachments');
+      preparedReply = { text: responseText, images: [], files: [], parseMode: 'plain' };
+      turnOutcomeError = new Error('group_denied_attachments');
     }
     if (preparedReply && !feishuDocRequest) {
       preparedReply = verifyPreparedReplyExecution(preparedReply, {
@@ -6937,24 +7277,38 @@ async function handleMessage(
         mentionIntentOptions: feishuMentionIntentOptions,
       });
       recordFeishuContextualMentionAudit(msg, contextualMentionVerification);
-      preparedReply = validateFeishuStructuredMentions(preparedReply, {
-        channelType: adapter.channelType,
-        message: msg,
-        additionalTrustedMentions: contextualMentionVerification.trustedMentions,
-      });
-      preparedReply = await resolveFeishuAgentSelectedMentions(adapter, preparedReply, {
-        channelType: adapter.channelType,
-        userText: rawText,
-        message: msg,
-        mentionIntentOptions: feishuMentionIntentOptions,
-      });
-      preparedReply = enforceFeishuMentionTargetSafety(preparedReply, {
-        channelType: adapter.channelType,
-        userText: rawText,
-        senderDisplayName: msg.address.displayName,
-        mentionIntentOptions: feishuMentionIntentOptions,
-        contextualResolution: contextualMentionVerification.resolution,
-      });
+      const mentionsCurrentSender = adapter.channelType === 'feishu'
+        && isCurrentFeishuSenderMentionRequest(rawText, feishuMentionIntentOptions);
+      if (mentionsCurrentSender) {
+        // “我”只使用当前发送者的核验回执，入站唤醒的机器人和模型目标均不参与。
+        const [senderMention] = contextualMentionVerification.trustedMentions;
+        preparedReply = {
+          ...preparedReply,
+          text: senderMention
+            ? preparedReply.text.replace(/<\/?at\b[^>]*>/giu, '')
+            : appendReplyEndMarker('原生 @ 未投递：无法核验本轮发送者在当前会话中的飞书身份。'),
+          mentions: senderMention ? [senderMention] : undefined,
+        };
+      } else {
+        preparedReply = validateFeishuStructuredMentions(preparedReply, {
+          channelType: adapter.channelType,
+          message: msg,
+          additionalTrustedMentions: contextualMentionVerification.trustedMentions,
+        });
+        preparedReply = await resolveFeishuAgentSelectedMentions(adapter, preparedReply, {
+          channelType: adapter.channelType,
+          userText: rawText,
+          message: msg,
+          mentionIntentOptions: feishuMentionIntentOptions,
+        });
+        preparedReply = enforceFeishuMentionTargetSafety(preparedReply, {
+          channelType: adapter.channelType,
+          userText: rawText,
+          senderDisplayName: msg.address.displayName,
+          mentionIntentOptions: feishuMentionIntentOptions,
+          contextualResolution: contextualMentionVerification.resolution,
+        });
+      }
       preparedReply = enforceFeishuAvatarEvidenceCompletion(preparedReply, rawData?.feishuAvatarEvidence);
     }
     if (workflowCardStarted) {
@@ -6993,7 +7347,7 @@ async function handleMessage(
     const providerSelectedStickerFileKey = stickerCandidateAnalysisResult.selectedFileKey
       || turnScopedAttachedStickerFileKey
       || (!isStickerMessage && providerRequestedStickerHint ? feishuStickerLibraryPreferredFileKey : '');
-    const deliveryResponseText = adapter.channelType === 'feishu'
+    const deliveryResponseText = adapter.channelType === 'feishu' && dispatchAccess.attachments
       ? isStickerMessage
         ? stickerSafeUserFacingResponseText
         : addFeishuStickerHintForExplicitRequest(
@@ -7027,6 +7381,101 @@ async function handleMessage(
         channelType: adapter.channelType,
       })
       : '';
+    clearLightStatusTimer();
+    const elapsedMs = Math.max(0, Date.now() - turnStartedAt);
+    const failedReply = result.hasError || isExplicitUnfinishedReplyText(outboundDeliveryResponseText);
+    const desktopOutcome = result.hasError ? 'failed' : failedReply || responseExecutionEvidence.evidenceSatisfied === false
+      ? 'incomplete' : responseExecutionEvidence.successfulToolResultCount > 0 ? 'executed'
+      : responseExecutionEvidence.toolUseCount > 0 ? 'incomplete' : responseText ? 'answered' : 'unknown';
+    let desktopDelivered = false;
+    if (!feishuDocRequest) desktop?.stage('delivering', desktopOutcome);
+    const compactAnswer = preferCompactAnswer && !workflowCardStarted && !lightStatusCardStarted && !failedReply
+      && !result.executionEvidence.toolUseCount && !result.executionEvidence.toolResultCount
+      && !result.executionEvidence.permissionRequestCount && !preparedReply?.feishuCardJson && !preparedReply?.mentions?.length
+      && !preparedReply?.images?.length && !preparedReply?.files?.length && !verifiedStickerAction
+      ? formatCompactFeishuAnswer(outboundDeliveryResponseText, elapsedMs, result.runSummary) : null;
+    const feishuRun = adapter.channelType === 'feishu' && !compactAnswer && !feishuDocRequest
+      ? { summary: result.runSummary, elapsedMs, failed: failedReply, sourceText: storedUserText } : undefined;
+    const durablePlan: import('./host.js').PreparedReplyDelivery = {
+      textTransport: 'response',
+      text: compactAnswer ?? outboundDeliveryResponseText,
+      parseMode: adapter.channelType === 'feishu' ? compactAnswer ? 'plain' : 'Markdown' : preparedReply?.parseMode || 'plain',
+      replyToMessageId: preparedReply?.replyTo || msg.messageId,
+      mentions: preparedReply?.mentions, feishuCardJson: preparedReply?.feishuCardJson,
+      verifiedMediaAction: verifiedStickerAction,
+      images: Array.from(new Set(preparedReply?.images || []))
+        .slice(0, getAutoReplyImageLimit()),
+      files: Array.from(new Set(preparedReply?.files || [])),
+    };
+    let durableSendStarted = false;
+    const sendDurableReply = async (plan: import('./host.js').PreparedReplyDelivery, streamCard: boolean) => {
+      durableSendStarted = true;
+      const attachmentsFirst = Boolean(turnJournal && streamCard && !feishuDocRequest
+        && adapter.channelType === 'feishu' && uiExecutionRequirement.kind === 'artifact_required'
+        && (plan.images.length || plan.files.length) && !isExplicitUnfinishedReplyText(plan.text));
+      const reportAttachmentFailure = async (failureText: string, offerRetry = false) => {
+        const mobileAction = offerRetry && !usesTransientWorkspaceOverride
+          ? redeliverTurnAction(mobileActor, msg.messageId, turnDelivery) : undefined;
+        const finalized = streamCard && (workflowCardStarted || lightStatusCardStarted) && adapter.onStreamEnd
+          ? await waitForReplyOperation(() => adapter.onStreamEnd!(msg.address.chatId, 'error', failureText,
+            result.runSummary, undefined, undefined, { startedAt: turnStartedAt, noticeOnly: true, pendingOutcome: '投递失败',
+              mobileAction, codepilotSessionId: effectiveBinding.codepilotSessionId, sourceMessageId: msg.messageId }), taskAbort.signal) : false;
+        if (!finalized) await waitForReplyOperation(() => deliver(adapter, { address: msg.address, text: failureText,
+          feishuRedeliveryAction: mobileAction,
+          feishuRun: result.runSummary ? { summary: result.runSummary, elapsedMs: Date.now() - turnStartedAt, failed: true } : undefined,
+          parseMode: 'plain', replyToMessageId: plan.replyToMessageId }, { sessionId: effectiveBinding.codepilotSessionId }), taskAbort.signal);
+      };
+      let attachmentSendStarted = false;
+      let textSendStarted = false;
+      const sendAttachment = async (send: () => Promise<SendResult>) => {
+        if (!canUseGroupFeature(msg.address, 'attachments')) throw new Error('group_denied_attachments');
+        attachmentSendStarted = true;
+        return send();
+      };
+      const dispatch = () => dispatchReplyDelivery({
+        plan, journal: turnJournal, signal: taskAbort.signal,
+        attachmentsFirst,
+        inspectAttachments: (files) => inspectReplyAttachments(files, getBridgeContext().artifactEncoding),
+        sendText: async () => {
+          textSendStarted = true;
+          if (streamCard && (workflowCardStarted || lightStatusCardStarted) && adapter.onStreamEnd) {
+            const finalized = await adapter.onStreamEnd(msg.address.chatId,
+              result.hasError || isExplicitUnfinishedReplyText(plan.text) ? 'error' : 'completed', plan.text,
+              result.runSummary, plan.mentions, verifiedStickerAction, {
+                startedAt: turnStartedAt,
+                codepilotSessionId: effectiveBinding.codepilotSessionId, sourceMessageId: msg.messageId, sourceText: storedUserText,
+              });
+            if (finalized && !agentChoiceCardAttached) return { ok: true };
+          }
+          return deliverResponse(adapter, msg.address, plan.text, effectiveBinding.codepilotSessionId,
+            plan.replyToMessageId, true, plan.parseMode, plan.mentions, plan.feishuCardJson, verifiedStickerAction, feishuRun);
+        },
+        sendImage: (file) => sendAttachment(() => adapter.sendLocalImage(msg.address.chatId, file, plan.replyToMessageId)),
+        sendFile: (file, index) => sendAttachment(() => sendJournaledLocalFile(adapter, msg.address, file, index,
+          plan.replyToMessageId, effectiveBinding.codepilotSessionId, turnJournal!)),
+      });
+      try {
+        const sent = await dispatch();
+        if (!sent.ok) throw new Error('final_reply_delivery_failed');
+        desktopDelivered = true;
+      } catch (error) {
+        if (attachmentSendStarted && !taskAbort.signal.aborted) {
+          // Seal execution before exposing a mobile delivery-only action. The notice is not an outbox receipt.
+          turnDelivery?.fail(error);
+        }
+        if (!taskAbort.signal.aborted && error instanceof ReplyAttachmentInspectionError) {
+          await reportAttachmentFailure('未完成：文件编码检查失败，未发送。');
+        } else if (!taskAbort.signal.aborted && (attachmentSendStarted || (attachmentsFirst && !textSendStarted))) {
+          await reportAttachmentFailure(attachmentSendStarted
+            ? '未完成：产物已生成，但飞书未确认附件送达。请先核对会话，再补交。'
+            : '未完成：发现了附件，但未能核验当前回合的路径或文件完整性，未发送。', attachmentSendStarted);
+        }
+        throw error;
+      }
+    };
+    if (turnJournal && !feishuDocRequest && !taskAbort.signal.aborted) {
+      await sendDurableReply(durablePlan, true);
+    }
     if (stickerSafeUserFacingResponseText) {
       recordConversationMemoryEvent(msg, effectiveBinding, 'assistant', stickerSafeUserFacingResponseText);
     } else if (safeProviderErrorText) {
@@ -7040,10 +7489,10 @@ async function handleMessage(
     clearLightStatusTimer();
     if (taskAbort.signal.aborted && activeTask?.interruptionFinalized) {
       cardFinalized = true;
-    } else if ((workflowCardStarted || lightStatusCardStarted) && adapter.onStreamEnd) {
+    } else if (!turnJournal && !(feishuDocRequest && responseText) && (workflowCardStarted || lightStatusCardStarted) && adapter.onStreamEnd) {
       try {
         const finalText = taskAbort.signal.aborted
-          ? DEFAULT_INTERRUPTED_CARD_TEXT
+          ? (messageLifecycleTask?.mobileCancel ? MOBILE_CANCELLED_TEXT : DEFAULT_INTERRUPTED_CARD_TEXT)
           : deliveryResponseText || safeProviderErrorText;
         // provider 流正常结束只代表传输成功；用户可见结果明确写着“未完成/失败”时，
         // 卡片状态和耐久 continuation 也必须记录为 error，不能展示紫色完成态。
@@ -7060,12 +7509,14 @@ async function handleMessage(
           preparedReply?.mentions,
           verifiedStickerAction,
           {
+            startedAt: turnStartedAt,
             codepilotSessionId: effectiveBinding.codepilotSessionId,
             sourceMessageId: msg.messageId,
             sourceText: storedUserText,
           },
         );
         if (status === 'interrupted' && activeTask) activeTask.interruptionFinalized = cardFinalized;
+        desktopDelivered = cardFinalized;
       } catch (err) {
         console.warn('[bridge-manager] Card finalize failed:', err instanceof Error ? err.message : err);
       }
@@ -7076,19 +7527,36 @@ async function handleMessage(
     let handledAsDoc = false;
     if (feishuDocRequest && adapter.channelType === 'feishu' && responseText) {
       handledAsDoc = true;
+      const presentDocumentResult = async (text: string, failed: boolean) => {
+        desktop?.stage('delivering', failed ? 'incomplete' : 'executed');
+        if (turnJournal) return sendDurableReply({
+          ...durablePlan, text, ...(failed ? { images: [], files: [] } : {}),
+        }, true);
+        if (taskAbort.signal.aborted) return;
+        // The provider's Markdown was just a draft. Wait for the real document
+        // receipt before closing the original card, including on legacy hosts.
+        if (lightStatusCardStarted && adapter.onStreamEnd) {
+          const finalized = await adapter.onStreamEnd(msg.address.chatId, failed ? 'error' : 'completed', text,
+            result.runSummary, undefined, undefined, { sourceMessageId: msg.messageId, noticeOnly: true, startedAt: turnStartedAt })
+            .catch(() => false);
+          desktopDelivered = finalized;
+          if (finalized || taskAbort.signal.aborted) return;
+        }
+        const receipt = await deliver(adapter, { address: msg.address, text, parseMode: 'plain', replyToMessageId: msg.messageId },
+          { sessionId: effectiveBinding.codepilotSessionId });
+        desktopDelivered = receipt.ok;
+      };
       const createDoc = (adapter as BaseChannelAdapter & {
         createDocumentFromMarkdown?: (markdown: string, options?: { title?: string; ownerUserId?: string }) => Promise<{ documentId?: string; title: string; url: string }>;
       }).createDocumentFromMarkdown;
 
       if (typeof createDoc !== 'function') {
-        await deliver(adapter, {
-          address: msg.address,
-          text: buildFeishuDocumentFailureMessage('当前飞书适配器未提供文档创建能力。'),
-          parseMode: 'plain',
-          replyToMessageId: msg.messageId,
-        }, { sessionId: effectiveBinding.codepilotSessionId });
+        turnOutcomeError = new Error('document_creation_unavailable');
+        await presentDocumentResult(buildFeishuDocumentFailureMessage('当前飞书适配器未提供文档创建能力。'), true);
       } else {
+        let documentOperationStarted = false;
         try {
+          if (!getGroupAccess(msg.address).tools) throw new Error('群聊文档写入权限已变更');
           const ownerUserId = getConfiguredOwnerIds(adapter.channelType)[0];
           const creationPlan = buildFeishuDocumentCreationPlan({
             markdown: userFacingResponseText || responseText,
@@ -7099,59 +7567,63 @@ async function handleMessage(
             workspace: resolvedWorkingDirectory,
             sourceText: rawText,
           });
-          const docInfo = await createDoc.call(adapter, creationPlan.markdown, creationPlan.createOptions);
-          recordFeishuDocumentMemory(store, buildFeishuDocumentRecordInput(creationPlan, docInfo));
-          const guideInfo = await syncFeishuDocumentGuideBestEffort(
-            adapter,
-            store,
-            ownerUserId,
-          );
-          await deliver(adapter, {
-            address: msg.address,
-            text: buildFeishuDocumentSuccessMessage(docInfo, guideInfo),
-            parseMode: 'plain',
-            replyToMessageId: msg.messageId,
-          }, { sessionId: effectiveBinding.codepilotSessionId });
+          const documentMemory = getBridgeContext().documentMemory;
+          if (!documentMemory) throw new Error('文档索引服务未配置，尚未创建云文档');
+          // Validate local storage before starting the external create side effect.
+          documentMemory.list();
+          await turnJournal?.prepareDocumentRecovery?.(durablePlan);
+          const create = () => createDoc.call(adapter, creationPlan.markdown, creationPlan.createOptions);
+          documentOperationStarted = true;
+          const docInfo = await waitForReplyOperation(() => turnJournal?.guardEffect
+            ? turnJournal.guardEffect('document:create', create) : create(), turnJournal ? taskAbort.signal : undefined);
+          let recorded = false;
+          try {
+            documentMemory.record(buildFeishuDocumentRecordInput(creationPlan, docInfo));
+            recorded = true;
+          } catch {
+            console.warn('[bridge-manager] Created document could not be recorded in the document index');
+          }
+          const syncGuide = () => syncFeishuDocumentGuideBestEffort(adapter, store, ownerUserId);
+          const guideInfo = recorded ? await waitForReplyOperation(() => turnJournal?.guardEffect
+            ? turnJournal.guardEffect('document:guide', syncGuide) : syncGuide(), turnJournal ? taskAbort.signal : undefined) : null;
+          await presentDocumentResult(recorded ? buildFeishuDocumentSuccessMessage(docInfo, guideInfo)
+            : buildFeishuDocumentIndexFailureMessage(docInfo), false);
         } catch (err) {
-          await deliver(adapter, {
-            address: msg.address,
-            text: buildFeishuDocumentFailureMessage(err),
-            parseMode: 'plain',
-            replyToMessageId: msg.messageId,
-          }, { sessionId: effectiveBinding.codepilotSessionId });
+          turnOutcomeError = err;
+          if (durableSendStarted || taskAbort.signal.aborted) throw err;
+          await presentDocumentResult(buildFeishuDocumentFailureMessage(turnJournal && documentOperationStarted
+            ? '云文档操作结果未确认，请先核对平台记录，避免重复创建。' : err), true);
         }
       }
     }
 
-    if (responseText) {
+    if (!turnJournal && responseText) {
       if ((!cardFinalized || agentChoiceCardAttached) && !handledAsDoc) {
         updateBridgeRuntimeActiveRequest(activeRequest, 'reply_sending');
-        await deliverResponse(
+        const receipt = await deliverResponse(
           adapter,
           msg.address,
-          outboundDeliveryResponseText,
+          durablePlan.text,
           effectiveBinding.codepilotSessionId,
           preparedReply?.replyTo || msg.messageId,
           true,
-          preparedReply?.parseMode,
+          durablePlan.parseMode,
           preparedReply?.mentions,
           preparedReply?.feishuCardJson,
           verifiedStickerAction,
+          feishuRun,
         );
+        desktopDelivered = receipt.ok;
       }
-      const localImagePaths = Array.from(new Set([
-        ...(preparedReply?.images || []),
-        ...extractLocalImagePaths(
-          responseText,
-          resolvedWorkingDirectory,
-          accessibleWorkspaceDirectories,
-        ),
-      ]));
+      const localImagePaths = Array.from(new Set(preparedReply?.images || []));
       const localFilePaths = Array.from(new Set(preparedReply?.files || []));
+      if (localImagePaths.length && typeof adapter.sendLocalImage !== 'function') desktopDelivered = false;
       if (localImagePaths.length > 0 && typeof adapter.sendLocalImage === 'function') {
         for (const imagePath of localImagePaths.slice(0, getAutoReplyImageLimit())) {
+          if (!canUseGroupFeature(msg.address, 'attachments')) throw new Error('group_denied_attachments');
           const imageSend = await adapter.sendLocalImage(msg.address.chatId, imagePath, msg.messageId);
           if (!imageSend.ok) {
+            desktopDelivered = false;
             console.warn(`[bridge-manager] Failed to send local image: ${imagePath}`, imageSend.error);
           }
         }
@@ -7161,10 +7633,13 @@ async function handleMessage(
           const failedLocalFiles: Array<{ name: string; error: string }> = [];
           const uploadedFileNotices: string[] = [];
           for (const filePath of localFilePaths) {
+            if (!canUseGroupFeature(msg.address, 'attachments')) throw new Error('group_denied_attachments');
             const fileSend = await (adapter as BaseChannelAdapter & { sendLocalFile: (chatId: string, filePath: string, replyToMessageId?: string) => Promise<SendResult>; }).sendLocalFile(msg.address.chatId, filePath, msg.messageId);
             if (!fileSend.ok) {
               if (needsArtifactLinkDelivery(adapter, filePath, fileSend.error || '')) {
                 try {
+                  const uploadAccess = getGroupAccess(msg.address);
+                  if (!uploadAccess.documents || !uploadAccess.attachments) throw new Error('群聊限制了文件上传');
                   const artifactMode = getArtifactDeliveryConfig().mode;
                   if (artifactMode === 'feishu_docx' && adapter.channelType === 'feishu') {
                     const platformLink = await adapter.uploadLocalFileForLink(filePath);
@@ -7194,14 +7669,16 @@ async function handleMessage(
             }
           }
           if (uploadedFileNotices.length > 0) {
-            await deliver(adapter, {
+            const receipt = await deliver(adapter, {
               address: msg.address,
               text: appendReplyEndMarker(uploadedFileNotices.join('\n\n')),
               parseMode: 'plain',
               replyToMessageId: msg.messageId,
             }, { sessionId: effectiveBinding.codepilotSessionId });
+            desktopDelivered = desktopDelivered && receipt.ok;
           }
           if (failedLocalFiles.length > 0) {
+            desktopDelivered = false;
             await deliver(adapter, {
               address: msg.address,
               text: appendReplyEndMarker(`部分文件未能直接发送：\n${failedLocalFiles.map((file) => `- ${file.name}: ${file.error}`).join('\n')}`),
@@ -7210,6 +7687,7 @@ async function handleMessage(
             }, { sessionId: effectiveBinding.codepilotSessionId });
           }
         } else {
+          desktopDelivered = false;
           await deliver(adapter, {
             address: msg.address,
             text: appendReplyEndMarker(`文件输出：\n${localFilePaths.map((filePath) => `- ${filePath}`).join('\n')}`),
@@ -7218,17 +7696,18 @@ async function handleMessage(
           }, { sessionId: effectiveBinding.codepilotSessionId });
         }
       }
-    } else if (result.hasError) {
+    } else if (!turnJournal && result.hasError) {
       if (!cardFinalized && safeProviderErrorText && shouldSendProviderErrorNotice({
         channelType: adapter.channelType,
         chatId: msg.address.chatId,
       })) {
-        await deliver(adapter, {
+        const receipt = await deliver(adapter, {
           address: msg.address,
           text: safeProviderErrorText,
           parseMode: 'plain',
           replyToMessageId: msg.messageId,
         }, { sessionId: effectiveBinding.codepilotSessionId });
+        desktopDelivered = receipt.ok;
       } else if (!cardFinalized) {
         try {
           store.insertAuditLog({
@@ -7242,7 +7721,28 @@ async function handleMessage(
       }
     }
 
-    if (!taskAbort.signal.aborted) {
+    const finalOutcomeError = turnOutcomeError || (result.hasError || isExplicitUnfinishedReplyText(durablePlan.text)
+      ? new Error(result.errorMessage || 'execution_unfinished') : undefined);
+    if (taskAbort.signal.aborted) desktop?.end('cancelled', desktopDelivered);
+    else if (finalOutcomeError) desktop?.end(result.hasError ? 'failed' : 'incomplete', desktopDelivered);
+    else desktop?.finish(desktopDelivered);
+    if (turnDelivery) {
+      if (taskAbort.signal.aborted) turnDelivery.cancel();
+      else if (finalOutcomeError) turnDelivery.fail(finalOutcomeError);
+      else turnDelivery.complete();
+      turnDeliverySettled = true;
+    }
+    if (finalOutcomeError) {
+      auditTerminalState = 'failed';
+      failBridgeRuntimeRequest(finalOutcomeError, activeRequest);
+    }
+
+    if (!taskAbort.signal.aborted && standaloneAdvice && !finalOutcomeError
+      && !responseExecutionEvidence.toolUseCount && !responseExecutionEvidence.toolResultCount) {
+      await recordSelfMaintenanceSkipSafely({
+        phase: 'outcome', sessionId: effectiveBinding.codepilotSessionId, reason: 'standalone_advice',
+      });
+    } else if (!taskAbort.signal.aborted && groupAccess.tools && dispatchAccess.tools) {
       const maintainedAssistantText = stickerSafeUserFacingResponseText || safeProviderErrorText || result.responseText;
       await runSelfMaintenanceSafely({
         phase: 'outcome',
@@ -7268,7 +7768,7 @@ async function handleMessage(
     // Persist the actual SDK session ID for future resume.
     // If the result has an error and no session ID was captured, clear the
     // stale ID so the next message starts fresh instead of retrying a broken resume.
-    if (effectiveBinding.id) {
+    if (effectiveBinding.id && !standaloneAdvice && groupAccess.tools) {
       try {
         if (usesTransientWorkspaceOverride) {
           store.updateChannelBinding(effectiveBinding.id, { sdkSessionId: '' });
@@ -7280,12 +7780,21 @@ async function handleMessage(
         }
       } catch { /* best effort */ }
     }
-    auditTerminalState = 'completed';
+    if (auditTerminalState !== 'failed') auditTerminalState = 'completed';
   } catch (err) {
+    if (taskAbort.signal.aborted) desktop?.end('cancelled');
+    else if (desktop?.progress.current().stage === 'delivering') desktop.finish();
+    else desktop?.end('failed');
+    turnDelivery?.fail(err);
+    turnDeliverySettled = true;
     auditTerminalState = 'failed';
     failBridgeRuntimeRequest(err, activeRequest);
     throw err;
   } finally {
+    if (turnDelivery && !turnDeliverySettled) {
+      if (taskAbort.signal.aborted) turnDelivery.cancel();
+      else turnDelivery.fail(new Error('turn_delivery_not_completed'));
+    }
     progressPulse?.stop();
     clearLightStatusTimer();
 
@@ -7301,7 +7810,7 @@ async function handleMessage(
     // If task was aborted and streaming card is still active, finalize as interrupted
     if ((workflowCardStarted || lightStatusCardStarted) && adapter.onStreamEnd && taskAbort.signal.aborted && !activeTask?.interruptionFinalized) {
       try {
-        const finalized = await adapter.onStreamEnd(msg.address.chatId, 'interrupted', DEFAULT_INTERRUPTED_CARD_TEXT, undefined, undefined, undefined, {
+        const finalized = await adapter.onStreamEnd(msg.address.chatId, 'interrupted', messageLifecycleTask?.mobileCancel ? MOBILE_CANCELLED_TEXT : DEFAULT_INTERRUPTED_CARD_TEXT, undefined, undefined, undefined, {
           codepilotSessionId: effectiveBinding.codepilotSessionId,
           sourceMessageId: msg.messageId,
           sourceText: rawText,
@@ -7316,7 +7825,9 @@ async function handleMessage(
     adapter.onMessageEnd?.(msg.address.chatId);
     // Commit the offset only after full processing (success or failure)
     ack();
+    desktop?.end(taskAbort.signal.aborted ? 'cancelled' : 'failed', activeTask?.interruptionFinalized);
   }
+  } finally { desktop?.end('failed'); }
 }
 
 /**
@@ -7369,28 +7880,7 @@ async function handleCommand(
 
   switch (command) {
     case '/start':
-      response = [
-        '<b>CodePilot Bridge</b>',
-        '',
-        'Send any message to interact with Claude.',
-        '',
-        '<b>Commands:</b>',
-        '/new [project_or_path] - Start new session (operator)',
-        '/bind &lt;session_id&gt; - Bind to existing session (operator)',
-        '/cwd &lt;project_or_path&gt; - Change working directory (operator)',
-        '/mode plan|code|ask - Change mode (operator)',
-        '/status - Show current status (operator)',
-        '/whoami - Show current Feishu sender IDs',
-        '/feishu - Show Feishu developer platform capability and scope diagnostics (owner)',
-        '/docs - List generated Feishu documents (operator)',
-        '/projects - List available workspaces (operator)',
-        '/sessions - List recent sessions (operator)',
-        '/remind 10分钟后 内容 - Create a bridge-managed reminder',
-        '/ext search|install|remove <关键词或URL> - Manage extension catalog',
-        '/stop - Stop current session (operator)',
-        '/perm allow|allow_session|deny &lt;id&gt; - Respond to permission',
-        '/help - Show this help',
-      ].join('\n');
+      response = escapeHtml(buildBridgeCommandHelpLines().join('\n'));
       break;
 
     case '/remind': {
@@ -7454,7 +7944,7 @@ async function handleCommand(
     }
 
     case '/new': {
-      // Abort any running task on the current session before creating a new one
+      if (args) return handleWorkspaceChatCommand(adapter, msg, { kind: 'switch', target: text.slice(parts[0].length).trim() }, true);
       const oldBinding = router.resolve(msg.address);
       const st = getState();
       const oldTask = st.activeTasks.get(oldBinding.codepilotSessionId);
@@ -7462,28 +7952,13 @@ async function handleCommand(
         await interruptActiveBridgeTask(oldBinding.codepilotSessionId, '已中断：正在切换到新的会话，本次执行已停止。');
         st.activeTasks.delete(oldBinding.codepilotSessionId);
       }
-
-      let workDir: string | undefined;
-      if (args) {
-        const resolved = resolveWorkspaceArgumentForMessage(args, msg);
-        if (!resolved.path) {
-          if (resolved.error === 'ambiguous' && resolved.matches) {
-            response = `Workspace is ambiguous. Use an absolute path.\n${resolved.matches.map((entry) => `<code>${escapeHtml(entry)}</code>`).join('\n')}`;
-          } else if (resolved.error === 'not_allowed') {
-            response = 'Path is outside the configured workspace roots.';
-          } else {
-            response = 'Workspace not found. Use /projects to list available workspaces.';
-          }
-          break;
-        }
-        workDir = resolved.path;
-      }
-      const binding = router.createBinding(msg.address, workDir);
+      const binding = router.createBinding(msg.address);
       response = `New session created.\nSession: <code>${binding.codepilotSessionId.slice(0, 8)}...</code>\nCWD: <code>${escapeHtml(binding.workingDirectory || '~')}</code>`;
       break;
     }
 
     case '/bind': {
+      if (adapter.channelType === 'feishu') { response = '请由 Owner 在原飞书私聊中发送 /sessions 选择会话。'; break; }
       if (!args) {
         response = 'Usage: /bind &lt;session_id&gt;';
         break;
@@ -7502,25 +7977,8 @@ async function handleCommand(
     }
 
     case '/cwd': {
-      if (!args) {
-        response = 'Usage: /cwd <project_name_or_absolute_path>';
-        break;
-      }
-      const resolved = resolveWorkspaceArgumentForMessage(args, msg);
-      if (!resolved.path) {
-        if (resolved.error === 'ambiguous' && resolved.matches) {
-          response = `Workspace is ambiguous. Use an absolute path.\n${resolved.matches.map((entry) => `<code>${escapeHtml(entry)}</code>`).join('\n')}`;
-        } else if (resolved.error === 'not_allowed') {
-          response = 'Path is outside the configured workspace roots.';
-        } else {
-          response = 'Workspace not found. Use /projects to list available workspaces.';
-        }
-        break;
-      }
-      const binding = router.resolve(msg.address);
-      router.updateBinding(binding.id, { workingDirectory: resolved.path, sdkSessionId: '' });
-      response = `Working directory set to <code>${escapeHtml(resolved.path)}</code>`;
-      break;
+      return handleWorkspaceChatCommand(adapter, msg,
+        args ? { kind: 'switch', target: text.slice(parts[0].length).trim() } : { kind: 'list' });
     }
 
     case '/mode': {
@@ -7577,17 +8035,16 @@ async function handleCommand(
     }
 
     case '/docs': {
-      response = escapeHtml(renderFeishuDocumentMemoryList(store));
+      response = escapeHtml(readFeishuDocumentMemoryEvidence(getBridgeContext().documentMemory).text);
       break;
     }
 
     case '/projects': {
-      const binding = router.resolve(msg.address);
-      response = renderWorkspaceSummaryLines(binding.workingDirectory).join('\n');
-      break;
+      return handleWorkspaceChatCommand(adapter, msg, { kind: 'list' });
     }
 
     case '/sessions': {
+      if (adapter.channelType === 'feishu') { response = '请由 Owner 在原飞书私聊中发送 /sessions 查看会话。'; break; }
       const bindings = router.listBindings(adapter.channelType);
       if (bindings.length === 0) {
         response = 'No sessions found.';
@@ -7602,17 +8059,45 @@ async function handleCommand(
       break;
     }
 
+    case '/authstatus': {
+      response = adapter.channelType === 'feishu' && msg.address.chatType === 'p2p' && msg.address.userId
+        ? getBridgeContext().feishuOAuth?.pendingStatus?.(msg.address) || '没有可查询的授权续办记录。'
+        : '请在发起授权的飞书私聊中查看。';
+      break;
+    }
+
+    case '/authcancel': {
+      if (adapter.channelType !== 'feishu' || !isFreshFeishuPrivateUserText(msg) || args || msg.attachments?.length) {
+        response = '请在原飞书私聊单独发送 /authcancel。';
+        break;
+      }
+      const cancelled = getBridgeContext().feishuOAuth?.cancelPending?.({
+        chatId: msg.address.chatId, userId: msg.address.userId,
+      }) || 0;
+      response = cancelled ? `已取消你的 ${cancelled} 项待续任务。` : '当前没有可取消的待续任务。';
+      break;
+    }
+
     case '/stop': {
+      const panelCancelled = adapter.channelType === 'feishu' && msg.address.chatType === 'p2p'
+        && cancelPanelActions(msg.address.chatId, { userId: msg.address.userId });
+      const projectCancelled = adapter.channelType === 'feishu' && msg.address.chatType === 'p2p'
+        && cancelProjectActions(msg.address.chatId, { userId: msg.address.userId });
+      const cancelled = adapter.channelType === 'feishu' && msg.address.chatType === 'p2p'
+        ? getBridgeContext().feishuOAuth?.cancelPending?.(msg.address) || 0 : 0;
       const binding = router.resolve(msg.address);
       const st = getState();
       const taskAbort = st.activeTasks.get(binding.codepilotSessionId);
       if (taskAbort) {
         await interruptActiveBridgeTask(binding.codepilotSessionId, '已中断：用户已请求停止当前任务。');
         st.activeTasks.delete(binding.codepilotSessionId);
-        response = 'Stopping current task...';
+        response = '已请求停止当前任务。';
       } else {
-        response = 'No task is currently running.';
+        response = '当前没有正在执行的任务。';
       }
+      if (cancelled) response += ` 已取消 ${cancelled} 项待授权或待续办任务。`;
+      if (panelCancelled) response += ' 已撤销中控待确认操作；已派发的变更请刷新核对。';
+      if (projectCancelled) response = (taskAbort || cancelled ? response + ' ' : '') + '已撤销待确认的拉取并请求停止在途操作；已派发的结果请核对仓库。';
       break;
     }
 
@@ -7642,26 +8127,7 @@ async function handleCommand(
     }
 
     case '/help':
-      response = [
-        '<b>CodePilot Bridge Commands</b>',
-        '',
-        '/new [project_or_path] - Start new session (operator)',
-        '/bind &lt;session_id&gt; - Bind to existing session (operator)',
-        '/cwd &lt;project_or_path&gt; - Change working directory (operator)',
-        '/mode plan|code|ask - Change mode (operator)',
-        '/status - Show current status (operator)',
-        '/whoami - Show current Feishu sender IDs',
-        '/feishu - Show Feishu developer platform capability and scope diagnostics (owner)',
-        '/docs - List generated Feishu documents (operator)',
-        '/projects - List available workspaces (operator)',
-        '/sessions - List recent sessions (operator)',
-        '/remind 10分钟后 内容 - Create a bridge-managed reminder',
-        '/ext search|install|remove &lt;关键词或URL&gt; - Manage extension catalog',
-        '/stop - Stop current session (operator)',
-        '/perm allow|allow_session|deny &lt;id&gt; - Respond to permission request',
-        '1/2/3 - Quick permission reply (Feishu/QQ/WeChat, single pending)',
-        '/help - Show this help',
-      ].join('\n');
+      response = escapeHtml(buildBridgeCommandHelpLines().join('\n'));
       break;
 
     default:

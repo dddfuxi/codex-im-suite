@@ -2,6 +2,9 @@ import path from 'node:path';
 
 import type { OutboundMention } from '../types.js';
 import { parseChoicePrompt, type ChoicePrompt } from './choice-prompts.js';
+import { parseSpeechReplyDirective, parseSpeechReferenceVoiceAction, type SpeechReplyDirective, type SpeechReferenceVoiceAction } from './speech-policy.js';
+import { parseSingingReplyDirective, type SingingReplyDirective } from './singing-policy.js';
+import { parseAnalysisView, type AnalysisView } from './analysis-view.js';
 import {
   ARTIFACT_PROMOTION_ACTION_FENCE,
   BRIDGE_CONTROL_ACTION_FENCE,
@@ -29,6 +32,12 @@ export interface FinalReplyEnvelope {
   mention_targets?: string[];
   reply_to?: string;
   choice_prompt?: ChoicePrompt;
+  speech?: SpeechReplyDirective;
+  speech_action?: SpeechReferenceVoiceAction;
+  singing?: SingingReplyDirective;
+  analysis_view?: AnalysisView;
+  /** Reserved interaction protocols are not executable; retain only their presence for conflict checks. */
+  unsupportedInteraction?: boolean;
 }
 
 export interface DeliveryCandidatePayload {
@@ -42,6 +51,10 @@ export interface DeliveryCandidatePayload {
   replyTo?: string;
   feishuCardJson?: string;
   choicePrompt?: ChoicePrompt;
+  speech?: SpeechReplyDirective;
+  analysisView?: AnalysisView;
+  /** Local candidate only; a channel must upload and validate before producing an image key. */
+  cardHero?: { imagePath: string; alt: string };
 }
 
 export interface DeliveryCandidateStatus {
@@ -113,6 +126,11 @@ function parseEnvelopeObject(candidate: unknown): FinalReplyEnvelope | null {
     mention_targets: parseEnvelopeMentionTargets(raw.mentions),
     reply_to: typeof raw.reply_to === 'string' && raw.reply_to.trim() ? raw.reply_to.trim() : undefined,
     choice_prompt: parseChoicePrompt(raw.choices, raw.choice_title),
+    speech: parseSpeechReplyDirective(raw.speech),
+    speech_action: parseSpeechReferenceVoiceAction(raw.speech_action),
+    singing: parseSingingReplyDirective(raw.singing),
+    analysis_view: parseAnalysisView(raw.analysis_view),
+    unsupportedInteraction: raw.choice_flow !== undefined || raw.choice_session !== undefined || undefined,
   };
 }
 
@@ -188,7 +206,7 @@ export function stripDeliveryProtocolArtifacts(text: string): string {
   let cleaned = text;
   for (const fence of fences) {
     cleaned = cleaned.replace(
-      new RegExp(String.raw`\`\`\`${fence}\b[\s\S]*?\`\`\``, 'gi'),
+      new RegExp(String.raw`\`\`\`${fence}\b[\s\S]*?(?:\`\`\`|$)`, 'gi'),
       '\n',
     );
   }
@@ -266,6 +284,8 @@ function payloadFromEnvelope(
     mentionTargets: envelope.mention_targets,
     replyTo: envelope.reply_to,
     choicePrompt: envelope.choice_prompt,
+    speech: envelope.speech,
+    analysisView: envelope.analysis_view,
   }, envelope.kind !== 'text');
 }
 
@@ -290,7 +310,9 @@ export function prepareDeliveryCandidate(
     payload: { text: safeVisible, parseMode: 'plain', images: [], files: [] },
     status: { parsed: false, kind: null, usedRawFallback: true, usedLegacyCompactor: false },
   };
-  const compacted = compactBridgeReplyForDelivery(stripDeliveryProtocolArtifacts(text) || text);
+  // A rejected envelope may contain local paths or action arguments. Never resurrect it as fallback text.
+  const compacted = compactBridgeReplyForDelivery(stripDeliveryProtocolArtifacts(text))
+    || (text.trim() ? '未完成：回复格式异常，未获得可展示的内容。' : '');
   return {
     payload: { text: compacted, parseMode: 'plain', images: [], files: [] },
     status: { parsed: false, kind: null, usedRawFallback: false, usedLegacyCompactor: true },

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { isCurrentProjectPull, isDevelopmentRequest, classifyExecutionRequirement } from '../../lib/bridge/execution-requirement.js';
+import { resolveTurnWorkspacePlan } from '../../lib/bridge/workspace-plan.js';
 
 async function loadWorkspacePlanModule() {
   try {
@@ -10,6 +12,59 @@ async function loadWorkspacePlanModule() {
 }
 
 describe('TurnWorkspacePlan', () => {
+  it('separates Owner development from a tutorial, ordinary chat and explicit read-only requests', () => {
+    const development = (userText: string) => isDevelopmentRequest(userText, classifyExecutionRequirement({ userText, workingDirectory: 'C:\\Example' }).kind);
+    for (const userText of ['帮我修一下这个 bug', '跑一遍单测', '把这个按钮改成蓝色', 'npm run build', '重构这个模块', 'Please implement the plan.']) {
+      assert.equal(development(userText), true, userText);
+    }
+    for (const userText of ['如何创建文本文件？', '只读检查当前项目，不要修改', '帮我写一首诗', '不要编译，只解释这个错误', 'Why did the build fail?', '谁是你的开发者？']) {
+      assert.equal(development(userText), false, userText);
+    }
+    assert.equal(isCurrentProjectPull('pull到最新'), true);
+    assert.equal(classifyExecutionRequirement({ userText: 'pull到最新' }).kind, 'tool_required');
+    assert.equal(isCurrentProjectPull('如何执行 git pull？'), false);
+  });
+
+  it('uses explicit edit clauses, not a leading inspection, a scoped limit or an action mentioned in a question', () => {
+    const classify = (userText: string) => classifyExecutionRequirement({ userText, workingDirectory: 'C:\\Example' }).kind;
+    for (const text of ['先看一下项目结构，再修复登录问题，不要提交', '先看一下项目结构，再修复登录问题',
+      '修复当前项目 bug，不要提交', '修复一下这个问题，不要修改无关文件', '分析一下问题并修复这个 bug',
+      '给登录按钮加个动画', '把标题换成中文', '帮我优化一下界面', '加一行日志', '解决这个报错',
+      '按照你的计划实施', '修复只读模式 bug', '修改项目权限校验代码', '修复登录问题，不要提交或推送',
+      '先核对权限，再改 README.md', '先查看项目结构再优化界面，不动其他文件']) {
+      for (const kind of [classify(text), 'none', 'local_read_required'] as const) {
+        assert.equal(isDevelopmentRequest(text, kind), true, text + ' / ' + kind);
+      }
+      assert.equal(isDevelopmentRequest(text, 'input_evidence_required'), false);
+    }
+    for (const text of ['查看项目最近的提交记录', '查看 git 提交历史', '项目里的 bug 修复了吗？', '当前项目编译成功了吗？',
+      '这个项目的代码怎么修改？', '如何修复这个 bug', '只读检查，分析一下问题并修复这个 bug', '先看一下项目结构，不要修改',
+      '先给我方案，再修改代码', '不要修复登录问题', '解释“检查项目，再修改代码”的意思', '继续', '不要提交',
+      '你能修改项目代码吗', '项目能不能改读写权限', '项目里有哪些测试', '看看上次修改了哪些文件',
+      '只做分析，不要实际执行', '不要动代码，先看一下项目结构，再修复登录问题', '不要对项目做任何修改',
+      '如何先看项目结构再修复登录问题', '只给我一个方案：修复登录问题', '不修改代码，列出失败原因', '不要提交和修改项目文件']) {
+      for (const kind of [classify(text), 'none', 'tool_required', 'local_read_required'] as const) {
+        assert.equal(isDevelopmentRequest(text, kind), false, text + ' / ' + kind);
+      }
+    }
+  });
+
+  it('requires a matching structured primary and never lends its grant to other roots', () => {
+    const root = 'C:\\Example Project';
+    const project = { id: 'app', workspaceRoot: root, type: 'node' as const, accessMode: 'read_write' as const, displayName: 'App', enabled: true };
+    const options = { currentWorkingDirectory: root, writablePrimaryProjectId: 'app',
+      registeredProjects: [project, { ...project, id: 'second', workspaceRoot: 'D:\\Other' }],
+      registeredRoots: [root], deniedRoots: [{ path: 'E:\\Restricted', reason: 'private' }] };
+    const plan = (prompt: string) => resolveTurnWorkspacePlan({ ...options, prompt });
+    assert.equal(plan('修改 "C:\\Example Project\\src\\main.ts"').primaryWorkspace.accessMode, 'read_write');
+    for (const path of ['D:\\Other', 'D:\\Unregistered', 'E:\\Restricted']) {
+      const result = plan('同时修改 ' + path);
+      assert.equal(result.primaryWorkspace.accessMode, 'read_only');
+      assert.ok(result.temporaryMounts.every(mount => mount.accessMode === 'read_only'));
+    }
+    assert.equal(resolveTurnWorkspacePlan({ ...options, prompt: '修改', writablePrimaryProjectId: 'second' }).primaryWorkspace.accessMode, 'read_only');
+    assert.throws(() => resolveTurnWorkspacePlan({ ...options, prompt: '修改', registeredProjects: [{ ...project, enabled: false }] }), /no safe primary/);
+  });
   it('mounts only the current workspace when no explicit project is referenced', async () => {
     const module = await loadWorkspacePlanModule();
     assert.ok(module, 'workspace plan module should exist');

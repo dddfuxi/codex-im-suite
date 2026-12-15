@@ -6,7 +6,217 @@
  * interfaces to use the bridge.
  */
 
-import type { ChannelAddress, ChannelBinding, ChannelType, OutboundMention } from './types.js';
+import type { ChannelAddress, ChannelBinding, ChannelType, OutboundMention, OutboundMessage, SendResult, VerifiedMediaAction } from './types.js';
+export type { FeishuDocumentMemoryHost, FeishuDocumentMemoryInput, FeishuDocumentMemoryEntry, FeishuDocumentMemoryIndex, FeishuDocumentGuideMeta } from './feishu-document-memory.js';
+
+/** Trusted host-owned final payload. It contains no executable action blocks. */
+export interface PreparedReplyDelivery {
+  textTransport?: 'response';
+  text: string;
+  parseMode: OutboundMessage['parseMode'];
+  replyToMessageId?: string;
+  mentions?: OutboundMention[];
+  feishuCardJson?: string;
+  verifiedMediaAction?: VerifiedMediaAction;
+  images: string[];
+  files: string[];
+}
+
+/** Persist the plan before dispatch, and checkpoint each platform send separately. */
+export interface ReplyDeliveryJournal {
+  prepare(plan: PreparedReplyDelivery): Promise<void>;
+  dispatch(partId: string, send: () => Promise<SendResult>): Promise<SendResult>;
+  /** Freeze safe attachment identities before a cloud document is created. */
+  prepareDocumentRecovery?(plan: PreparedReplyDelivery): Promise<void>;
+  /** Revalidate pending attachment paths and hashes before allowing an inspector to read them. */
+  inspectPendingAttachments?(inspect: (files: string[]) => Promise<void>): Promise<void>;
+  /** Checkpoint a bridge-owned external operation before calling the platform. */
+  guardEffect?<T>(name: 'document:create' | 'document:guide' | `artifact:upload:${number}`, perform: () => Promise<T>): Promise<T>;
+}
+
+/** Trusted in-process handoff; never reconstructed from model events or client payloads. */
+export type CompatibleApiFailure = {
+  kind: 'compatible_api';
+  phase: 'planning' | 'finalizing' | 'answering';
+  workspaceReviewEntries?: number;
+} & ({ reason: 'timeout'; timeoutMs: number }
+  | { reason: 'http'; status: number }
+  | { reason: 'connection'; stage: 'request' | 'response_body' }
+  | { reason: 'response' });
+
+export function isCompatibleApiFailure(value: unknown): value is CompatibleApiFailure {
+  const candidate = value as Partial<CompatibleApiFailure> | undefined;
+  if (candidate?.kind !== 'compatible_api'
+    || (candidate.phase !== 'planning' && candidate.phase !== 'finalizing' && candidate.phase !== 'answering')
+    || !hasValidWorkspaceReviewCount(candidate)) return false;
+  if (candidate.reason === 'timeout') return typeof candidate.timeoutMs === 'number' && Number.isSafeInteger(candidate.timeoutMs)
+    && candidate.timeoutMs >= 1 && candidate.timeoutMs <= 900_000;
+  if (candidate.reason === 'http') return typeof candidate.status === 'number' && Number.isInteger(candidate.status)
+    && candidate.status >= 300 && candidate.status <= 599;
+  if (candidate.reason === 'connection') return candidate.stage === 'request' || candidate.stage === 'response_body';
+  return candidate.reason === 'response';
+}
+
+export function describeCompatibleApiFailure(failure: CompatibleApiFailure): string {
+  const phase = failure.phase === 'finalizing' ? '整理最终回复' : failure.phase === 'planning' ? '规划工具步骤' : '生成回复';
+  const reason = failure.reason === 'timeout' ? `超时（${failure.timeoutMs} 毫秒）`
+    : failure.reason === 'http' ? `请求失败（HTTP ${failure.status}）`
+      : failure.reason === 'connection' ? (failure.stage === 'request' ? '未收到 HTTP 响应' : '响应传输中断') : '响应不符合协议';
+  return `兼容 API ${phase}时${reason}`;
+}
+
+/** SDK observation passed only by the trusted, selected provider. */
+export type CodexSdkFailure = { kind: 'codex_sdk' } & (
+  { reason: 'deadline'; timeoutMs: number } | { reason: 'startup_failed' | 'incomplete_stream' | 'interrupted_after_output' }
+);
+export type CodexOssFailure = { kind: 'codex_oss'; phase: CompatibleApiFailure['phase']; workspaceReviewEntries?: number } & (
+  { reason: 'deadline'; timeoutMs: number } | { reason: 'incomplete_stream' | 'protocol' | 'process_failed' }
+);
+/** Deadline for a trusted Runtime tool turn, separate from individual provider requests. */
+export type RuntimeToolTurnDeadline = {
+  kind: 'compatible_api_turn' | 'manifest_turn';
+  reason: 'deadline';
+  phase: 'planning' | 'execution' | 'finalizing';
+  timeoutMs: number;
+  workspaceReviewEntries?: number;
+  mcpOutcomeUnconfirmed?: true;
+};
+/** The Runtime stopped the initial plan before dispatch. */
+export type RuntimeToolPlanFailure = { kind: 'runtime_tool_plan'; phase: 'planning'; reason: 'plan_rejected' | 'planning_timeout' };
+/** A submitted MCP action that cannot satisfy the original turn. */
+export type RuntimeMcpFailure = {
+  kind: 'runtime_mcp'; phase: 'execution'; reason: 'outcome_unconfirmed' | 'artifact_missing' | 'execution_incomplete' | 'editor_disconnected' | 'editor_unverified';
+};
+const runtimeIsolationFailureText = {
+  cleanup_unconfirmed: '隔离环境清理未确认',
+  command_timeout: '隔离命令执行超时',
+  invalid_output_encoding: '命令输出不是有效的 UTF-8',
+  output_limit: '隔离命令输出超过限制',
+  review_failed: '隔离副本变更审阅未能登记',
+  receipt_failed: '隔离运行回执未能保存',
+  artifact_collection_failed: '隔离副本产物收集失败',
+  artifact_missing: '隔离工具已执行，但没有取得可交付产物',
+  powershell_restricted: 'Windows 安全策略限制了隔离 PowerShell，本次命令未执行',
+  powershell_preflight_failed: '隔离 PowerShell 预检失败，本次命令未执行',
+  shell_startup_timeout: '隔离 Shell 启动超时，本次命令未执行',
+  edit_step_limit: '已达到本轮工具步数上限，未能确认全部编辑已完成',
+  execution_incomplete: '本轮已开始可写隔离操作，但任务未完成',
+  execution_failed: '隔离副本中的执行未完成',
+} as const;
+/** An isolation failure observed by Runtime, rather than a missing model tool claim. */
+export type RuntimeIsolationFailureDetail = { reason: keyof typeof runtimeIsolationFailureText }
+  | { reason: 'command_nonzero'; exitCode: number };
+export type RuntimeIsolationFailure = { kind: 'runtime_isolation'; phase: 'execution'; workspaceReviewEntries?: number }
+  & RuntimeIsolationFailureDetail;
+export type ProviderTerminalFailure = CompatibleApiFailure | CodexSdkFailure | CodexOssFailure | RuntimeToolTurnDeadline
+  | RuntimeToolPlanFailure | RuntimeMcpFailure | RuntimeIsolationFailure;
+
+export function isCodexSdkFailure(value: unknown): value is CodexSdkFailure {
+  const candidate = value as Partial<CodexSdkFailure> | undefined;
+  if (candidate?.kind !== 'codex_sdk') return false;
+  return candidate.reason === 'deadline' ? typeof candidate.timeoutMs === 'number' && Number.isSafeInteger(candidate.timeoutMs)
+    && candidate.timeoutMs >= 1 && candidate.timeoutMs <= 1_800_000
+    : candidate.reason === 'startup_failed' || candidate.reason === 'incomplete_stream' || candidate.reason === 'interrupted_after_output';
+}
+
+export function isCodexOssFailure(value: unknown): value is CodexOssFailure {
+  const candidate = value as Partial<CodexOssFailure> | undefined;
+  if (candidate?.kind !== 'codex_oss'
+    || (candidate.phase !== 'planning' && candidate.phase !== 'finalizing' && candidate.phase !== 'answering')
+    || !hasValidWorkspaceReviewCount(candidate)) return false;
+  if (candidate.reason === 'deadline') return typeof candidate.timeoutMs === 'number' && Number.isSafeInteger(candidate.timeoutMs)
+    && candidate.timeoutMs >= 1 && candidate.timeoutMs <= 1_800_000;
+  return candidate.reason === 'incomplete_stream' || candidate.reason === 'protocol' || candidate.reason === 'process_failed';
+}
+
+/** A count from a reverified turn-owned workspace review. It grants no delivery or writeback authority. */
+function isWorkspaceReviewCount(entries: unknown): entries is number {
+  return typeof entries === 'number' && Number.isSafeInteger(entries) && entries > 0 && entries <= 2048;
+}
+
+function hasValidWorkspaceReviewCount(failure: { phase?: CompatibleApiFailure['phase']; workspaceReviewEntries?: number }): boolean {
+  return failure.workspaceReviewEntries === undefined
+    || (failure.phase !== 'answering' && isWorkspaceReviewCount(failure.workspaceReviewEntries));
+}
+
+export function describeWorkspaceReviewAvailability(entries?: number): string {
+  return isWorkspaceReviewCount(entries) ? `隔离副本已登记 ${entries} 项文件变更，可在中控面板的运行历程审阅。` : '';
+}
+
+export function isProviderTerminalFailure(value: unknown): value is ProviderTerminalFailure {
+  const plan = value as Partial<RuntimeToolPlanFailure> | undefined;
+  const mcp = value as Partial<RuntimeMcpFailure> | undefined;
+  const isolation = value as Partial<RuntimeIsolationFailure> | undefined;
+  const deadline = value as Partial<RuntimeToolTurnDeadline> | undefined;
+  return isCompatibleApiFailure(value) || isCodexSdkFailure(value) || isCodexOssFailure(value)
+    || ((deadline?.kind === 'compatible_api_turn' || deadline?.kind === 'manifest_turn') && deadline.reason === 'deadline'
+      && (deadline.phase === 'planning' || deadline.phase === 'execution' || deadline.phase === 'finalizing')
+      && typeof deadline.timeoutMs === 'number' && Number.isSafeInteger(deadline.timeoutMs)
+      && deadline.timeoutMs >= 1 && deadline.timeoutMs <= 1_800_000
+      && (deadline.workspaceReviewEntries === undefined || isWorkspaceReviewCount(deadline.workspaceReviewEntries))
+      && (deadline.mcpOutcomeUnconfirmed === undefined || (deadline.phase === 'execution' && deadline.mcpOutcomeUnconfirmed === true)))
+    || (plan?.kind === 'runtime_tool_plan' && plan.phase === 'planning'
+      && (plan.reason === 'plan_rejected' || plan.reason === 'planning_timeout'))
+    || (mcp?.kind === 'runtime_mcp' && mcp.phase === 'execution'
+      && (mcp.reason === 'outcome_unconfirmed' || mcp.reason === 'artifact_missing' || mcp.reason === 'execution_incomplete'
+        || mcp.reason === 'editor_disconnected' || mcp.reason === 'editor_unverified'))
+    || (isolation?.kind === 'runtime_isolation' && isolation.phase === 'execution'
+      && (isolation.workspaceReviewEntries === undefined || isWorkspaceReviewCount(isolation.workspaceReviewEntries))
+      && (isolation.reason === 'command_nonzero'
+        ? Number.isSafeInteger(isolation.exitCode) && isolation.exitCode !== 0
+          && isolation.exitCode! >= -0x80000000 && isolation.exitCode! <= 0x7fffffff
+        : typeof isolation.reason === 'string' && Object.hasOwn(runtimeIsolationFailureText, isolation.reason)));
+}
+
+export function describeProviderTerminalFailure(failure: ProviderTerminalFailure): string {
+  if (failure.kind === 'runtime_tool_plan') return failure.reason === 'planning_timeout'
+    ? '工具规划超时，未派发工具' : '模型没有返回符合本轮要求的工具计划，未派发工具';
+  if (failure.kind === 'runtime_mcp') {
+    if (failure.reason === 'editor_disconnected') return 'Unity MCP 在线但没有连接 Unity Editor，本次未派发工具。请在所绑定的项目里连接 MCP 后再试';
+    if (failure.reason === 'editor_unverified') return 'Unity MCP 的 Editor 实例无法核验，本次未派发工具。请检查所绑定项目的 MCP 连接';
+    if (failure.reason === 'artifact_missing') return 'MCP 工具已返回成功，但未取得可交付产物，请核对工具输出';
+    if (failure.reason === 'execution_incomplete') return 'MCP 已返回部分产物，但未确认请求全部完成';
+    return 'MCP 动作已提交，但无法确认执行结果，请先核对现场';
+  }
+  if (failure.kind === 'runtime_isolation') return failure.reason === 'command_nonzero'
+    ? `隔离命令失败（退出码 ${failure.exitCode}）` : runtimeIsolationFailureText[failure.reason];
+  if (failure.kind === 'compatible_api') return describeCompatibleApiFailure(failure);
+  if (failure.kind === 'compatible_api_turn' || failure.kind === 'manifest_turn') {
+    const phase = failure.phase === 'finalizing' ? '整理最终回复' : failure.phase === 'execution' ? '执行工具' : '规划工具步骤';
+    const unknown = failure.mcpOutcomeUnconfirmed ? '；MCP 动作已提交，执行结果未确认' : '';
+    const source = failure.kind === 'manifest_turn' ? '配置动作' : '兼容 API';
+    return `${source} ${phase}时达到整轮运行时限（${failure.timeoutMs} 毫秒）${unknown}`;
+  }
+  if (failure.kind === 'codex_oss') {
+    const phase = failure.phase === 'finalizing' ? '整理最终回复' : failure.phase === 'planning' ? '规划工具步骤' : '生成回复';
+    const reason = failure.reason === 'deadline' ? `达到 ${Math.ceil(failure.timeoutMs / 1000)} 秒运行时限`
+      : failure.reason === 'incomplete_stream' ? '未收到完整终态'
+        : failure.reason === 'protocol' ? '输出不符合协议' : '子进程失败';
+    return `Codex OSS ${phase}时${reason}`;
+  }
+  if (failure.reason === 'deadline') return `Codex 达到 ${Math.ceil(failure.timeoutMs / 1000)} 秒运行时限，未返回最终回复`;
+  if (failure.reason === 'startup_failed') return 'Codex SDK 启动失败，未能生成回复';
+  if (failure.reason === 'incomplete_stream') return 'Codex SDK 未收到回合完成事件，最终回复未确认';
+  return 'Codex SDK 在已输出内容或开始执行工具后中断，最终回复未确认';
+}
+
+/** Process-only, single-run capability. Never serialize a handle or accept one from a provider. */
+export interface FeishuDeliveryAction {
+  needsConfirmation: boolean;
+  submit(confirmed: boolean, revalidate: () => boolean): boolean;
+}
+
+export interface TurnDeliveryLifecycle {
+  getFeishuDeliveryAction?(actor: {
+    userId: string; chatId: string; sessionId: string; turnId: string; sourceMessageId: string;
+  }): FeishuDeliveryAction | undefined;
+  begin(result: string): ReplyDeliveryJournal;
+  preparePartialArtifacts?(failure: ProviderTerminalFailure, artifactIds: readonly string[]): Promise<number>;
+  complete(): void;
+  fail(error: unknown): void;
+  cancel(): void;
+}
+export * from './model-host-contracts.js';
 import type {
   ArtifactPromotionRequest,
   ArtifactPromotionResult,
@@ -31,6 +241,8 @@ import type {
   TurnEvidenceEnvelope,
   TurnFocusDecision,
 } from './turn-context.js';
+
+export * from './agent-service-hosts.js';
 
 // ── Bridge-local types (replacing @/types imports) ────────────
 
@@ -58,11 +270,73 @@ export interface TurnStorageScope {
   turnId: string;
 }
 
+export interface WorkspaceChangeSelection extends TurnStorageScope {
+  requestId: string;
+  reviewSha256: string;
+  projectId: string;
+  /** Zero-based positions in the exact committed review. */
+  selected: readonly number[];
+}
+
+/** Constructed by Core from a native interaction; never a model or panel DTO. */
+export interface WorkspaceChangeActor {
+  channel: 'feishu';
+  chatId: string;
+  userId: string;
+  messageId: string;
+}
+
+export interface OwnerProjectRequest {
+  actor: WorkspaceChangeActor;
+  bindingId: string;
+  sessionId: string;
+  root: string;
+}
+/** In-process only. Never deserialize commands or closures from a card or model. */
+export interface OwnerPanelScreen {
+  title: string;
+  text: string;
+  actions?: { label: string; command: string }[];
+  current(): boolean;
+  confirm?: { label: string; run(signal: AbortSignal): Promise<OwnerPanelScreen> };
+}
+export interface OwnerPanelHost {
+  open(input: OwnerProjectRequest, command: string, signal: AbortSignal): Promise<OwnerPanelScreen>;
+}
+export type OwnerProjectAccess =
+  | { status: 'denied' | 'unregistered' | 'changed' | 'unavailable' | 'read_only' | 'restricted' | 'mode' }
+  | { status: 'writable'; projectId: string; fingerprint: string };
+export interface OwnerDevelopmentHost {
+  inspect(input: OwnerProjectRequest, forPull?: boolean): OwnerProjectAccess;
+  classifyPull(text: string, signal: AbortSignal): Promise<boolean>;
+  pull(input: OwnerProjectRequest, fingerprint: string, signal: AbortSignal, preserveUntracked?: boolean): Promise<{
+    status: 'updated' | 'unchanged' | 'dirty' | 'no_upstream' | 'diverged' | 'unavailable' | 'denied' | 'unsafe_repository' | 'unknown' | 'failed' | 'busy';
+    reason?: 'configuration' | 'tracking' | 'metadata' | 'untracked' | 'tracked' | 'operation' | 'local_collision' | 'change_scope' | 'ssh_auth' | 'ssh_host' | 'fetch' | 'limit';
+    before?: string; after?: string;
+  }>;
+}
+
+export interface WorkspaceChangeApprovalHost {
+  prepare(selection: WorkspaceChangeSelection, actor: WorkspaceChangeActor): { text: string };
+  approve(scope: TurnStorageScope & { requestId: string; nonce: string }, actor: WorkspaceChangeActor): { text: string };
+  apply?(scope: TurnStorageScope & { requestId: string; nonce: string }, actor: WorkspaceChangeActor): Promise<{ text: string }>;
+  status?(scope: TurnStorageScope & { requestId: string }, actor: WorkspaceChangeActor): { text: string };
+  prepareRecovery?(scope: TurnStorageScope & { requestId: string }, actor: WorkspaceChangeActor): { text: string };
+  recover?(scope: TurnStorageScope & { requestId: string; nonce: string }, actor: WorkspaceChangeActor): Promise<{ text: string }>;
+  prepareReversal?(scope: TurnStorageScope & { requestId: string }, actor: WorkspaceChangeActor): { text: string };
+  revert?(scope: TurnStorageScope & { requestId: string; nonce: string }, actor: WorkspaceChangeActor): Promise<{ text: string }>;
+  reconcileRecovery?(scope: TurnStorageScope & { requestId: string }, actor: WorkspaceChangeActor): Promise<{ text: string }>;
+  inspectRecovery?(scope: TurnStorageScope & { requestId: string }, actor: WorkspaceChangeActor): Promise<{ text: string }>;
+  closeRestoredRecovery?(scope: TurnStorageScope & { requestId: string }, actor: WorkspaceChangeActor): Promise<{ text: string }>;
+  archiveWorkspaceRetention?(scope: TurnStorageScope & { requestId: string }, actor: WorkspaceChangeActor): Promise<{ text: string }>;
+}
+
 /**
  * Runtime-owned storage boundary for transient inputs, generated artifacts,
  * and conversation scratch directories. Core never derives these roots.
  */
 export interface TurnStorageHost {
+  workspaceChangeApproval?: WorkspaceChangeApprovalHost;
   stageInputFiles(input: TurnStorageScope & { files: FileAttachment[] }): StoredTurnFile[];
   getArtifactDirectory(input: TurnStorageScope): string;
   getScratchDirectory(input: TurnStorageScope): string;
@@ -73,9 +347,10 @@ export interface TurnStorageHost {
   registerToolResultArtifacts?(input: TurnStorageScope & {
     toolUseId: string;
     toolName: string;
+    workspacePlan?: TurnWorkspacePlan;
     content: unknown;
     isError: boolean;
-  }): TurnArtifactRecord[];
+  }): Array<TurnArtifactRecord & { recoverableManagedOutput?: true }>;
   promoteArtifact?(input: ArtifactPromotionRequest): ArtifactPromotionResult;
 }
 
@@ -99,6 +374,7 @@ export interface SSEEvent {
 
 export type SSEEventType =
   | 'text'
+  | 'preview_delta'
   | 'tool_use'
   | 'tool_result'
   | 'tool_output'
@@ -346,6 +622,8 @@ export interface StickerSemanticEvolutionHost {
 }
 
 export interface AgentHomePromptReadInput {
+  /** Current native request for local ranking only; never cache the query or infer permissions. */
+  query?: string;
   sessionId: string;
   channelType: string;
   chatId: string;
@@ -354,6 +632,8 @@ export interface AgentHomePromptReadInput {
 }
 
 export interface AgentHomePromptSectionRecord {
+  /** True only for a targeted, bounded work-profile hit, never the legacy head/tail view. */
+  selectedForQuery?: true;
   id: string;
   kind: 'identity' | 'policy' | 'skills' | 'memory';
   source: string;
@@ -523,6 +803,14 @@ export interface FeishuCloudLinkResolveInput {
   text: string;
   channelType: string;
   chatId: string;
+  chatType?: string;
+  sessionId?: string;
+  bindingId?: string;
+  workingDirectory?: string;
+  requesterRole?: string;
+  signal?: AbortSignal;
+  /** Attachments and temporary mounts cannot be replayed by a later OAuth callback. */
+  disableAuthorizationResume?: boolean;
   userId?: string;
   userDisplayName?: string;
   messageId?: string;
@@ -533,13 +821,27 @@ export interface FeishuCloudLinkResolveInput {
 export type FeishuCloudLinkResolveStatus =
   | 'no_links'
   | 'resolved'
+  | 'partial'
   | 'auth_required'
   | 'permission_denied'
   | 'error';
 
+/** Per-link receipts are safe to summarize. They contain neither the URL nor the document body. */
+export type FeishuCloudReadStep = {
+  index: number;
+  resource: 'docx' | 'sheets' | 'base';
+} & (
+  | { status: 'read'; source: 'tenant' | 'user'; truncated: boolean }
+  | { status: 'blocked'; reason: 'app_scope' | 'app_token' | 'user_oauth' | 'user_token' | 'resource_access'
+    | 'private_only' | 'missing_sender' | 'network' | 'api' | 'limit' | 'auth_configuration' | 'resubmit_required' }
+);
+
 export interface FeishuCloudLinkResolveResult {
   status: FeishuCloudLinkResolveStatus;
   linkCount?: number;
+  steps?: FeishuCloudReadStep[];
+  /** Fixed, non-secret progress/blocker text, separate from the private OAuth challenge. */
+  progressText?: string;
   systemPrompt?: string;
   userMessage?: string;
   loginUrl?: string;
@@ -550,13 +852,54 @@ export interface FeishuCloudLinkResolveResult {
   error?: string;
 }
 
+/** Display only. Never attach model text, tool identifiers, arguments, or platform payloads. */
+export interface FeishuDesktopSnapshot {
+  stage: 'received' | 'checking' | 'thinking' | 'tools' | 'delivering' | 'ended';
+  outcome: 'pending' | 'answered' | 'executed' | 'incomplete' | 'failed' | 'cancelled' | 'authorization' | 'unknown' | 'writable' | 'readonly';
+  delivery: 'pending' | 'confirmed' | 'unconfirmed';
+  startedAt: number;
+  updatedAt: number;
+  succeeded: number;
+  failed: number;
+  active: number;
+  tool?: 'read' | 'edit' | 'shell' | 'search' | 'mcp' | 'other';
+}
+
+export interface FeishuDesktopProgress {
+  current(): FeishuDesktopSnapshot;
+  subscribe(listener: (snapshot: FeishuDesktopSnapshot) => void): () => void;
+  isCurrent(): boolean;
+}
+
+/** An observation only. Runtime must independently verify the linked Owner and desktop target. */
+export interface FeishuDesktopDispatchHost {
+  observe(input: {
+    userId: string;
+    chatId: string;
+    sessionId: string;
+    messageId: string;
+    replyToMessageId?: string;
+    receivedAt: number;
+    text: string;
+    workingDirectory: string;
+  }, progress?: FeishuDesktopProgress): Promise<void>;
+}
+
 export interface FeishuCloudDocumentHost {
+  recordGoal?(input: {
+    sessionId: string; chatId: string; messageId: string; steps: FeishuCloudReadStep[];
+    resumed: boolean; waiting: boolean; notice: 'delivered' | 'unconfirmed' | 'not_applicable';
+  }): void;
   resolveFeishuCloudLinks(input: FeishuCloudLinkResolveInput): Promise<FeishuCloudLinkResolveResult>;
+  draftPartial?(provider: LLMProvider, input: {
+    prompt: string; systemPrompt: string; sessionId: string; model?: string; signal: AbortSignal;
+  }): Promise<string>;
 }
 
 // ── Host Interface: Feishu OAuth Manual Callback ─────────────
 
 export interface FeishuOAuthManualCallbackInput {
+  chatType?: string;
   text: string;
   channelType: string;
   chatId: string;
@@ -568,6 +911,13 @@ export interface FeishuOAuthManualCallbackInput {
 export type FeishuOAuthManualCallbackStatus = 'no_callback' | 'bound' | 'error';
 
 export interface FeishuOAuthManualResumeRequest {
+  chatType?: string;
+  sessionId?: string;
+  bindingId?: string;
+  workingDirectory?: string;
+  requesterRole?: string;
+  continuationId?: string;
+  resumeKind?: 'shared_cli' | 'document';
   text: string;
   channelType: string;
   chatId: string;
@@ -585,6 +935,9 @@ export interface FeishuOAuthManualCallbackResult {
 }
 
 export interface FeishuOAuthManualHost {
+  invalidateChallenge?(chatId: string, messageId: string): Promise<void>;
+  cancelPending?(input: { chatId: string; userId?: string; messageId?: string }): number;
+  pendingStatus?(input: { chatId: string; userId?: string }): string;
   handleManualCallbackText(input: FeishuOAuthManualCallbackInput): Promise<FeishuOAuthManualCallbackResult>;
 }
 
@@ -713,6 +1066,7 @@ export interface UpsertChannelBindingInput {
  * All database operations are abstracted through this interface.
  */
 export interface BridgeStore {
+  recordPrivateSessionOrigin?(bindingId: string, sessionId: string, chatId: string, userId: string): void;
   // ── Settings ──
   getSetting(key: string): string | null;
 
@@ -837,6 +1191,14 @@ export interface StreamChatParams {
   sessionId: string;
   sdkSessionId?: string;
   forceFreshThread?: boolean;
+  /** Bridge-issued eligibility only; never supplied by a model decision. */
+  lightChatEligible?: boolean;
+  /** Core-only: an independent, text-only explanation, never a grant of tool access. */
+  standaloneAdvice?: true;
+  /** Host-imposed text ceiling; never recover this input as an agent task. */
+  groupTextOnly?: true;
+  /** Only the trusted document Host may supply evidence; this marker suppresses snapshots and execution replay. */
+  cloudDocumentEvidence?: true;
   /** classifier/response_only 模式必须绕过执行器与工具路由。 */
   interactionMode?: 'agent' | 'classifier' | 'response_only';
   /** provider 原生支持时用于约束 classifier 的最终 JSON。 */
@@ -845,6 +1207,8 @@ export interface StreamChatParams {
   systemPrompt?: string;
   /** 本轮必须优先保留的关联证据，独立于可截断的 systemPrompt。 */
   priorityTurnContext?: string;
+  /** A trusted local excerpt already in systemPrompt, for providers that truncate that field. */
+  selectedWorkProfile?: string;
   workingDirectory?: string;
   additionalDirectories?: string[];
   /** 所有 Provider 和工具必须优先使用的本轮工作区计划。 */
@@ -859,6 +1223,11 @@ export interface StreamChatParams {
   artifactDirectory?: string;
   scratchDirectory?: string;
   onRuntimeStatusChange?: (status: string) => void;
+  onDeliveryLifecycle?: (lifecycle: TurnDeliveryLifecycle) => void;
+  /** The selected provider reports a verified failure. Never reconstructed from SSE or assistant content. */
+  onProviderTerminalFailure?: (failure: ProviderTerminalFailure) => void;
+  /** Shared by trusted in-process providers. Never read this from SSE/model output. */
+  reserveRecoveryRoute?: (route: string) => boolean;
   sourceUserId?: string;
   sourceUserDisplayName?: string;
   sourceMessageId?: string;
@@ -924,6 +1293,8 @@ export interface ScheduledTaskCreateInput {
 }
 
 export interface ScheduledTaskMutationInput {
+  /** Bind an interactive confirmation to the task revision shown. */
+  expectedVersion?: number;
   taskId: string;
   actor: ScheduledTaskActorInput;
 }
@@ -981,6 +1352,15 @@ export interface ScheduledTaskHistoryResult {
 
 /** Runtime-owned scheduled task boundary shared by IM actions, CLI, and panel. */
 export interface ScheduledTaskActionHost {
+  /** Native card events only. The Host binds the click to the persisted delivery receipt, never to model output. */
+  checkIn?(input: {
+    taskId: string; version: number; runHash: string;
+    chatId: string; userId: string; messageId: string;
+    verifyGroupMember: () => Promise<boolean>;
+    allowed: () => boolean;
+  }): Promise<{ status: 'recorded' | 'duplicate' | 'expired' | 'denied' | 'unverified'; count?: number }>;
+  /** A fresh private Owner query, without creating a task or starting a model turn. */
+  inspectComputer?(input: { actor: ScheduledTaskActorInput; chatId: string; signal: AbortSignal }): Promise<{ text: string; status?: 'executed' | 'denied' }>;
   create(input: ScheduledTaskCreateInput): Promise<ScheduledTaskMutationResult>;
   list(input: ScheduledTaskListInput): Promise<ScheduledTaskListResult>;
   get(input: ScheduledTaskGetInput): Promise<ScheduledTaskGetResult>;
@@ -1066,6 +1446,19 @@ export interface BridgeRestartScheduleResult {
  */
 export interface BridgeControlHost {
   scheduleRestart(input: BridgeRestartRequest): Promise<BridgeRestartScheduleResult>;
+}
+
+export interface McpCredentialMaintenanceHost {
+  maintain(input: {
+    action: 'delegate' | 'revoke' | 'repair' | 'rotate' | 'status';
+    service: string;
+    requestedBy: { channelType: string; chatId: string; userId: string };
+    signal?: AbortSignal;
+  }): Promise<{
+    status: 'delegation_required' | 'not_allowed' | 'binding_restored' | 'already_restored'
+      | 'rotated' | 'no_staged_credential' | 'unavailable' | 'delegated' | 'restored'
+      | 'delegation_granted' | 'delegation_revoked';
+  }>;
 }
 
 // ── Host Interface: Extension Catalog Actions ────────────────

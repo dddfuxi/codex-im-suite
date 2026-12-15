@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as delay } from 'node:timers/promises';
 import { sseEvent } from './sse-utils.js';
 
 // Deployment marker: codex-native-image-artifacts/v1
@@ -19,12 +20,19 @@ interface RecoveryOptions {
   attemptStartedAt: number;
 }
 
-function imageExtension(bytes: Buffer): string | null {
+export function imageExtension(bytes: Buffer): string | null {
   if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return '.png';
   if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return '.jpg';
   if (/^GIF8[79]a$/u.test(bytes.subarray(0, 6).toString('ascii'))) return '.gif';
   if (bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp';
   return null;
+}
+
+export function decodeCanonicalImageBase64(encoded: string, maxBytes: number): Buffer | null {
+  if (!encoded || maxBytes < 1 || encoded.length > Math.ceil(maxBytes / 3) * 4
+    || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(encoded)) return null;
+  const bytes = Buffer.from(encoded, 'base64');
+  return bytes.length > 0 && bytes.length <= maxBytes && bytes.toString('base64') === encoded ? bytes : null;
 }
 
 function inside(root: string, target: string): boolean {
@@ -77,11 +85,9 @@ export class CodexNativeImageArtifacts {
         bytes = fs.readFileSync(source);
       } else {
         if (!allowInline || typeof item.result !== 'string') return null;
-        const encoded = item.result.trim();
-        if (!encoded || encoded.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4
-          || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(encoded)) return null;
-        bytes = Buffer.from(encoded, 'base64');
-        if (bytes.toString('base64') !== encoded) return null;
+        const decoded = decodeCanonicalImageBase64(item.result.trim(), MAX_IMAGE_BYTES);
+        if (!decoded) return null;
+        bytes = decoded;
       }
       if (bytes.length <= 0 || bytes.length > MAX_IMAGE_BYTES) return null;
       const extension = imageExtension(bytes);
@@ -159,9 +165,10 @@ export class CodexNativeImageArtifacts {
     }
   }
 
-  async recover(attemptEndedAt: number, waitMs = 1800): Promise<NativeImageArtifact[]> {
+  async recover(attemptEndedAt: number, waitMs = 1800, signal?: AbortSignal): Promise<NativeImageArtifact[]> {
     const deadline = Date.now() + Math.min(1800, Math.max(0, waitMs));
     do {
+      signal?.throwIfAborted();
       try { this.readAppend(); } catch { return []; }
       if (this.invalid) return [];
       const starts = this.lines.filter((line) => {
@@ -199,7 +206,7 @@ export class CodexNativeImageArtifacts {
         }
       }
       if (Date.now() >= deadline) return [];
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await delay(Math.min(100, Math.max(0, deadline - Date.now())), undefined, { signal });
     } while (Date.now() <= deadline);
     return [];
   }
@@ -207,6 +214,10 @@ export class CodexNativeImageArtifacts {
 
 /** Merge the last final envelope; an empty model images array cannot hide a real native output. */
 export function appendNativeImagesToFinal(text: string, images: string[]): string {
+  return appendVerifiedArtifactsToFinal(text, images, []);
+}
+
+export function appendVerifiedArtifactsToFinal(text: string, images: string[], verifiedFiles: string[]): string {
   let envelope: Record<string, unknown> | undefined;
   for (const match of text.matchAll(/```cti-final\b([\s\S]*?)```/giu)) {
     try {
@@ -231,12 +242,15 @@ export function appendNativeImagesToFinal(text: string, images: string[]): strin
       } catch { /* Continue scanning later objects. */ }
     }
   }
-  const files = Array.isArray(envelope?.files) ? envelope.files.filter((value) => typeof value === 'string') : [];
-  const combined = [...new Set([...(Array.isArray(envelope?.images) ? envelope.images.filter((value) => typeof value === 'string') : []), ...images])];
+  const mergePaths = (declared: unknown, verified: string[]) => [...new Map([
+    ...(Array.isArray(declared) ? declared.filter((value): value is string => typeof value === 'string') : []), ...verified,
+  ].map(value => [process.platform === 'win32' && path.isAbsolute(value) ? path.normalize(value).toLowerCase() : value, value])).values()];
+  const files = mergePaths(envelope?.files, verifiedFiles);
+  const combined = mergePaths(envelope?.images, images);
   return `\n\`\`\`cti-final\n${JSON.stringify({
     ...(envelope || {}),
-    kind: files.length ? 'mixed' : 'image',
-    text: typeof envelope?.text === 'string' ? envelope.text : text.trim() || '图片已生成。',
+    kind: files.length ? combined.length ? 'mixed' : 'file' : 'image',
+    text: typeof envelope?.text === 'string' ? envelope.text : text.trim() || (files.length ? '附件已生成。' : '图片已生成。'),
     images: combined,
     files,
     reply_mode: envelope?.reply_mode || 'plain',

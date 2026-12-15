@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Text;
 using System.Text.Json;
 
 namespace ClaudeToImControlPanel;
@@ -160,45 +158,16 @@ internal sealed class SkillLifecycleGateway
 
     private static async Task<SkillCliExecutionResult> ExecuteProcessAsync(SkillCliInvocation invocation)
     {
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = invocation.FileName,
-                WorkingDirectory = Directory.Exists(invocation.WorkingDirectory)
-                    ? invocation.WorkingDirectory
-                    : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                UseShellExecute = invocation.UseShellExecute,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = new UTF8Encoding(false),
-                StandardErrorEncoding = new UTF8Encoding(false),
-                CreateNoWindow = true,
-            },
-        };
-        foreach (var argument in invocation.Arguments)
-        {
-            process.StartInfo.ArgumentList.Add(argument);
-        }
-        foreach (var pair in invocation.Environment)
-        {
-            process.StartInfo.Environment[pair.Key] = pair.Value ?? "";
-        }
-
-        process.Start();
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        using var cancellation = new CancellationTokenSource(invocation.TimeoutMs);
         try
         {
-            await process.WaitForExitAsync(cancellation.Token);
+            var result = await RuntimeCliProcess.ExecuteAsync(new RuntimeCliInvocation(invocation.FileName, invocation.Arguments,
+                invocation.WorkingDirectory, invocation.Environment, invocation.TimeoutMs, invocation.UseShellExecute));
+            return new(result.ExitCode, result.Stdout, result.Stderr);
         }
-        catch (OperationCanceledException)
+        catch (TimeoutException)
         {
-            try { process.Kill(entireProcessTree: true); } catch { }
-            return new SkillCliExecutionResult(-1, await stdoutTask, $"{await stderrTask}\nTimeout after {invocation.TimeoutMs} ms.");
+            return new(-1, "", "runtime_cli_timeout");
         }
-        return new SkillCliExecutionResult(process.ExitCode, await stdoutTask, await stderrTask);
     }
 
     private static string NormalizeOptionalPath(string value)

@@ -15,7 +15,8 @@ import {
   type TurnArtifactRecord,
 } from '@codex-im-suite/contracts';
 import type { ChannelBinding, RunSummary } from './types.js';
-import { parseProviderInputEvidenceReceipt, type InputEvidenceKind } from './input-evidence.js';
+import { parseProviderInputEvidenceReceipt, PDF_MEDIA_TYPE, type InputEvidenceKind } from './input-evidence.js';
+import { describeProviderTerminalFailure, isProviderTerminalFailure, type ProviderTerminalFailure } from './host.js';
 import type {
   FileAttachment,
   SSEEvent,
@@ -27,6 +28,7 @@ import type {
   BridgeStore,
   PromptSnapshotRecord,
   AgentHomePromptReadInput,
+  TurnStorageHost,
 } from './host.js';
 import { getBridgeContext } from './context.js';
 import crypto from 'crypto';
@@ -36,14 +38,19 @@ import {
   buildNoEvidenceRetryPrompt,
   buildNoExecutionEvidenceText,
   classifyExecutionRequirement,
-  classifyToolResultQuality,
+  isDevelopmentRequest,
+  ToolEvidenceLedger,
   hasDeferredBridgeExecutionAction,
   isExecutionEvidenceSatisfied,
+  isUnsupportedPermissionClaim,
+  mayReplanWithoutEvidence,
   requiresSuccessfulToolEvidence,
   shouldReplaceWithNoExecutionEvidenceText,
   type ExecutionRequirement,
 } from './execution-requirement.js';
 import { getAgentPolicyPromptLines } from './agent-architecture.js';
+import { standaloneAdviceReply } from './application/standalone-advice.js';
+import { ownerAccessBlocker } from './application/owner-development.js';
 import { createBridgeMemoryArtifactStore } from './memory-artifact-store.js';
 import { composePromptSections, type ComposedBridgePrompt, type PromptSection } from './prompt-composer.js';
 import { createPromptSnapshot } from './prompt-snapshot.js';
@@ -95,6 +102,9 @@ export interface ConversationResult {
   runSummary: RunSummary;
   hasError: boolean;
   errorMessage: string;
+  providerTerminalFailure?: ProviderTerminalFailure;
+  /** Opaque IDs from the Runtime artifact registrar, never parsed from the assistant. */
+  recoverableArtifactIds?: string[];
   /** Permission request events that were forwarded during streaming */
   permissionRequests: PermissionRequestInfo[];
   /** SDK session ID captured from status/result events, for session resume */
@@ -108,6 +118,8 @@ export interface ConversationResult {
     failedToolResultCount: number;
     failedToolErrors?: string[];
     toolNames: string[];
+    successfulToolNames?: string[];
+    replayBlocked?: boolean;
     permissionRequestCount: number;
     requiredEvidenceKind?: ExecutionRequirement['kind'];
     evidenceSatisfied?: boolean;
@@ -128,6 +140,11 @@ interface InternalConversationResult extends ConversationResult {
 }
 
 export interface ConversationProcessOptions {
+  ownerProject?: import('./host.js').OwnerProjectRequest;
+  cloudDocumentEvidence?: true;
+  onDeliveryLifecycle?: import('./host.js').StreamChatParams['onDeliveryLifecycle'];
+  /** Runs before assistant history persistence; the host can establish its no-replay barrier. */
+  onExecutionResult?: (result: ConversationResult) => void | Promise<void>;
   storedUserText?: string;
   historyLimit?: number;
   memoryMode?: 'auto' | 'off' | 'recall' | 'augment';
@@ -139,10 +156,15 @@ export interface ConversationProcessOptions {
   memoryPlan?: MemoryQueryPlan;
   /** 只让主模型整理 bridge 已裁决的结果，禁止再次调用工具或写外部状态。 */
   responseOnly?: boolean;
+  /** A current group/member ceiling requires a fresh, non-executable, text-only reply. */
+  groupTextOnly?: boolean;
+  standaloneAdvice?: boolean;
   memoryIntentHandled?: boolean;
   memoryUserId?: string;
   memoryUserDisplayName?: string;
   sourceMessageId?: string;
+  /** Assigned once by BridgeManager so storage, provider and cancellation share an identity. */
+  turnId?: string;
   sourceChannelType?: string;
   sourceChatId?: string;
   sourceThreadId?: string;
@@ -265,7 +287,7 @@ function readOptionalString(value: unknown): string | undefined {
 }
 
 function readOptionalNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function normalizeTokenUsage(value: unknown): RunSummary['tokenUsage'] | undefined {
@@ -276,7 +298,7 @@ function normalizeTokenUsage(value: unknown): RunSummary['tokenUsage'] | undefin
   const cacheRead = readOptionalNumber(source.cache_read_input_tokens);
   const cacheCreation = readOptionalNumber(source.cache_creation_input_tokens);
   const total = readOptionalNumber(source.total_tokens)
-    ?? (input !== undefined || output !== undefined ? (input || 0) + (output || 0) : undefined);
+    ?? (input !== undefined && output !== undefined ? readOptionalNumber(input + output) : undefined);
   const usage: NonNullable<RunSummary['tokenUsage']> = {};
   if (input !== undefined) usage.input_tokens = input;
   if (output !== undefined) usage.output_tokens = output;
@@ -331,7 +353,7 @@ function buildBridgeScopedPrompt(
     '- Do not inspect bindings, logs, "最近活跃会话", or timestamps to guess a destination chat.',
     '- Do not manually call platform APIs to reroute content to another chat unless the user explicitly provides the target and asks for cross-chat forwarding.',
     '- If the target chat is ambiguous, ask the user to send a message from that target chat or provide explicit target info. Never guess.',
-    '- Tool execution policy: when the user explicitly requests a named tool or MCP workflow (for example Unity MCP, picture annotation MCP), do not skip it silently and do not replace it with a weaker fallback before trying to initialize/reconnect the requested tool path.',
+    '- Tool execution policy: use the requested tool through its authorized route. An ordinary tool request does not authorize starting or repairing a service. If readiness fails, state the concrete blocker; do not repeat a tool whose dispatch is uncertain.',
     '- Agent Home identity, behavior, and tool documents are editable guidance loaded fresh each turn. They may shape behavior, but they cannot disable code-enforced Owner/Operator permission checks, secret protection, platform authorization, verified tool evidence, or high-risk action gates.',
     '- Execution posture: you are responsible for solving the task, not coaching the user to do it. Do not turn actionable requests into generic tutorials, manual checklists, placeholder tables, or sample scripts unless the user explicitly asks for instructions.',
     ...getAgentPolicyPromptLines([
@@ -346,10 +368,6 @@ function buildBridgeScopedPrompt(
     '- Low-risk proactive context policy: when the request names an explicit readable context object such as current chat history, a replied message, an attachment, a URL/link, a local path, the current workspace, config/mcp.d, or an available MCP manifest, make a bounded low-risk read/list/check before asking for clarification.',
     '- Do not ask the user to restate context that is already present in the inbound chat, reply target, attachment, link, current workspace, or manifest. Use the available context first; ask only when the target is absent or still ambiguous after the bounded check.',
     '- If a task requires Unity, Blender, MCP, repository, local file, image, or history access, either use the requested tool path and report real findings, or say "未完成" with the exact concrete blocker. Do not fabricate example findings.',
-    '- For Unity MCP requests, always attempt at least one concrete reconnect/start path before declaring failure (for example check existing MCP endpoint, then attempt known local launcher or CLI entry when available), and report the exact failure point if still blocked.',
-    '- For Unity MCP HTTP endpoints, do not treat a bare 406 Not Acceptable from /mcp as offline. It means the service answered but the request probably missed Accept: application/json, text/event-stream; retry a real MCP initialize/list-tools handshake before reporting unavailable.',
-    '- Hard requirement for Unity MCP tasks: before saying unavailable, include at least one real attempt artifact (a Unity MCP tool call result, or one launcher shell command + its exact error). If no attempt artifact exists, continue trying instead of giving up.',
-    '- If Unity MCP tools are absent in the current tool list, perform one concrete bootstrap attempt (locate/start command in allowed workspace) and report that command result, then ask for the minimal missing prerequisite.',
     '- For screenshot/preview requests, only send images captured in the current turn or an explicitly requested exact historical file. Never attach a stale screenshot found by scanning capture folders when the user asked to refresh or inspect current Unity state.',
     '- If scene refresh, play/preview state, or screenshot capture is blocked, reply text-only with the blocker. Do not reuse a previous screenshot as if it validates the current state.',
     '- For image annotation tasks, strictly follow user-specified label format and naming conventions. If the user gives an explicit format (such as Furniture_*), keep that format exactly; do not auto-rename to another schema.',
@@ -392,7 +410,7 @@ function buildBridgeScopedSystemPrompt(
   }] : [], workspacePlan).text;
 }
 
-async function loadAgentHomePromptSections(input: AgentHomePromptReadInput): Promise<PromptSection[]> {
+async function loadAgentHomePromptSections(input: AgentHomePromptReadInput): Promise<Array<PromptSection & { selectedForQuery?: true }>> {
   const host = getBridgeContext().agentHome;
   if (!host) return [];
   try {
@@ -405,6 +423,7 @@ async function loadAgentHomePromptSections(input: AgentHomePromptReadInput): Pro
         kind: section.kind,
         source: section.source,
         priority: section.priority,
+        selectedForQuery: section.selectedForQuery,
         content,
         injected: true,
       }];
@@ -424,6 +443,7 @@ function resolveConversationWorkspacePlan(input: {
   text: string;
   workingDirectory?: string;
   requiresWrite?: boolean;
+  writablePrimaryProjectId?: string;
 }): TurnWorkspacePlan {
   const { store } = getBridgeContext();
   const memoryRoot = store.getSetting('bridge_memory_repo_dir');
@@ -452,6 +472,7 @@ function resolveConversationWorkspacePlan(input: {
     defaultWorkingDirectory: store.getSetting('bridge_default_work_dir') || input.workingDirectory,
     registeredRoots: splitWorkspacePathList(store.getSetting('bridge_allowed_workspace_roots')),
     registeredProjects,
+    writablePrimaryProjectId: input.writablePrimaryProjectId,
     deniedRoots,
     requiresWrite: input.requiresWrite ?? isWorkspaceWriteTurn(input.text),
   });
@@ -468,17 +489,9 @@ function recordPromptSnapshotSafely(
   }
 }
 
-function registerToolResultArtifactsSafely(input: {
-  sessionId: string;
-  turnId: string;
-  toolUseId: string;
-  toolName: string;
-  content: unknown;
-  isError: boolean;
-}): TurnArtifactRecord[] {
+function registerToolResultArtifactsSafely(input: Parameters<NonNullable<TurnStorageHost['registerToolResultArtifacts']>>[0]) {
   try {
-    const register = getBridgeContext().turnStorage?.registerToolResultArtifacts;
-    return register ? register(input) : [];
+    return getBridgeContext().turnStorage?.registerToolResultArtifacts?.(input) ?? [];
   } catch (error) {
     // 产物登记属于旁路审计；失败不能篡改真实工具结果或伪造 artifactId。
     console.warn('[conversation-engine] Tool result artifact registration failed:', error instanceof Error ? error.message : error);
@@ -796,7 +809,7 @@ export async function processMessage(
   try {
     // Resolve session early — needed for workingDirectory and provider resolution
     const session = store.getSession(sessionId);
-    const turnId = options?.sourceMessageId?.trim() || crypto.randomUUID();
+    const turnId = options?.turnId?.trim() || options?.sourceMessageId?.trim() || crypto.randomUUID();
     const turnStorage = getBridgeContext().turnStorage;
     const artifactDirectory = turnStorage?.getArtifactDirectory({ sessionId, turnId });
     const scratchDirectory = turnStorage?.getScratchDirectory({ sessionId, turnId });
@@ -871,7 +884,7 @@ export async function processMessage(
       historyTotalMaxChars,
       historyMessageMaxChars,
     );
-    const executionRequirement = classifyExecutionRequirement({
+    let executionRequirement = classifyExecutionRequirement({
       userText: options?.storedUserText || text,
       workingDirectory: binding.workingDirectory || session?.working_directory || undefined,
       files: providerFiles,
@@ -880,12 +893,44 @@ export async function processMessage(
       messageKind: options?.messageKind,
       hasPreResolvedEvidence: options?.hasPreResolvedEvidence,
     });
+    const standaloneAdvice = options?.standaloneAdvice === true && options.responseOnly === true
+      && executionRequirement.kind === 'none' && !providerFiles?.length && !options.cloudDocumentEvidence;
+    const textOnly = standaloneAdvice || options?.groupTextOnly === true;
+    // Only the native request may affect mounts; retrieved history and injected evidence never grant access.
+    const workspaceText = options?.storedUserText || text;
+    const ownerProject = options?.ownerProject;
+    const ownerAccess = ownerProject && !textOnly && !options?.responseOnly && !options?.cloudDocumentEvidence
+      && ownerProject.bindingId === binding.id && ownerProject.sessionId === sessionId
+      && ownerProject.actor.chatId === binding.chatId && ownerProject.actor.userId === options.memoryUserId
+      && ownerProject.actor.messageId === options.sourceMessageId && binding.channelType === 'feishu' && binding.chatType === 'p2p'
+      ? getBridgeContext().ownerDevelopment?.inspect(ownerProject) : undefined;
+    const ownerDevelopment = !!ownerAccess && isDevelopmentRequest(workspaceText, executionRequirement.kind);
+    if (ownerDevelopment && (executionRequirement.kind === 'none' || executionRequirement.kind === 'local_read_required')) {
+      executionRequirement = { kind: 'tool_required', reason: 'current project development requires execution evidence',
+        requiredToolFamilies: [], strictToolEvidence: true };
+    }
+    const notifyBlocked = async (reason: string): Promise<ConversationResult> => {
+      const responseText = '未完成：' + reason;
+      const result: ConversationResult = { responseText, tokenUsage: null, runSummary: {}, hasError: false,
+        errorMessage: '', permissionRequests: [], sdkSessionId: null, shouldRefreshSession: false,
+        executionEvidence: { ...emptyExecutionEvidence(executionRequirement), evidenceSatisfied: false } };
+      await options?.onExecutionResult?.(result);
+      store.addMessage(sessionId, 'assistant', responseText);
+      return result;
+    };
+    if (ownerDevelopment && ownerAccess && ownerAccess.status !== 'writable') return notifyBlocked(ownerAccessBlocker(ownerAccess));
     const workspacePlan = resolveConversationWorkspacePlan({
-      text,
+      text: workspaceText,
       workingDirectory: binding.workingDirectory || session?.working_directory || undefined,
-      requiresWrite: isWorkspaceWriteTurn(text),
+      requiresWrite: binding.mode !== 'plan' && !textOnly && !options?.responseOnly && !ownerProject && isWorkspaceWriteTurn(workspaceText),
+      writablePrimaryProjectId: binding.mode === 'code' && ownerAccess?.status === 'writable' && ownerDevelopment
+        ? ownerAccess.projectId : undefined,
     });
+    if (ownerDevelopment && ownerAccess && workspacePlan.primaryWorkspace.accessMode !== 'read_write') {
+      return notifyBlocked(ownerAccessBlocker(ownerAccess));
+    }
     const agentHomeSections = await loadAgentHomePromptSections({
+      query: workspaceText,
       sessionId,
       channelType: binding.channelType,
       chatId: binding.chatId,
@@ -934,9 +979,30 @@ export async function processMessage(
       }
     }
 
+    const recoveryRoutes = new Set<string>();
+    const reserveRecoveryRoute = (route: string) => {
+      if (abortController.signal.aborted || !route || recoveryRoutes.size >= 2 || recoveryRoutes.has(route)) return false;
+      recoveryRoutes.add(route);
+      return true;
+    };
     const runAttempt = async (attempt: 'initial' | 'no_evidence_retry'): Promise<InternalConversationResult> => {
+      if (ownerDevelopment && ownerProject && ownerAccess?.status === 'writable') {
+        const current = getBridgeContext().ownerDevelopment?.inspect(ownerProject);
+        if (current?.status !== 'writable' || current.fingerprint !== ownerAccess.fingerprint) {
+          const responseText = '未完成：' + ownerAccessBlocker({ status: 'changed' });
+          return { responseText, assistantStorageContent: responseText, tokenUsage: null, runSummary: {},
+            hasError: false, errorMessage: '', permissionRequests: [], sdkSessionId: null, shouldRefreshSession: false,
+            executionEvidence: { ...emptyExecutionEvidence(executionRequirement), evidenceSatisfied: false } };
+        }
+      }
       const retryPrompt = attempt === 'no_evidence_retry' ? buildNoEvidenceRetryPrompt(executionRequirement) : '';
-      const composedPrompt = buildBridgeScopedPrompt(binding, session?.system_prompt || undefined, [
+      const composedPrompt = standaloneAdvice ? composePromptSections([
+        { id: 'channel.extra', kind: 'identity', source: 'channel.extra_system_prompt', priority: 10, content: options?.extraSystemPrompt || '' },
+        ...agentHomeSections.filter(section => section.kind === 'identity' || section.kind === 'policy'),
+        { id: 'session.base', kind: 'base', source: 'session.system_prompt', priority: 40, content: session?.system_prompt || '' },
+        { id: 'bridge.advice', kind: 'policy', source: 'agent-architecture', priority: 50,
+          content: getAgentPolicyPromptLines(['capability_router.standalone_advice']).join('\n') },
+      ]) : buildBridgeScopedPrompt(binding, session?.system_prompt || undefined, [
         { id: 'channel.extra', kind: 'identity', source: 'channel.extra_system_prompt', priority: 10, content: options?.extraSystemPrompt || '' },
         ...agentHomeSections,
         ...(options?.additionalPromptSections || []),
@@ -954,32 +1020,41 @@ export async function processMessage(
           injected: true,
         }]
         : composedPrompt.sections;
-      recordPromptSnapshotSafely(store, createPromptSnapshot({
+      if (!options?.cloudDocumentEvidence) recordPromptSnapshotSafely(store, createPromptSnapshot({
         sessionId,
         sections: snapshotSections,
         maxSectionChars: parseSettingInt(store.getSetting('bridge_prompt_snapshot_section_max_chars'), 8_000, 256),
         maxSnapshotChars: parseSettingInt(store.getSetting('bridge_prompt_snapshot_max_chars'), 40_000, 1_000),
       }));
-      const stream = llm.streamChat({
+    const providerOutcome: { failure?: ProviderTerminalFailure } = {};
+    const stream = llm.streamChat({
       prompt: text,
       sessionId,
-      sdkSessionId: attempt === 'initial' ? binding.sdkSessionId || undefined : undefined,
-      forceFreshThread: attempt === 'initial' ? !binding.sdkSessionId : true,
-      interactionMode: options?.responseOnly ? 'response_only' : 'agent',
+      sdkSessionId: !textOnly && attempt === 'initial' ? binding.sdkSessionId || undefined : undefined,
+      forceFreshThread: textOnly || attempt !== 'initial' || !binding.sdkSessionId,
+      standaloneAdvice: standaloneAdvice || undefined,
+      groupTextOnly: options?.groupTextOnly || undefined,
+      interactionMode: textOnly || options?.responseOnly ? 'response_only' : 'agent',
       model: effectiveModel,
       systemPrompt: composedPrompt.text,
-      priorityTurnContext: options?.priorityTurnContext,
+      cloudDocumentEvidence: options?.cloudDocumentEvidence,
+      priorityTurnContext: standaloneAdvice ? undefined : options?.priorityTurnContext,
+      selectedWorkProfile: !textOnly && !options?.responseOnly && !options?.cloudDocumentEvidence
+        && binding.channelType === 'feishu' && binding.chatType === 'p2p'
+        ? agentHomeSections.find(section => section.id === 'agent-home.work-profile'
+          && section.kind === 'memory' && section.selectedForQuery && section.content.length <= 700)?.content
+        : undefined,
       workingDirectory: workspacePlan.primaryWorkspace.path,
-      additionalDirectories,
-      workspacePlan,
+      additionalDirectories: textOnly ? [] : additionalDirectories,
+      workspacePlan: textOnly ? undefined : workspacePlan,
       abortController,
-      permissionMode,
+      permissionMode: textOnly ? 'plan' : permissionMode,
       provider: resolvedProvider,
-      conversationHistory: compactHistory,
+      conversationHistory: standaloneAdvice ? [] : compactHistory,
       files: providerFiles,
       turnId,
-      artifactDirectory,
-      scratchDirectory,
+      artifactDirectory: textOnly ? undefined : artifactDirectory,
+      scratchDirectory: textOnly ? undefined : scratchDirectory,
       sourceUserId: options?.memoryUserId,
       sourceUserDisplayName: options?.memoryUserDisplayName,
       sourceMessageId: options?.sourceMessageId,
@@ -991,45 +1066,103 @@ export async function processMessage(
       },
       executionRequirement,
       noEvidenceRetryAttempted: attempt === 'no_evidence_retry',
+      reserveRecoveryRoute,
       onRuntimeStatusChange: (status: string) => {
         try { store.setSessionRuntimeStatus(sessionId, status); } catch { /* best effort */ }
+      },
+      onDeliveryLifecycle: options?.onDeliveryLifecycle,
+      onProviderTerminalFailure: (failure) => {
+        if (isProviderTerminalFailure(failure)) providerOutcome.failure = { ...failure };
       },
     });
 
     // Consume the stream server-side (replicate collectStreamResponse pattern).
     // Permission requests are forwarded immediately via the callback during streaming
     // because the stream blocks until permission is resolved — we can't wait until after.
-      return await consumeStream(
+      const attemptResult = await consumeStream(
         stream,
         sessionId,
         turnId,
-        onPermissionRequest,
-        attempt === 'initial' && requiresSuccessfulToolEvidence(executionRequirement) ? undefined : onPartialText,
-        onProgressText,
+        textOnly ? undefined : onPermissionRequest,
+        textOnly || (attempt === 'initial' && requiresSuccessfulToolEvidence(executionRequirement)) ? undefined : onPartialText,
+        textOnly ? undefined : onProgressText,
         onToolEvent,
         executionRequirement,
         attempt === 'no_evidence_retry',
+        workspacePlan,
+        textOnly,
       );
+      const failure = providerOutcome.failure;
+      if (failure && !abortController.signal.aborted && (attemptResult.hasError || failure.kind !== 'compatible_api')) {
+        attemptResult.providerTerminalFailure = failure;
+        if (failure.kind !== 'compatible_api') {
+          // Progress text is not a final answer and must not become history for the next turn.
+          const diagnosis = describeProviderTerminalFailure(failure);
+          attemptResult.hasError = true;
+          if (failure.kind === 'codex_sdk') {
+            attemptResult.executionEvidence.replayBlocked = true;
+            if (failure.reason === 'startup_failed') {
+              // Startup cannot certify an artifact. A concurrent stream must not supply
+              // either a recoverable output or an untrusted process error for this turn.
+              attemptResult.recoverableArtifactIds = [];
+              attemptResult.executionEvidence.evidenceSatisfied = false;
+              attemptResult.errorMessage = diagnosis;
+            }
+          }
+          attemptResult.errorMessage ||= diagnosis;
+          attemptResult.responseText = '';
+          attemptResult.assistantStorageContent = `未完成：${diagnosis}。`;
+        }
+      }
+      return attemptResult;
     };
 
     let result = await runAttempt('initial');
+    if (textOnly && !result.providerTerminalFailure && !abortController.signal.aborted) {
+      const evidence = result.executionEvidence;
+      const safe = !result.hasError && !evidence.toolUseCount && !evidence.toolResultCount && !evidence.permissionRequestCount
+        ? standaloneAdviceReply(result.responseText) : null;
+      const reply = safe || (options?.groupTextOnly
+        ? '未完成：群聊权限仅允许文字回答，未接受工具或操作请求。'
+        : '未完成：未获得可安全展示的纯文字回答。');
+      result.responseText = reply;
+      result.assistantStorageContent = reply;
+      if (!safe) {
+        result.hasError = true;
+        result.errorMessage ||= reply;
+        result.executionEvidence.evidenceSatisfied = false;
+      }
+    }
+    const carriesPdf = providerFiles?.some((file) => file.type.trim().toLowerCase() === PDF_MEDIA_TYPE);
+    const isTerminalProviderError = (candidate: ConversationResult) =>
+      candidate.hasError && (carriesPdf || candidate.providerTerminalFailure);
     if (
-      requiresSuccessfulToolEvidence(executionRequirement)
-      && !isExecutionEvidenceSatisfied(executionRequirement, result.executionEvidence)
+      !result.hasError && !result.providerTerminalFailure && !options?.responseOnly && !textOnly
+      && mayReplanWithoutEvidence(result.executionEvidence)
+      && ((requiresSuccessfulToolEvidence(executionRequirement)
+        && !isExecutionEvidenceSatisfied(executionRequirement, result.executionEvidence))
+        || (executionRequirement.kind === 'tool_required' && isUnsupportedPermissionClaim(result.responseText)))
       && !hasDeferredBridgeExecutionAction(result.responseText)
       && !abortController.signal.aborted
+      && reserveRecoveryRoute('fresh_evidence_plan')
     ) {
       result = await runAttempt('no_evidence_retry');
     }
 
     if (
-      shouldReplaceWithNoExecutionEvidenceText(
+      !isTerminalProviderError(result) && !result.hasError && !abortController.signal.aborted
+      && shouldReplaceWithNoExecutionEvidenceText(
         executionRequirement,
         result.executionEvidence,
         result.responseText,
       )
     ) {
-      const blockedText = buildNoExecutionEvidenceText(executionRequirement, result.executionEvidence);
+      const blockedText = !result.executionEvidence.toolUseCount && !result.executionEvidence.toolResultCount
+        && isUnsupportedPermissionClaim(result.responseText)
+        ? ownerDevelopment
+          ? '未完成：当前项目已登记读写，本轮已按可写项目派发，但没有收到工具执行或拒绝写入的回执。无法确认是权限问题，无需重复申请项目权限。'
+          : '未完成：没有收到工具返回的权限错误，暂时无法确认是权限问题。请先核对本次任务可用的工具和工作区。'
+        : buildNoExecutionEvidenceText(executionRequirement, result.executionEvidence);
       result = {
         ...result,
         responseText: blockedText,
@@ -1040,11 +1173,19 @@ export async function processMessage(
         executionEvidence: {
           ...result.executionEvidence,
           evidenceSatisfied: false,
-          noEvidenceRetryAttempted: true,
+          noEvidenceRetryAttempted: result.executionEvidence.noEvidenceRetryAttempted,
         },
       };
     }
 
+    if (ownerDevelopment && !result.hasError && !result.providerTerminalFailure && !abortController.signal.aborted
+      && result.executionEvidence.failedToolResultCount && !result.executionEvidence.evidenceSatisfied
+      && result.executionEvidence.failedToolErrors?.some(error => /(?:EACCES|EPERM|Permission denied|access denied|read-only file system|拒绝访问|权限不足)/iu.test(error))
+      && !result.responseText.includes('/access')) {
+      const next = '发送 /access 核对当前项目；跨项目编辑请先发送“切换工作区”，拉取代码请发送 /pull 确认本次操作。';
+      const responseText = [result.responseText.trim() || '未完成：工具返回访问受限。', next].join('\n\n');
+      result = { ...result, responseText, assistantStorageContent: responseText };
+    }
     if (!result.hasError && !result.responseText.trim()) {
       const blockedText = '未完成：模型没有返回可展示结果。';
       result = {
@@ -1061,6 +1202,7 @@ export async function processMessage(
       };
     }
 
+    await options?.onExecutionResult?.(result);
     if (result.assistantStorageContent) {
       store.addMessage(sessionId, 'assistant', result.assistantStorageContent, result.assistantStorageTokenUsage ? JSON.stringify(result.assistantStorageTokenUsage) : null);
     }
@@ -1074,6 +1216,7 @@ export async function processMessage(
 }
 
 export const _testOnly = {
+  consumeStream,
   buildBridgeScopedSystemPrompt,
   buildBridgeScopedPrompt,
   resolveConversationWorkspacePlan,
@@ -1098,6 +1241,8 @@ async function consumeStream(
   onToolEvent?: OnToolEvent,
   executionRequirement?: ExecutionRequirement,
   noEvidenceRetryAttempted = false,
+  workspacePlan?: TurnWorkspacePlan,
+  standaloneAdvice = false,
 ): Promise<InternalConversationResult> {
   const { store } = getBridgeContext();
   const reader = stream.getReader();
@@ -1105,17 +1250,18 @@ async function consumeStream(
   let currentText = '';
   /** Monotonically accumulated text for streaming preview — never resets on tool_use. */
   let previewText = '';
+  let provisionalPreview = '';
   let tokenUsage: TokenUsage | null = null;
   let runSummary: RunSummary = {};
   let hasError = false;
+  const recoverableArtifactIds = new Set<string>();
   let errorMessage = '';
-  const seenToolResultIds = new Set<string>();
   const permissionRequests: PermissionRequestInfo[] = [];
   let capturedSdkSessionId: string | null = null;
   let shouldRefreshSession = false;
   const executionEvidence = emptyExecutionEvidence(executionRequirement, noEvidenceRetryAttempted);
   const seenToolNames = new Set<string>();
-  const toolUsesById = new Map<string, { name: string; input: unknown }>();
+  const tools = new ToolEvidenceLedger();
   let assistantStorageContent = '';
   let assistantStorageTokenUsage: TokenUsage | null = null;
 
@@ -1136,7 +1282,16 @@ async function consumeStream(
         }
 
         switch (event.type) {
+          case 'preview_delta':
+            if (onPartialText && event.data) {
+              // This data never enters the response, history, or action parsing.
+              provisionalPreview += event.data.slice(0, Math.max(0, 8192 - provisionalPreview.length));
+              try { onPartialText(previewText + provisionalPreview); } catch { /* non-critical */ }
+            }
+            break;
+
           case 'text':
+            provisionalPreview = '';
             currentText += event.data;
             if (onPartialText) {
               previewText += event.data;
@@ -1152,25 +1307,21 @@ async function consumeStream(
             break;
 
           case 'tool_use': {
+            executionEvidence.replayBlocked = true;
             if (currentText.trim()) {
               contentBlocks.push({ type: 'text', text: currentText });
               currentText = '';
             }
             try {
               const toolData = JSON.parse(event.data);
+              executionEvidence.toolUseCount += 1;
+              if (!tools.observe(toolData.id, toolData.name, toolData.input)) break;
               contentBlocks.push({
                 type: 'tool_use',
                 id: toolData.id,
                 name: toolData.name,
                 input: toolData.input,
               });
-              if (typeof toolData.id === 'string' && toolData.id.trim()) {
-                toolUsesById.set(toolData.id, {
-                  name: String(toolData.name || ''),
-                  input: toolData.input,
-                });
-              }
-              executionEvidence.toolUseCount += 1;
               const toolName = String(toolData.name || '').trim();
               if (toolName && !seenToolNames.has(toolName)) {
                 seenToolNames.add(toolName);
@@ -1187,21 +1338,29 @@ async function consumeStream(
           }
 
           case 'tool_result': {
+            executionEvidence.replayBlocked = true;
             try {
               const resultData = JSON.parse(event.data);
-              const resultQuality = classifyToolResultQuality(resultData.content, resultData.is_error);
-              const matchingToolUse = toolUsesById.get(String(resultData.tool_use_id || ''));
-              const managedArtifacts = registerToolResultArtifactsSafely({
+              const settled = tools.settle(resultData.tool_use_id, resultData.content, resultData.is_error);
+              if (!settled) break;
+              const { use: matchingToolUse, quality: resultQuality, evidenceName } = settled;
+              const managedArtifacts = matchingToolUse && resultQuality.ok ? registerToolResultArtifactsSafely({
                 sessionId,
                 turnId,
                 toolUseId: String(resultData.tool_use_id || ''),
-                toolName: matchingToolUse?.name || '',
+                toolName: matchingToolUse.name,
+                workspacePlan,
                 content: resultData.content,
-                isError: !resultQuality.ok,
-              });
+                isError: false,
+              }) : [];
               const storedToolResultContent = managedArtifacts.length > 0
                 ? attachManagedArtifactsToToolResult(resultData.content, managedArtifacts)
-                : resultData.content;
+                : typeof resultData.content === 'string' ? resultData.content : JSON.stringify(resultData.content ?? null);
+              if (matchingToolUse && resultQuality.ok) {
+                for (const artifact of managedArtifacts) {
+                  if (artifact.recoverableManagedOutput && recoverableArtifactIds.size <= 12) recoverableArtifactIds.add(artifact.id);
+                }
+              }
               if (matchingToolUse) {
                 const challenge = extractFeishuCliUserAuthorizationChallenge({
                   toolUseId: String(resultData.tool_use_id || ''),
@@ -1227,27 +1386,21 @@ async function consumeStream(
                 content: storedToolResultContent,
                 is_error: !resultQuality.ok,
               };
-              if (seenToolResultIds.has(resultData.tool_use_id)) {
-                const idx = contentBlocks.findIndex(
-                  (b) => b.type === 'tool_result' && 'tool_use_id' in b && b.tool_use_id === resultData.tool_use_id
-                );
-                if (idx >= 0) contentBlocks[idx] = newBlock;
-              } else {
-                seenToolResultIds.add(resultData.tool_use_id);
-                contentBlocks.push(newBlock);
-                executionEvidence.toolResultCount += 1;
-                if (!resultQuality.ok) {
-                  executionEvidence.failedToolResultCount += 1;
-                  const errorSummary = resultQuality.errorSummary;
-                  if (errorSummary && !(executionEvidence.failedToolErrors || []).includes(errorSummary)) {
-                    executionEvidence.failedToolErrors = [
-                      ...(executionEvidence.failedToolErrors || []),
-                      errorSummary,
-                    ].slice(0, 3);
-                  }
-                } else {
-                  executionEvidence.successfulToolResultCount += 1;
+              contentBlocks.push(newBlock);
+              executionEvidence.toolResultCount += 1;
+              if (!resultQuality.ok) {
+                executionEvidence.failedToolResultCount += 1;
+                const errorSummary = resultQuality.errorSummary;
+                if (errorSummary && !(executionEvidence.failedToolErrors || []).includes(errorSummary)) {
+                  executionEvidence.failedToolErrors = [
+                    ...(executionEvidence.failedToolErrors || []),
+                    errorSummary,
+                  ].slice(0, 3);
                 }
+              } else {
+                executionEvidence.successfulToolResultCount += 1;
+                const names = executionEvidence.successfulToolNames ??= [];
+                if (evidenceName && !names.includes(evidenceName)) names.push(evidenceName);
               }
               if (shouldRefreshForToolResult(resultData.content)) {
                 shouldRefreshSession = true;
@@ -1266,6 +1419,7 @@ async function consumeStream(
           }
 
           case 'permission_request': {
+            executionEvidence.replayBlocked = true;
             try {
               const permData = JSON.parse(event.data);
               const perm: PermissionRequestInfo = {
@@ -1290,6 +1444,9 @@ async function consumeStream(
           case 'status': {
             try {
               const statusData = JSON.parse(event.data);
+              // Status can only *veto* replay. It can never grant execution or success.
+              if (statusData.toolExecutionStarted === true || statusData.replayBlocked === true
+                || statusData.cleanupConfirmed === false) executionEvidence.replayBlocked = true;
               runSummary = mergeRunSummary(runSummary, statusData);
               const inputEvidenceReceipt = parseProviderInputEvidenceReceipt(statusData.inputEvidence);
               if (inputEvidenceReceipt) {
@@ -1303,11 +1460,11 @@ async function consumeStream(
                   ...inputEvidenceReceipt.accepted.map((item) => item.kind),
                 ]));
               }
-              if (statusData.session_id) {
+              if (!standaloneAdvice && statusData.session_id) {
                 capturedSdkSessionId = statusData.session_id;
                 store.updateSdkSessionId(sessionId, statusData.session_id);
               }
-              if (statusData.model) {
+              if (!standaloneAdvice && statusData.model) {
                 store.updateSessionModel(sessionId, statusData.model);
               }
             } catch { /* skip */ }
@@ -1317,7 +1474,7 @@ async function consumeStream(
           case 'task_update': {
             try {
               const taskData = JSON.parse(event.data);
-              if (taskData.session_id && taskData.todos) {
+              if (!standaloneAdvice && taskData.session_id && taskData.todos) {
                 store.syncSdkTasks(taskData.session_id, taskData.todos);
               }
             } catch { /* skip */ }
@@ -1335,7 +1492,7 @@ async function consumeStream(
               if (resultData.usage) tokenUsage = resultData.usage;
               runSummary = mergeRunSummary(runSummary, resultData);
               if (resultData.is_error) hasError = true;
-              if (resultData.session_id) {
+              if (!standaloneAdvice && resultData.session_id) {
                 capturedSdkSessionId = resultData.session_id;
                 store.updateSdkSessionId(sessionId, resultData.session_id);
               }
@@ -1393,6 +1550,7 @@ async function consumeStream(
       },
       hasError,
       errorMessage,
+      recoverableArtifactIds: [...recoverableArtifactIds],
       permissionRequests,
       sdkSessionId: capturedSdkSessionId,
       shouldRefreshSession,
@@ -1439,6 +1597,7 @@ async function consumeStream(
       },
       hasError: true,
       errorMessage: isAbort ? 'Task stopped by user' : (e instanceof Error ? e.message : 'Stream consumption error'),
+      recoverableArtifactIds: [...recoverableArtifactIds],
       permissionRequests,
       sdkSessionId: capturedSdkSessionId,
       shouldRefreshSession,

@@ -1,14 +1,19 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
+    <Version>3.5.0</Version>
     <TargetFramework>net9.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>CodexImSuiteControlPanel</AssemblyName>
     <RootNamespace>CodexImSuiteControlPanel</RootNamespace>
+    <DefaultItemExcludes>$(DefaultItemExcludes);web/node_modules/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../../scripts/suite-update.ps1;../../scripts/suite-update-center.ps1;../../scripts/suite-update-lifecycle.ps1;../../scripts/suite-update-engine.ps1;../../scripts/live-reviewed-deployment.ps1">
+      <LogicalName>SuiteUpdates.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3912.50" />
   </ItemGroup>

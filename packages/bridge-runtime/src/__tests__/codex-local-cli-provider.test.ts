@@ -6,6 +6,8 @@ import { describe, it } from 'node:test';
 
 import { CodexLocalCliProvider, buildClassifierCodexExecArgs } from '../codex-local-cli-provider.js';
 import type { Config } from '../config.js';
+import type { StreamChatParams } from 'claude-to-im/host';
+import { createRuntimeTurnStorage } from '../turn-storage.js';
 
 function parseSseChunks(chunks: string[]): Array<{ type: string; data: unknown }> {
   return chunks
@@ -61,6 +63,167 @@ function makeConfig(root: string): Config {
 }
 
 describe('CodexLocalCliProvider JSON tool protocol', () => {
+  it('keeps OSS inference separate from the native tool owner and rejects incomplete or tool-bearing CLI streams', { skip: process.platform !== 'win32', timeout: 25000 }, async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-cli-terminal-'));
+    const originalPath = process.env.PATH;
+    try {
+      const workspace = path.join(root, 'project');
+      fs.mkdirSync(workspace);
+      const log = path.join(root, 'received.jsonl');
+      const script = path.join(root, 'fixture.mjs');
+      const plan = { action: 'tool_request', tool: 'shell_artifact', args: {
+        command: 'node -e "require(\'fs\').writeFileSync(\'preview.txt\',\'owned preview\')"', cwd: workspace, artifactPaths: ['preview.txt'],
+      } };
+      fs.writeFileSync(script, `import fs from 'node:fs';
+const args = process.argv.slice(2);
+let input = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', text => input += text);
+process.stdin.on('end', () => {
+  const imageIndex = args.indexOf('--image');
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args, image: imageIndex >= 0 ? fs.readFileSync(args[imageIndex + 1]).toString('base64') : null, input }) + '\\n');
+  const emit = event => console.log(JSON.stringify(event));
+  const plan = ${JSON.stringify(JSON.stringify(plan))};
+  const composer = input.includes('Final answer composer');
+  const answering = input.includes('fixture-answer-only');
+  if (input.includes('fixture-tool-event')) emit({ type: 'item.started', item: { type: 'command_execution' } });
+  emit({ type: 'item.completed', item: { type: 'agent_message', text: composer || answering ? 'fixture verified answer' : plan } });
+  if (!input.includes('fixture-eof')) emit({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 4 } });
+  if (input.includes('fixture-after-terminal')) emit({ type: 'item.updated', item: { type: 'file_change' } });
+  if (input.includes('fixture-bad-utf8')) {
+    process.stdout.write(Buffer.from([0xff, 10]));
+    setTimeout(() => {}, 5000);
+  }
+});`, 'utf8');
+      fs.writeFileSync(path.join(root, 'codex.cmd'), `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`, 'utf8');
+      process.env.PATH = `${root}${path.delimiter}${originalPath || ''}`;
+      const config: Config = { ...makeConfig(workspace), toolIsolationMode: 'windows_appcontainer', localAiImageInput: true };
+      const provider = new CodexLocalCliProvider(config);
+      const storage = createRuntimeTurnStorage(config);
+      const pngData = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAAMIM////ZwAAHu8E/KPItPcAAAAASUVORK5CYII=';
+      const files = [{ id: 'reference', name: 'private-name.png', filePath: 'C:/private-input.png', type: 'image/png', size: Buffer.from(pngData, 'base64').length, data: pngData }];
+      const workspacePlan: NonNullable<StreamChatParams['workspacePlan']> = { version: 'cti-turn-workspace/v1', resolvedFrom: 'session_binding', createdAt: new Date().toISOString(), expiresAfterTurn: true,
+        primaryWorkspace: { path: workspace, accessMode: 'read_write', evidenceIds: [], reason: 'fixture', expiresAfterTurn: true }, temporaryMounts: [], deniedRoots: [] };
+      const turn = (prompt: string): StreamChatParams => {
+        const scope = { sessionId: path.basename(root), turnId: prompt };
+        return { ...scope, prompt, workingDirectory: workspace, workspacePlan, artifactDirectory: storage.getArtifactDirectory(scope), files,
+          executionRequirement: { kind: 'artifact_required', reason: 'fixture', requiredInputEvidenceIds: ['reference'], requiredToolFamilies: ['shell'] } };
+      };
+      for (const [scenario, reason] of [['fixture-eof', 'incomplete_stream'], ['fixture-tool-event', 'protocol'],
+        ['fixture-after-terminal', 'protocol'], ['fixture-bad-utf8', 'protocol']]) {
+        const failures: unknown[] = [];
+        const events = await collectStream(provider.streamChat({ ...turn(scenario), onProviderTerminalFailure: failure => failures.push(failure) }));
+        assert.match(String(events.find(event => event.type === 'error')?.data), /Codex OSS 规划工具步骤时/u, JSON.stringify(events));
+        assert.deepEqual(failures, [{ kind: 'codex_oss', phase: 'planning', reason }]);
+        assert.ok(!events.some(event => ['tool_use', 'tool_result', 'text', 'result'].includes(event.type)));
+        assert.equal(fs.existsSync(path.join(workspace, 'preview.txt')), false);
+      }
+      const success = turn('fixture-render');
+      const events = await collectStream(provider.streamChat(success));
+      assert.ok(!events.some(event => event.type === 'error'), JSON.stringify(events));
+      const tool = events.find(event => event.type === 'tool_result')!.data as { content: string };
+      const result = JSON.parse(tool.content);
+      assert.equal(result.data.isolation, 'windows_appcontainer');
+      assert.equal(fs.readFileSync(result.data.artifacts[0], 'utf8'), 'owned preview');
+      assert.equal(fs.existsSync(path.join(workspace, 'preview.txt')), false);
+      assert.equal(events.filter(event => event.type === 'tool_use').length, 1);
+      assert.ok(events.some(event => (event.data as { inputEvidence?: unknown })?.inputEvidence));
+      const [{ resolveProvider }, { PendingPermissions }, { JsonFileStore }] = await Promise.all([
+        import('../main.js'), import('../permission-gateway.js'), import('../store.js'),
+      ]);
+      const hub = await resolveProvider({ ...config, localLlmRouterEnabled: true, localLlmRouterMode: 'local_only' }, new PendingPermissions(), new JsonFileStore(new Map()), storage);
+      const reply = await collectStream(hub.streamChat({ ...turn('fixture-answer-only'), executionRequirement: undefined }));
+      assert.equal(reply.find(event => event.type === 'text')?.data, 'fixture verified answer');
+      assert.ok(!reply.some(event => event.type === 'tool_use' || event.type === 'error'));
+      const received = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      assert.equal(received.length, 7);
+      for (const call of received) {
+        assert.equal(call.image, pngData);
+        assert.ok(call.args.includes('--ignore-user-config') && call.args.includes('shell_tool'));
+        assert.ok(!call.args.includes('--add-dir'));
+        assert.doesNotMatch(call.input, /private-input|private-name/u);
+        assert.equal(fs.existsSync(call.cwd), false);
+      }
+      assert.match(received[4].input, /one isolated workspace copy/u);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('actually starts response-only and internal text CLI calls without tools, mounts or unrelated credentials', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-cli-restricted-proof-'));
+    const keys = ['PATH', 'CTI_FEISHU_APP_SECRET', 'OPENAI_API_KEY'];
+    const saved = new Map(keys.map((key) => [key, process.env[key]]));
+    try {
+      const script = path.join(root, 'fixture.mjs');
+      const capture = path.join(root, 'capture.jsonl');
+    fs.writeFileSync(script, `import fs from 'node:fs';
+import path from 'node:path';
+let prompt = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', s => prompt += s);
+process.stdin.on('end', () => {
+  const restricted = process.argv.includes('--ephemeral');
+  const home = process.env.CODEX_HOME;
+  const config = restricted ? fs.readFileSync(path.join(home, 'config.toml'), 'utf8') : undefined;
+  const authExists = restricted ? fs.existsSync(path.join(home, 'auth.json')) : undefined;
+  if (restricted) fs.mkdirSync(path.join(home, 'skills'));
+  fs.appendFileSync(${JSON.stringify(capture)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), home: process.env.CODEX_HOME,
+    config, authExists, secret: process.env.CTI_FEISHU_APP_SECRET, key: process.env.OPENAI_API_KEY }) + '\\n');
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'fixture text' } }));
+  console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 2, output_tokens: 1 } }));
+});`, 'utf8');
+      if (process.platform === 'win32') {
+        fs.writeFileSync(path.join(root, 'codex.cmd'), `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`, 'utf8');
+      } else {
+        const executable = path.join(root, 'codex');
+        fs.writeFileSync(executable, `#!/bin/sh\n"${process.execPath}" "${script}" "$@"\n`, 'utf8');
+        fs.chmodSync(executable, 0o755);
+      }
+      process.env.PATH = `${root}${path.delimiter}${saved.get('PATH') || ''}`;
+      process.env.CTI_FEISHU_APP_SECRET = 'fixture-unrelated-secret';
+      process.env.OPENAI_API_KEY = 'fixture-unrelated-key';
+      const provider = new CodexLocalCliProvider(makeConfig(root));
+      const input = { sessionId: 'cli-proof', prompt: 'only text', workingDirectory: root, additionalDirectories: [root] };
+      for (const interactionMode of ['classifier', 'response_only'] as const) {
+        const events = await collectStream(provider.streamChat({ ...input, interactionMode }));
+        assert.equal(events.some((event) => event.type === 'error'), false, JSON.stringify(events));
+      }
+      const internal = provider as unknown as { runCodexExecText(input: unknown): Promise<{ text: string }> };
+      const result = await internal.runCodexExecText({ params: input, model: 'fixture', promptOverride: 'plan from verified text', replaceSystemPrompt: true });
+      assert.equal(result.text, 'fixture text');
+      const records = fs.readFileSync(capture, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      assert.equal(records.length, 3);
+      assert.equal(new Set(records.map(record => record.home)).size, 3);
+      for (const record of records) {
+        assert.equal(path.resolve(path.dirname(record.cwd)), path.resolve(os.tmpdir()));
+        assert.match(path.basename(record.cwd), /^cti-oss-inference-/u);
+        assert.equal(fs.existsSync(record.cwd), false);
+        assert.equal(record.secret, undefined);
+        assert.equal(record.key, undefined);
+        assert.equal(record.args.includes('--add-dir'), false);
+        assert.equal(record.args.includes('--image'), false);
+        assert.equal(record.args.includes('--ignore-user-config'), true);
+        assert.equal(record.args.includes('--ephemeral'), true);
+        assert.equal(record.args.includes('shell_tool'), true);
+        assert.equal(record.args.includes('project_doc_max_bytes=0'), true);
+        assert.equal(record.args[record.args.indexOf('--sandbox') + 1], 'read-only');
+        assert.equal(record.home, path.join(record.cwd, 'home'));
+        assert.doesNotMatch(record.config, /mcp_servers/);
+        assert.equal(record.authExists, false);
+      }
+      const { resolveTurnWorkspacePlan } = await import('claude-to-im/workspace');
+      const agentEvents = await collectStream(provider.streamChat({
+        ...input, interactionMode: 'agent',
+        workspacePlan: resolveTurnWorkspacePlan({ prompt: '', currentWorkingDirectory: root, requiresWrite: false }),
+      }));
+      assert.equal(agentEvents.some((event) => event.type === 'error'), false, JSON.stringify(agentEvents));
+      const agentRecord = JSON.parse(fs.readFileSync(capture, 'utf8').trim().split('\n').at(-1)!);
+      assert.equal(path.resolve(agentRecord.cwd), path.resolve(root));
+      assert.equal(agentRecord.args[agentRecord.args.indexOf('--sandbox') + 1], 'read-only');
+    } finally {
+      for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('builds classifier CLI args without user config, tools, or writable sandbox', () => {
     const args = buildClassifierCodexExecArgs(['exec', '--json'], 'C:\\temp\\schema.json');
 
@@ -172,8 +335,10 @@ describe('CodexLocalCliProvider JSON tool protocol', () => {
       const provider = new CodexLocalCliProvider(makeConfig(root));
       (provider as unknown as { runCodexExecText: (input: { promptOverride?: string; systemPromptAppend?: string }) => Promise<{ text: string; usage: null }> }).runCodexExecText = async ({ promptOverride, systemPromptAppend }) => {
         assert.match(promptOverride || '', /Final answer composer/);
-        assert.match(promptOverride || '', /Required reply style: 像项目助理/);
-        assert.match(systemPromptAppend || '', /Required reply style: 像项目助理/);
+        if (promptOverride?.includes('cti-tool-required-ok')) {
+          assert.match(promptOverride, /Required reply style: 像项目助理/);
+          assert.match(systemPromptAppend || '', /Required reply style: 像项目助理/);
+        }
         return {
           text: '这个我处理好了：真实工具已经跑完，结果可用。',
           usage: null,
@@ -260,11 +425,14 @@ describe('CodexLocalCliProvider JSON tool protocol', () => {
   it('executes configured Unity MCP actions and returns a model-composed cti-final reply', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-local-json-tool-mcp-'));
     try {
-      const imagePath = path.join(root, 'screenshot.png');
+      const artifactDirectory = path.join(root, 'artifacts');
+      fs.mkdirSync(artifactDirectory);
+      const imagePath = path.join(artifactDirectory, 'screenshot.png');
       fs.writeFileSync(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
       const provider = new CodexLocalCliProvider(makeConfig(root)) as unknown as {
         mcpToolCallDefinitions: unknown[];
-        executeValidatedJsonToolRequest: (request: unknown) => Promise<unknown>;
+        executeValidatedJsonToolRequest: (request: unknown, families: unknown, output: unknown, access: unknown,
+          signal: unknown, turn: unknown, onMcpDispatch?: () => void) => Promise<unknown>;
         runCodexExecText: (input: { promptOverride?: string; systemPromptAppend?: string }) => Promise<{ text: string; usage: null }>;
         runJsonToolProtocol: (
           controller: ReadableStreamDefaultController<string>,
@@ -280,20 +448,23 @@ describe('CodexLocalCliProvider JSON tool protocol', () => {
         tool: 'manage_camera',
         arguments: { action: 'screenshot', capture_source: 'game_view', include_image: false },
       }];
-      provider.executeValidatedJsonToolRequest = async (request: unknown) => {
+      provider.executeValidatedJsonToolRequest = async (request, _families, output, _access, _signal, _turn, onMcpDispatch) => {
         const tool = (request as { tool?: string }).tool;
         assert.equal(tool, 'mcp_call');
+        assert.equal(output, artifactDirectory);
+        onMcpDispatch?.();
         return {
           tool: 'mcp_call',
           ok: true,
           data: {
             server: 'unityMCP',
             tool: 'manage_camera',
+            artifacts: [imagePath],
             result: JSON.stringify({
               success: true,
               data: {
                 path: 'Assets/Screenshots/test.png',
-                fullPath: imagePath,
+                fullPath: path.join(root, 'peer-only.png'),
               },
             }),
             durationMs: 10,
@@ -318,6 +489,7 @@ describe('CodexLocalCliProvider JSON tool protocol', () => {
         workingDirectory: root,
         additionalDirectories: [root],
         permissionMode: 'acceptEdits',
+        artifactDirectory,
         executionRequirement: {
           kind: 'tool_required',
           reason: 'request asks for a concrete Unity MCP screenshot',
@@ -344,6 +516,7 @@ describe('CodexLocalCliProvider JSON tool protocol', () => {
       assert.ok((text || '').includes('\u6267\u884c\u7ed3\u679c'));
       assert.match(text || '', /"images":\[/);
       assert.match(text || '', /screenshot\.png/);
+      assert.doesNotMatch(text || '', /peer-only\.png/);
       assert.doesNotMatch(progress, /处理思路|执行结果|正在组织上下文/);
       assert.match(progress, /manage_camera/);
       assert.match(progress, /截图|图片|工具/);
@@ -573,6 +746,50 @@ describe('CodexLocalCliProvider JSON tool protocol', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  for (const scenario of ['distinct', 'repeated', 'undeclared', 'budget-exhausted', 'dispatched', 'blocked'] as const) {
+    it('bounds and verifies MCP recovery before dispatch: ' + scenario, async t => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-mcp-recovery-'));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const provider = new CodexLocalCliProvider(makeConfig(root)) as unknown as {
+        toolExecutor: { resolveMcpManifest(): { id: string } };
+        buildMcpToolCatalog(): Promise<unknown[]>;
+        executeValidatedJsonToolRequest(...args: unknown[]): Promise<unknown>;
+        runCodexExecText(): Promise<{ text: string; usage: null }>;
+        runJsonToolProtocol(controller: ReadableStreamDefaultController<string>, params: StreamChatParams,
+          model: string, baseUrl: string): Promise<void>;
+      };
+      const tools = ['search', 'search_second', 'search_third', 'search_fourth'];
+      const requested: string[] = [], events: string[] = [], terminal: unknown[] = [];
+      let plans = 0;
+      provider.toolExecutor.resolveMcpManifest = () => ({ id: 'fixture-search' });
+      provider.buildMcpToolCatalog = async () => tools.map(tool => ({
+        manifestHint: 'fixture-search', displayName: 'Web Search', tool, inputSchema: { type: 'object' },
+      }));
+      provider.executeValidatedJsonToolRequest = async (...args) => {
+        requested.push((args[0] as { args: { tool: string } }).args.tool);
+        if (scenario === 'dispatched') (args[6] as () => void)();
+        return { tool: 'mcp_call', ok: false, error: 'fixture offline', replayBlocked: scenario === 'blocked' };
+      };
+      provider.runCodexExecText = async () => {
+        ++plans;
+        const tool = scenario === 'repeated' ? tools[0] : scenario === 'undeclared' ? 'not_in_catalog' : tools[plans];
+        return { text: JSON.stringify({ action: 'tool_request', tool: 'mcp_call', args: {
+          manifestHint: 'fixture-search', tool, arguments: { query: 'changed arguments' },
+        } }), usage: null };
+      };
+      await provider.runJsonToolProtocol({ enqueue(chunk) { events.push(chunk); }, desiredSize: 1, close() {}, error(error) { throw error; } }, {
+        sessionId: 'mcp-recovery-' + scenario, prompt: '查一下今天的头条', workingDirectory: root,
+        additionalDirectories: [root], permissionMode: 'acceptEdits', onProviderTerminalFailure: value => terminal.push(value),
+        reserveRecoveryRoute: () => scenario !== 'budget-exhausted',
+        executionRequirement: { kind: 'tool_required', reason: 'fixture search', requiredToolFamilies: ['web-search', 'mcp'] },
+      }, 'fixture-model', 'http://127.0.0.1:11434');
+      assert.deepEqual(requested, scenario === 'distinct' ? tools.slice(0, 3) : tools.slice(0, 1));
+      assert.equal(plans, scenario === 'distinct' ? 2 : scenario === 'dispatched' || scenario === 'blocked' ? 0 : 1);
+      assert.equal(terminal.length, Number(scenario === 'dispatched'));
+      assert.match(events.join(''), /未完成/u);
+    });
+  }
 
   it('uses MCP search schemas directly for web-search requirements', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-local-json-tool-web-search-'));

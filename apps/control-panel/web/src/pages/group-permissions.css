@@ -1,0 +1,16 @@
+.group-permissions { display: grid; gap: 14px; min-width: 0; }
+.group-permissions fieldset { display: grid; gap: 14px; padding: 0; margin: 0; min-width: 0; border: 0; }
+.group-permissions .group-toolbar, .group-permissions .group-control,
+.group-permissions .group-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.group-permissions .group-toolbar { justify-content: space-between; }
+.group-permissions .group-control, .group-permissions [role="status"] { font-size: 13px; color: var(--text-soft); }
+.group-permissions .filter-row, .group-permissions .group-control select,
+.group-permissions .group-toolbar > select { flex: 1 1 240px; min-width: 0; }
+.group-permissions .role-select { max-width: 100%; min-width: 0; text-overflow: ellipsis; }
+.group-permissions .group-error { margin: 0; color: var(--danger-text); }
+.group-permissions .mini-button[aria-pressed="true"] { color: var(--accent-strong); background: var(--accent-soft); }
+.group-permissions .group-line { display: grid; grid-template-columns: minmax(0,1fr) minmax(60px,.65fr) minmax(96px,140px);
+  gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--border); align-items: center; font-size: 13px; }
+.group-permissions .group-line:first-child { color: var(--text-muted); font-size: 12px; }
+.group-permissions .group-line select { width: 100%; }
+.group-permissions .field-hint { line-height: 1.6; margin: 0; }

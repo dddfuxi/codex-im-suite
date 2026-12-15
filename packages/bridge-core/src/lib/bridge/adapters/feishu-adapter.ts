@@ -23,6 +23,15 @@ import os from 'node:os';
 import path from 'node:path';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { Agent } from 'undici';
+import { isWorkspaceChangeCommandText } from '../application/workspace-change-commands.js';
+import { MCP_CREDENTIAL_MAINTENANCE_AUDIT_SUMMARY, parseMcpCredentialMaintenanceCommand } from '../application/mcp-credential-maintenance-policy.js';
+import { shouldHandleFeishuOAuthCallback } from '../channels/feishu/documents/document-request-policy.js';
+import { redactFeishuHostAddresses } from '../channels/feishu/host-network-privacy.js';
+import { readBoundedFeishuResponseBody } from '../channels/feishu/media/resource-body.js';
+import { classifyFeishuResourceContent, readFeishuSdkResourceHeader, textResourceExtension } from '../channels/feishu/media/resource-content-type.js';
+import { readVerifiedOpusSnapshot, sniffAudioMimeType } from '../channels/feishu/media/audio-media.js';
+import { hasPdfFileMarkers, PDF_MEDIA_TYPE } from '../input-evidence.js';
+export { readBoundedFeishuResponseBody } from '../channels/feishu/media/resource-body.js';
 import type {
   ChannelType,
   ChannelAddress,
@@ -51,6 +60,9 @@ import type {
   ResolvedConversationTarget,
 } from '../channel-adapter.js';
 import { getBridgeContext } from '../context.js';
+import { handleScheduledCheckIn } from '../channels/feishu/cards/scheduled-check-in.js';
+import { nativeProjectClick, PROJECT_ACTION, projectCommand } from '../application/owner-development.js';
+import { nativePanelClick, PANEL_ACTION, ownerPanelCommand } from '../application/owner-panel.js';
 import {
   bindStickerFeedbackCandidate,
   type StickerFeedbackInbound,
@@ -109,6 +121,7 @@ import {
   type FeishuStreamingCardState,
 } from '../channels/feishu/cards/streaming-card-registry.js';
 import { FeishuStreamingCardLifecycle } from '../channels/feishu/cards/streaming-card-lifecycle.js';
+import { FeishuTurnActionRegistry, TURN_ACTION_PREFIX } from '../channels/feishu/cards/turn-action-registry.js';
 import { FeishuInboundQueue } from '../channels/feishu/lifecycle/inbound-queue.js';
 import {
   FeishuP2pPollingLifecycle,
@@ -767,6 +780,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
   private typingReactions = new Map<string, string>();
   /** Active and in-flight streaming card state per chatId. */
   private readonly streamingCards = new FeishuStreamingCardRegistry();
+  private readonly turnActions = new FeishuTurnActionRegistry();
   /** 流式推进和最终清理由独立控制器管理；adapter 只注入真实 CardKit 调用。 */
   private readonly streamingCardLifecycle = new FeishuStreamingCardLifecycle({
     registry: this.streamingCards,
@@ -774,7 +788,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       if (!this.restClient) throw new Error('Feishu REST client is unavailable');
       const cardKit = resolveFeishuCardKitCompat(this.restClient);
       if (!cardKit) throw new Error('Feishu CardKit API is unavailable');
-      await updateFeishuCardKitStreamingContent(cardKit, state.cardId, content, sequence);
+      await updateFeishuCardKitStreamingContent(cardKit, state.cardId, this.protectHostAddresses(content), sequence);
     },
     onStreamingUpdate: (state, sequence) => {
       if (sequence === 1 || sequence % 10 === 0) {
@@ -1689,7 +1703,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       // Create EventDispatcher and register event handlers.
       const dispatcher = new lark.EventDispatcher({}).register({
         'im.message.receive_v1': async (data) => {
-          await this.handleIncomingEvent(data as FeishuMessageEventData);
+          await this.handleIncomingEvent(data as FeishuMessageEventData, true);
         },
         'im.message.recalled_v1': async (data) => {
           await this.handleMessageRecalledEvent(data as FeishuMessageRecalledEventData);
@@ -1769,6 +1783,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     // Clean up active cards and both throttle/typewriter timers.
     this.streamingCards.clear();
+    this.turnActions.clear();
 
     // Clear state
     this.seenMessageIds.clear();
@@ -1974,12 +1989,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
    * Add a "Typing" emoji reaction to the user's message and create streaming card.
    * Called by bridge-manager via onMessageStart().
    */
-  onMessageStart(chatId: string): void {
-    const messageId = this.lastIncomingMessageId.get(chatId);
+  onMessageStart(chatId: string, turnContext?: StreamingCardTurnContext): void {
+    const messageId = turnContext?.sourceMessageId || this.lastIncomingMessageId.get(chatId);
 
     // Create streaming card (fire-and-forget — fallback to traditional if fails)
     if (messageId && this.isStreamingCardEnabled()) {
-      this.createStreamingCard(chatId, messageId).catch(() => {});
+      this.createStreamingCard(chatId, messageId, turnContext?.mobileAction).catch(() => {});
     }
 
     // Typing indicator (same as before)
@@ -2033,6 +2048,29 @@ export class FeishuAdapter extends BaseChannelAdapter {
       const value = event?.action?.value ?? {};
       const callbackData = value.callback_data;
       if (!callbackData) return FALLBACK_TOAST;
+      if (typeof callbackData === 'string' && (callbackData.startsWith(PROJECT_ACTION) || callbackData.startsWith(PANEL_ACTION))) {
+        const click = callbackData.startsWith(PANEL_ACTION) ? nativePanelClick(callbackData, event) : nativeProjectClick(callbackData, event);
+        if (!click || !this.isRunning() || !this.isAuthorized(click.address.userId!, click.address.chatId)) {
+          return { toast: { type: 'info', content: '无法核验原卡和操作者，未执行。' } };
+        }
+        this.enqueue(click);
+        return { toast: { type: 'info', content: '已收到，正在核对本次授权。' } };
+      }
+      if (typeof callbackData === 'string' && callbackData.startsWith('scheduled-check-in:')) {
+        return handleScheduledCheckIn(callbackData, event,
+          (user, chat) => this.isRunning() && this.isAuthorized(user, chat),
+          async (chat, user, signal) => (await this.fetchChatMemberNames(chat, signal, user)).has(user));
+      }
+      if (typeof callbackData === 'string' && callbackData.startsWith(TURN_ACTION_PREFIX)) {
+        // Only the authenticated Feishu callback envelope can identify the operator and card.
+        const chatId = event?.context?.open_chat_id;
+        const messageId = event?.context?.open_message_id;
+        const userId = event?.operator?.open_id;
+        if (!this.isRunning() || !chatId || !messageId || !userId || !this.isAuthorized(userId, chatId)) {
+          return { toast: { type: 'info', content: '无法核验原卡片和操作者，请在中控查看。' } };
+        }
+        return this.turnActions.handle(callbackData, { chatId, messageId, userId });
+      }
 
       // Extract chat/user context
       const chatId = event?.context?.open_chat_id || value.chatId || '';
@@ -2068,15 +2106,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
    * Create a new streaming card and send it as a message.
    * Returns true if card was created successfully.
    */
-  private createStreamingCard(chatId: string, replyToMessageId?: string): Promise<boolean> {
+  private createStreamingCard(chatId: string, replyToMessageId?: string, action?: StreamingCardTurnContext['mobileAction']): Promise<boolean> {
     if (!this.restClient) return Promise.resolve(false);
     return this.streamingCards.trackCreation(
       chatId,
-      () => this._doCreateStreamingCard(chatId, replyToMessageId),
+      () => this._doCreateStreamingCard(chatId, replyToMessageId, action),
     );
   }
 
-  private async _doCreateStreamingCard(chatId: string, replyToMessageId?: string): Promise<boolean> {
+  private async _doCreateStreamingCard(chatId: string, replyToMessageId?: string, action?: StreamingCardTurnContext['mobileAction']): Promise<boolean> {
     if (!this.restClient) return false;
 
     try {
@@ -2087,6 +2125,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       }
 
       // Step 1: Create card via the CardKit API exposed by the installed SDK.
+      const cancel = this.turnActions.issue(action?.kind === 'cancel' ? action : undefined, chatId, replyToMessageId);
       const cardBody = {
         schema: '2.0',
         config: {
@@ -2105,7 +2144,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
             text_align: 'left',
             text_size: 'normal',
             element_id: 'streaming_content',
-          }],
+          }, ...(cancel ? [cancel.element] : [])],
         },
       };
 
@@ -2142,6 +2181,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       }
 
       // Store card state
+      cancel?.bind(messageId);
       this.streamingCards.activate(chatId, {
         cardId,
         messageId,
@@ -2188,17 +2228,24 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return this.streamingCardLifecycle.finalize({
       chatId,
       status,
-      responseText,
+      responseText: this.protectHostAddresses(responseText),
+      sourceMessageId: turnContext?.sourceMessageId,
+      sourceText: turnContext?.sourceText,
+      pendingOutcome: turnContext?.pendingOutcome,
+      noticeOnly: turnContext?.noticeOnly,
+      startedAt: turnContext?.startedAt,
       summary,
       mentions,
       hooks: {
         closeStreaming: async (state, sequence) => {
+          this.turnActions.close(state.messageId);
           if (!this.restClient) throw new Error('Feishu REST client is unavailable');
           const cardKit = resolveFeishuCardKitCompat(this.restClient);
           if (!cardKit) throw new Error('Feishu CardKit API is unavailable');
           await setFeishuCardKitStreamingMode(cardKit, state.cardId, false, sequence);
         },
         resolveFinalResponse: async (state, visibleFinalText, originalText) => {
+          if (turnContext?.noticeOnly) return originalText;
           let finalResponseText = originalText;
           const stickerHint = extractFeishuStickerHint(visibleFinalText);
           if (stickerHint) {
@@ -2237,7 +2284,17 @@ export class FeishuAdapter extends BaseChannelAdapter {
           if (!this.restClient) throw new Error('Feishu REST client is unavailable');
           const cardKit = resolveFeishuCardKitCompat(this.restClient);
           if (!cardKit) throw new Error('Feishu CardKit API is unavailable');
-          await updateFeishuCardKitCard(cardKit, state.cardId, finalCardJson, sequence);
+          const action = turnContext?.mobileAction;
+          const retry = status === 'error' && action?.kind === 'redeliver' && state.sourceMessageId === turnContext?.sourceMessageId
+            ? this.turnActions.issue(action, chatId, state.sourceMessageId) : undefined;
+          let card = this.protectHostAddresses(finalCardJson);
+          if (retry) {
+            const parsed = JSON.parse(card);
+            parsed.body.elements.push(retry.element);
+            card = JSON.stringify(parsed);
+          }
+          await updateFeishuCardKitCard(cardKit, state.cardId, card, sequence);
+          retry?.bind(state.messageId);
         },
         // 流式卡片不会走普通 delivery，必须保留卡片消息到任务结果的耐久引用。
         persistContinuation: (state, finalStatus, finalText) => {
@@ -2319,15 +2376,17 @@ export class FeishuAdapter extends BaseChannelAdapter {
    */
   onStreamText(chatId: string, fullText: string): void {
     if (!this.isStreamingCardEnabled()) return;
+    // Filter before the typewriter slices the line, so it cannot show address prefixes.
+    const safeText = this.protectHostAddresses(fullText);
     if (!this.streamingCards.has(chatId)) {
       // Card should have been created by onMessageStart, but create lazily if not
       const messageId = this.lastIncomingMessageId.get(chatId);
       this.createStreamingCard(chatId, messageId).then((ok) => {
-        if (ok) this.updateCardContent(chatId, fullText);
+        if (ok) this.updateCardContent(chatId, safeText);
       }).catch(() => {});
       return;
     }
-    this.updateCardContent(chatId, fullText);
+    this.updateCardContent(chatId, safeText);
   }
 
   onToolEvent(chatId: string, tools: ToolCallInfo[]): void {
@@ -2350,12 +2409,34 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   // ── Send ────────────────────────────────────────────────────
 
+  private protectHostAddresses(text: string): string {
+    const addresses = Object.values(os.networkInterfaces()).flatMap((entries) =>
+      (entries ?? []).filter((entry) => !entry.internal).map((entry) => entry.address),
+    );
+    return redactFeishuHostAddresses(text, addresses);
+  }
+
   async send(message: OutboundMessage): Promise<SendResult> {
     if (!this.restClient) {
       return { ok: false, error: 'Feishu client not initialized' };
     }
 
-    let text = message.text;
+    let text = this.protectHostAddresses(message.text);
+    const retry = message.feishuRedeliveryAction;
+    if (retry?.kind === 'redeliver' && retry.userId === message.address.userId) {
+      const offer = this.turnActions.issue(retry, message.address.chatId, message.replyToMessageId);
+      if (offer) {
+        const card = JSON.parse(buildCardContent(text, [], { run: message.feishuRun }));
+        card.body.elements.push(offer.element);
+        const receipt = await this.sendRawInteractiveCard(message.address.chatId, this.protectHostAddresses(JSON.stringify(card)),
+          text, message.replyToMessageId, true);
+        if (receipt.ok && receipt.messageId) {
+          offer.bind(receipt.messageId);
+          return receipt;
+        }
+        return this.sendAsPlainText(message.address.chatId, text, message.replyToMessageId);
+      }
+    }
     const stickerHint = (
       !message.feishuCardJson
       && (!message.inlineButtons || message.inlineButtons.length === 0)
@@ -2412,11 +2493,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
 
     if (message.feishuCardJson) {
+      if (this.protectHostAddresses(message.feishuCardJson) !== message.feishuCardJson) {
+        return { ok: false, error: '飞书卡片含宿主网络地址，未发送。' };
+      }
       const result = await this.sendRawInteractiveCard(
         message.address.chatId,
         message.feishuCardJson,
         text,
         message.replyToMessageId,
+        message.feishuRequireInteractive,
       );
       if (result.ok) {
         console.log('[feishu-adapter] Interactive card send ok:', JSON.stringify({ chatId: message.address.chatId, messageId: result.messageId }));
@@ -2427,7 +2512,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
 
     if (message.parseMode === 'Markdown' || message.parseMode === 'HTML') {
-      const result = await this.sendAsCard(message.address.chatId, text, message.replyToMessageId, message.mentions);
+      const result = await this.sendAsCard(message.address.chatId, text, message.replyToMessageId, message.mentions,
+        'chat_id', text, { run: message.feishuRun });
       if (result.ok) {
         console.log('[feishu-adapter] Markdown send ok:', JSON.stringify({ chatId: message.address.chatId, messageId: result.messageId }));
       } else {
@@ -2569,6 +2655,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     cardJson: string,
     fallbackText: string,
     replyToMessageId?: string,
+    requireInteractive = false,
   ): Promise<SendResult> {
     try {
       const res = replyToMessageId
@@ -2588,11 +2675,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
       if (res?.data?.message_id) {
         return { ok: true, messageId: res.data.message_id, cardId: (res.data as { card_id?: string }).card_id };
       }
-      console.warn('[feishu-adapter] Raw interactive card send failed:', res?.msg, res?.code);
+      console.warn('[feishu-adapter] Raw interactive card send failed:', res?.code);
     } catch (err) {
-      console.warn('[feishu-adapter] Raw interactive card error, falling back to text:', err instanceof Error ? err.message : err);
+      console.warn('[feishu-adapter] Raw interactive card error:', err instanceof Error ? err.name : 'unknown_error');
     }
 
+    if (requireInteractive) return { ok: false, error: 'interactive_delivery_unconfirmed' };
     return this.sendAsPlainText(chatId, fallbackText, replyToMessageId);
   }
 
@@ -2609,7 +2697,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     plainText = text,
     presentation: FeishuCardPresentationOptions = {},
   ): Promise<SendResult> {
-    const cardContent = buildCardContent(text, mentions, presentation);
+    const cardContent = this.protectHostAddresses(buildCardContent(this.protectHostAddresses(text), mentions, presentation));
 
     try {
       const res = replyToMessageId
@@ -2654,7 +2742,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     receiveIdType: 'chat_id' | 'open_id' | 'user_id' | 'union_id' = 'chat_id',
     plainText = text,
   ): Promise<SendResult> {
-    const postContent = buildPostContent(text, mentions);
+    const postContent = this.protectHostAddresses(buildPostContent(text, mentions));
 
     try {
       const res = replyToMessageId
@@ -2690,7 +2778,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         text: plainText,
         mentions,
       };
-      const content = this.buildFeishuTextPayload(plainText, fallbackMessage);
+      const content = this.protectHostAddresses(this.buildFeishuTextPayload(plainText, fallbackMessage));
       const res = replyToMessageId
         ? await this.restClient!.im.message.reply({
           path: { message_id: replyToMessageId },
@@ -2918,14 +3006,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
   // ── Incoming event handler ──────────────────────────────────
 
-  private async handleIncomingEvent(data: FeishuMessageEventData): Promise<void> {
+  private async handleIncomingEvent(data: FeishuMessageEventData, liveEvent = false): Promise<void> {
     console.log('[feishu-adapter] inbound event:', data.message?.message_id || '(unknown)', data.message?.chat_id || '(unknown)');
     updateFeishuWsAudit({
       lastEventType: 'im.message.receive_v1',
       lastEventAt: new Date().toISOString(),
     });
     try {
-      await this.processIncomingEvent(data);
+      await this.processIncomingEvent(data, liveEvent);
     } catch (err) {
       updateFeishuWsAudit({
         state: 'error',
@@ -2938,7 +3026,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
   }
 
-  private async processIncomingEvent(data: FeishuMessageEventData): Promise<void> {
+  private async processIncomingEvent(data: FeishuMessageEventData, liveEvent = false): Promise<void> {
     const msg = data.message;
     const sender = data.sender;
 
@@ -3082,6 +3170,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     let text = '';
     const attachments: FileAttachment[] = [];
     let stickerInfo: ParsedFeishuStickerContent | null = null;
+    let inboundAudio: { protocol: 'cti-feishu-inbound-audio/v1'; messageId: string; fileKey: string; attachmentId: string; messageType: 'audio' } | undefined;
     let interactiveInfo: ParsedFeishuInteractiveContent | null = null;
     let interactiveDownloadedAttachmentCount = 0;
     let interactiveResourceDownloadFailures: FeishuResourceDownloadFailure[] = [];
@@ -3137,6 +3226,10 @@ export class FeishuAdapter extends BaseChannelAdapter {
         const attachment = await this.downloadResource(msg.message_id, fileKey, resourceType);
         if (attachment) {
           attachments.push(attachment);
+          if (messageType === 'audio' && attachment.type.startsWith('audio/')) {
+            inboundAudio = { protocol: 'cti-feishu-inbound-audio/v1', messageId: msg.message_id,
+              fileKey, attachmentId: attachment.id, messageType: 'audio' };
+          }
         } else {
           text = `[${messageType} download failed]`;
           try {
@@ -3285,6 +3378,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
       } : {}),
       ...(stickerInfo ? { sticker: stickerInfo } : {}),
       ...(stickerInfo ? { messageKind: stickerInfo.messageKind } : {}),
+      ...(messageType === 'audio' ? { messageKind: 'feishu_audio' } : {}),
+      ...(inboundAudio ? { feishuInboundAudio: inboundAudio } : {}),
       ...(interactiveInfo ? {
         feishuInteractiveCard: {
           visibleText: interactiveInfo.text,
@@ -3426,7 +3521,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       }
     };
 
-    if (!text.trim() && attachments.length === 0) return;
+    if (!text.trim() && attachments.length === 0 && messageType !== 'audio') return;
 
     // [P1] Check for /perm text command (permission approval fallback)
     const trimmedText = text.trim();
@@ -3454,8 +3549,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
       messageId: msg.message_id,
       address,
       text: text.trim(),
-      messageKind: stickerInfo?.messageKind,
+      messageKind: messageType === 'audio' ? 'feishu_audio' : stickerInfo?.messageKind,
       timestamp,
+      ...(liveEvent && sender.sender_type === 'user' && sender.sender_id?.open_id === userId
+        && /^[0-9]{13}$/u.test(msg.create_time) ? { feishuLiveTurnUser: true } : {}),
+      ...(liveEvent && messageType === 'text' && msg.chat_type === 'p2p' && sender.sender_type === 'user'
+        && !!sender.sender_id?.open_id && /^[0-9]{13}$/u.test(msg.create_time) ? { feishuLivePrivateUserText: true } : {}),
       raw: rawMetadata,
       // Keep the shared array reference so deferred evidence can append a
       // verified image/file before BridgeManager starts the provider.
@@ -3465,7 +3564,11 @@ export class FeishuAdapter extends BaseChannelAdapter {
 
     // Audit log
     try {
-      const summary = attachments.length > 0
+      const summary = shouldHandleFeishuOAuthCallback('feishu', text) ? '飞书授权回调'
+        : ownerPanelCommand(text) ? '当前私聊中控操作'
+        : projectCommand(text.trim()) ? '当前项目权限请求'
+        : parseMcpCredentialMaintenanceCommand(text) !== undefined ? MCP_CREDENTIAL_MAINTENANCE_AUDIT_SUMMARY
+        : isWorkspaceChangeCommandText(text) ? '工作区变更审批命令' : attachments.length > 0
         ? `[${attachments.length} attachment(s)] ${text.slice(0, 150)}`
         : text.slice(0, 200);
       getBridgeContext().store.insertAuditLog({
@@ -4556,7 +4659,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
     message?: OutboundMessage,
   ): Promise<SendResult> {
     try {
-      const content = this.buildFeishuTextPayload(text, message);
+      const content = this.protectHostAddresses(this.buildFeishuTextPayload(text, message));
       const res = replyToMessageId
         ? await this.restClient!.im.message.reply({
             path: { message_id: replyToMessageId },
@@ -4831,13 +4934,14 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return candidates;
   }
 
-  private async fetchChatMemberNames(chatId: string): Promise<Map<string, string>> {
+  private async fetchChatMemberNames(chatId: string, signal?: AbortSignal, verifyOpenId?: string): Promise<Map<string, string>> {
     const { appId, appSecret, baseUrl } = this.getAuthContext();
     const tenantAccessToken = await this.fetchTenantAccessToken(appId, appSecret, baseUrl);
     const names = new Map<string, string>();
     let pageToken = '';
 
     while (true) {
+      signal?.throwIfAborted();
       const url = new URL(`/open-apis/im/v1/chats/${chatId}/members`, baseUrl);
       url.searchParams.set('member_id_type', 'open_id');
       url.searchParams.set('page_size', '50');
@@ -4850,7 +4954,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         headers: {
           Authorization: `Bearer ${tenantAccessToken}`,
         },
-        signal: AbortSignal.timeout(10_000),
+        signal: signal ?? AbortSignal.timeout(10_000),
       });
 
       const payload = await response.json() as {
@@ -4868,6 +4972,13 @@ export class FeishuAdapter extends BaseChannelAdapter {
       }
 
       for (const item of payload.data?.items ?? []) {
+        if (verifyOpenId) {
+          // A display name isn't required to match the official roster's exact open_id.
+          if (item.member_id === verifyOpenId && (!item.member_id_type || item.member_id_type === 'open_id')) {
+            return new Map([[verifyOpenId, '']]);
+          }
+          continue;
+        }
         const candidate = buildFeishuMentionCandidateFromMember(item, true);
         if (candidate) {
           names.set(candidate.userId, candidate.name);
@@ -5433,12 +5544,12 @@ export class FeishuAdapter extends BaseChannelAdapter {
     return { appId, appSecret, baseUrl };
   }
 
-  private async fetchTenantAccessToken(appId: string, appSecret: string, baseUrl: string): Promise<string> {
+  private async fetchTenantAccessToken(appId: string, appSecret: string, baseUrl: string, signal?: AbortSignal): Promise<string> {
     const tokenRes = await fetch(`${baseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-      signal: AbortSignal.timeout(10_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
     });
     const tokenData = await tokenRes.json() as {
       code?: number;
@@ -5446,11 +5557,39 @@ export class FeishuAdapter extends BaseChannelAdapter {
       tenant_access_token?: string;
     };
 
-    if (!tokenRes.ok || !tokenData.tenant_access_token) {
+    if (!tokenRes.ok || (tokenData.code !== undefined && tokenData.code !== 0) || !tokenData.tenant_access_token) {
       throw new Error(`Failed to get tenant access token: ${tokenData.msg || tokenRes.statusText}`);
     }
 
     return tokenData.tenant_access_token;
+  }
+
+  /** Low-level Docx transport only; callers must authorize deletion before invoking it. */
+  async deleteDocument(documentId: string, signal?: AbortSignal): Promise<{ ok: boolean; error?: string }> {
+    if (!/^[A-Za-z0-9_-]{1,256}$/u.test(documentId)) return { ok: false, error: '无效的飞书文档 ID' };
+    if (signal?.aborted) return { ok: false, error: '飞书文档删除已取消' };
+    let dispatched = false;
+    try {
+      const { appId, appSecret, baseUrl } = this.getAuthContext();
+      const token = await this.fetchTenantAccessToken(appId, appSecret, baseUrl, signal);
+      if (signal?.aborted) return { ok: false, error: '飞书文档删除已取消' };
+      dispatched = true;
+      const response = await fetch(`${baseUrl}/open-apis/drive/v1/files/${encodeURIComponent(documentId)}?type=docx`, {
+        method: 'DELETE', headers: { Authorization: `Bearer ${token}` }, redirect: 'error',
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+      });
+      const result: unknown = await response.json();
+      const code = result && typeof result === 'object' && 'code' in result ? result.code : undefined;
+      if (!response.ok || code !== 0) {
+        return { ok: false, error: `飞书文档删除失败（HTTP ${response.status}，code=${typeof code === 'number' ? code : 'invalid'}）` };
+      }
+      return { ok: true };
+    } catch {
+      // A cancelled or failed platform request may already have taken effect. Never retry here.
+      return { ok: false, error: dispatched
+        ? '飞书文档删除结果未确认，请核验平台状态后再操作'
+        : '飞书文档删除未发起：认证或配置不可用，或请求已取消' };
+    }
   }
 
   async createDocumentFromMarkdown(
@@ -6249,6 +6388,31 @@ export class FeishuAdapter extends BaseChannelAdapter {
     }
   }
 
+  async sendLocalAudio(chatId: string, filePath: string, replyToMessageId?: string,
+    options?: { expectedSha256?: string }): Promise<SendResult> {
+    if (!this.restClient) return { ok: false, error: 'Feishu client not initialized' };
+    try {
+      const file = readVerifiedOpusSnapshot(filePath, MAX_FILE_SIZE, options?.expectedSha256);
+      const upload = await this.restClient.im.file.create({
+        data: { file_type: 'opus', file_name: 'reply.opus', file },
+      });
+      if (!upload?.file_key) return { ok: false, error: 'Feishu audio upload did not return file_key' };
+      const data = { msg_type: 'audio', content: JSON.stringify({ file_key: upload.file_key }) };
+      const result = replyToMessageId
+        ? await this.restClient.im.message.reply({ path: { message_id: replyToMessageId }, data })
+        : await this.restClient.im.message.create({
+          params: { receive_id_type: 'chat_id' }, data: { ...data, receive_id: chatId },
+        });
+      return result?.data?.message_id
+        ? { ok: true, messageId: result.data.message_id }
+        : { ok: false, error: 'Feishu audio send failed' };
+    } catch (error) {
+      // Do not include SDK responses, credentials or source paths in delivery errors.
+      const message = error instanceof Error ? error.message : '';
+      return { ok: false, error: message.startsWith('audio') ? message : 'Feishu audio delivery failed' };
+    }
+  }
+
   async sendLocalFile(chatId: string, filePath: string, replyToMessageId?: string): Promise<SendResult> {
     if (!this.restClient) {
       return { ok: false, error: 'Feishu client not initialized' };
@@ -6758,6 +6922,20 @@ export class FeishuAdapter extends BaseChannelAdapter {
         return null;
       }
 
+      const content = classifyFeishuResourceContent(resourceType,
+        readFeishuSdkResourceHeader(res.headers, 'content-type'),
+        readFeishuSdkResourceHeader(res.headers, 'content-disposition'));
+      if (content.json && !content.jsonAttachment) {
+        res.getReadableStream().destroy();
+        this.appendResourceDownloadFailures(failureCollector, [{
+          resourceType,
+          key: fileKey,
+          endpoint: 'message_resource_sdk',
+          error: 'JSON resource response is not marked as a file attachment',
+        }]);
+        return null;
+      }
+
       // SDK returns { writeFile, getReadableStream, headers }
       // Try stream approach first, fall back to writeFile + read if stream fails
       let buffer: Buffer;
@@ -6821,7 +6999,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
       }
 
       console.log(`[feishu-adapter] Resource downloaded: ${buffer.length} bytes, key=${fileKey}`);
-      return this.buildDownloadedResourceAttachment(fileKey, resourceType, buffer);
+      return this.buildDownloadedResourceAttachment(fileKey, resourceType, buffer, content.text);
     } catch (err) {
       const sdkFailure = this.summarizeFeishuResourceError(err, 'message_resource_sdk', resourceType, fileKey);
       sdkFailures.push(sdkFailure);
@@ -6905,10 +7083,15 @@ export class FeishuAdapter extends BaseChannelAdapter {
         headers: { Authorization: `Bearer ${tenantAccessToken}` },
         signal: AbortSignal.timeout(15_000),
       });
-      const contentType = response.headers.get('content-type') || '';
-      const looksJson = contentType.toLowerCase().includes('application/json');
-      if (!response.ok || looksJson) {
-        const text = await response.text().catch(() => '');
+      const content = classifyFeishuResourceContent(resourceType, response.headers.get('content-type') ?? undefined,
+        response.headers.get('content-disposition') ?? undefined);
+      if (content.jsonAttachment && (response.status !== 200 || response.redirected || endpoint !== 'message_resource_http')) {
+        await response.body?.cancel().catch(() => {});
+        return { attachment: null, failure: { resourceType, key: fileKey, endpoint, status: response.status,
+          error: 'JSON file attachment requires a complete message resource response' } };
+      }
+      if (!response.ok || (content.json && !content.jsonAttachment)) {
+        const text = (await readBoundedFeishuResponseBody(response, 64 * 1024)).toString('utf8');
         const body = this.tryParseJsonRecord(text);
         const code = body ? this.readErrorCode(body) : undefined;
         const msg = body ? this.readErrorMessage(body) : undefined;
@@ -6926,20 +7109,7 @@ export class FeishuAdapter extends BaseChannelAdapter {
         };
       }
 
-      const arrayBuffer = await response.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      if (buffer.length > MAX_FILE_SIZE) {
-        return {
-          attachment: null,
-          failure: {
-            resourceType,
-            key: fileKey,
-            endpoint,
-            status: response.status,
-            error: `resource too large > ${MAX_FILE_SIZE} bytes`,
-          },
-        };
-      }
+      const buffer = await readBoundedFeishuResponseBody(response, MAX_FILE_SIZE);
       if (buffer.length === 0) {
         return {
           attachment: null,
@@ -6953,9 +7123,8 @@ export class FeishuAdapter extends BaseChannelAdapter {
         };
       }
 
-      const mimeType = contentType.split(';')[0]?.trim() || undefined;
       return {
-        attachment: this.buildDownloadedResourceAttachment(fileKey, resourceType, buffer, mimeType),
+        attachment: this.buildDownloadedResourceAttachment(fileKey, resourceType, buffer, content.mediaType || undefined),
       };
     } catch (err) {
       return {
@@ -6974,7 +7143,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
     // 飞书有时通过 type=file 返回真实图片，Content-Type 仅为
     // application/octet-stream；文件头是跨 transport 的最终媒体事实。
     const sniffed = sniffImageMimeType(buffer);
-    const mimeType = sniffed?.mimeType || mimeTypeOverride || MIME_BY_TYPE[resourceType] || 'application/octet-stream';
+    const mimeType = sniffed?.mimeType || sniffAudioMimeType(buffer)
+      || (resourceType === 'file' && hasPdfFileMarkers(buffer) ? PDF_MEDIA_TYPE : undefined)
+      || mimeTypeOverride || MIME_BY_TYPE[resourceType] || 'application/octet-stream';
     const ext = this.extensionForFeishuResource(resourceType, mimeType);
     return {
       id: crypto.randomUUID(),
@@ -6993,6 +7164,9 @@ export class FeishuAdapter extends BaseChannelAdapter {
     if (normalized.includes('gif')) return 'gif';
     if (normalized.includes('ogg')) return 'ogg';
     if (normalized.includes('mp4')) return 'mp4';
+    if (normalized === PDF_MEDIA_TYPE) return 'pdf';
+    const textExtension = resourceType === 'file' ? textResourceExtension(normalized) : undefined;
+    if (textExtension) return textExtension;
     if (resourceType === 'image') return 'png';
     if (resourceType === 'audio') return 'ogg';
     if (resourceType === 'video') return 'mp4';

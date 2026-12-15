@@ -10,6 +10,23 @@ export interface ResolvedProviderWorkspace {
   source: 'workspace_plan' | 'legacy_params';
 }
 
+/** A registered turn cannot inherit a broader global sandbox setting. */
+export function resolveWorkspaceSandboxMode(
+  params: Pick<StreamChatParams, 'workspacePlan'>,
+  configured: 'read-only' | 'workspace-write' | 'danger-full-access',
+): 'read-only' | 'workspace-write' | 'danger-full-access' {
+  const plan = params.workspacePlan;
+  if (!plan) return configured;
+  const mounts = [plan.primaryWorkspace, ...plan.temporaryMounts];
+  if (mounts.some((mount) => mount.accessMode !== 'read_only' && mount.accessMode !== 'read_write')) {
+    throw new Error('invalid_workspace_access_mode');
+  }
+  // The native sandbox cannot express mixed per-root access here. Preserve the
+  // narrowest grant for the entire process instead of making a read-only root writable.
+  return configured === 'read-only' || mounts.some((mount) => mount.accessMode === 'read_only')
+    ? 'read-only' : 'workspace-write';
+}
+
 function existingDirectory(value: string | undefined): string | undefined {
   if (!value?.trim()) return undefined;
   const resolved = path.resolve(value.trim());

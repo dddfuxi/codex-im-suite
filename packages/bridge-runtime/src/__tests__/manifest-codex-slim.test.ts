@@ -78,6 +78,7 @@ describe('manifest Codex slim params', () => {
 
     assert.equal(result.plan?.request.tool, 'mcp_call');
     assert.equal(result.params.forceFreshThread, true);
+    assert.equal(result.params.interactionMode, 'response_only');
     assert.equal(result.params.sdkSessionId, undefined);
     assert.deepEqual(result.params.conversationHistory, []);
     assert.equal(result.params.executionRequirement?.kind, 'tool_required');
@@ -87,7 +88,15 @@ describe('manifest Codex slim params', () => {
     assert.match(result.params.systemPrompt || '', /manage_camera/);
     assert.match(result.params.systemPrompt || '', /Return only a JSON tool_request object/);
     assert.match(result.params.systemPrompt || '', /Do not read skill files/);
+    assert.doesNotMatch(result.params.systemPrompt || '', /defaultWorkDir=|unityProjectPath=|allowedWorkspaceRoots=/);
     assert.ok(result.compressedHistoryChars > 0);
+  });
+
+  it('leaves real attachments on the normal provider path rather than dropping them for a manifest shortcut', () => {
+    const params = { sessionId: 'attachment-task', prompt: 'fixture-report', files: [{ id: 'input', name: 'input.png', type: 'image/png', data: 'AAAA', size: 3 }] };
+    const result = buildManifestCodexSlimParams(params, { mcpToolCallDefinitions: [{ id: 'fixture', match: { keywords: ['fixture-report'] }, manifestHint: 'fixture', tool: 'repair' }] });
+    assert.equal(result.plan, null);
+    assert.equal(result.params, params);
   });
 
   it('leaves normal chat params unchanged when no manifest matches', () => {

@@ -174,6 +174,8 @@ export async function deliver(
   opts?: {
     sessionId?: string;
     dedupKey?: string;
+    /** Fixed public audit label for trusted control replies containing private details. */
+    auditSummary?: string;
   },
 ): Promise<SendResult> {
   const { store, stickerSemantics } = getBridgeContext();
@@ -288,7 +290,7 @@ export async function deliver(
       chatId: message.address.chatId,
       direction: 'outbound',
       messageId: lastMessageId || '',
-      summary: message.text.slice(0, 200),
+      summary: (opts?.auditSummary ?? message.text).slice(0, 200),
     });
   } catch { /* best effort */ }
 
@@ -308,6 +310,9 @@ async function sendWithRetry(
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     const result = await adapter.send(message);
     if (result.ok) return result;
+    // An authorization card may have reached the user despite a lost receipt.
+    // Only the trusted challenge owner may choose an alternate presentation.
+    if (message.feishuRequireInteractive) return result;
 
     lastError = result.error;
     const category = classifyError(result);

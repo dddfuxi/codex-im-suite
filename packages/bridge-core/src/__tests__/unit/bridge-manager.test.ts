@@ -13,20 +13,30 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { initBridgeContext } from '../../lib/bridge/context';
+import { formatWorkspaceChangePreviewCommand, formatWorkspaceChangeQueryCommand } from '@codex-im-suite/contracts/control-api';
+import { getBridgeContext, initBridgeContext } from '../../lib/bridge/context';
 import { buildFeishuCapabilityReport } from '../../lib/bridge/feishu-capabilities';
+import { buildFinalCardJson } from '../../lib/bridge/markdown/feishu';
 import type {
   BridgeStore,
   ExtensionActionActor,
   ExtensionCatalogHost,
   FeishuCloudDocumentHost,
+  FeishuDesktopDispatchHost,
+  FeishuDesktopProgress,
+  FeishuDesktopSnapshot,
   FeishuOAuthManualHost,
+  FeishuDocumentMemoryHost,
+  FeishuDocumentMemoryEntry,
   LifecycleHooks,
   StreamChatParams,
+  TurnDeliveryLifecycle,
+  PreparedReplyDelivery,
   UpsertChannelBindingInput,
 } from '../../lib/bridge/host';
 import type { BaseChannelAdapter } from '../../lib/bridge/channel-adapter';
 import type { ChannelBinding, InboundMessage, OutboundMessage, SendResult } from '../../lib/bridge/types';
+import { buildFeishuDocumentMemoryEntry, buildFeishuDocumentGuideMarkdown } from '../../lib/bridge/feishu-document-memory';
 
 // ── Test the session lock mechanism directly ────────────────
 // We test the processWithSessionLock pattern by extracting its logic.
@@ -237,6 +247,298 @@ describe('bridge-manager adapter polling', () => {
 
 // ── Lifecycle tests ─────────────────────────────────────────
 
+describe('bridge-manager Feishu desktop dispatch', () => {
+  function fixture(observer?: FeishuDesktopDispatchHost['observe']) {
+    const seen: Parameters<FeishuDesktopDispatchHost['observe']>[0][] = [];
+    const views: FeishuDesktopProgress[] = [];
+    const sent: OutboundMessage[] = [];
+    const calls = { provider: 0, inspection: 0 };
+    const claimed = new Set<string>();
+    const settings: Record<string, string> = {
+      bridge_feishu_enabled: 'true', bridge_feishu_owner_users: 'ou_owner', bridge_allowed_workspace_roots: process.cwd(),
+      bridge_runtime_fingerprint: 'current', bridge_tooling_fingerprint: 'current',
+    };
+    const base = createStatefulStore(settings);
+    const store: BridgeStore = {
+      ...base,
+      getSetting: key => settings[key] ?? base.getSetting(key),
+      getChannelBinding(channel, chat) {
+        const binding = base.getChannelBinding(channel, chat);
+        return binding ? { ...binding, updatedAt: new Date().toISOString() } : null;
+      },
+      checkDedup: key => claimed.has(key),
+      insertDedup: key => { claimed.add(key); },
+    };
+    const session = store.createSession('linked', '', undefined, process.cwd());
+    const address = { channelType: 'feishu' as const, chatId: 'oc_owner', userId: 'ou_owner', chatType: 'p2p' };
+    const binding = store.upsertChannelBinding({
+      ...address, codepilotSessionId: session.id, workingDirectory: process.cwd(), model: '',
+      bridgeFingerprint: 'current', toolingFingerprint: 'current',
+    });
+    const raw = { feishuSender: { openId: 'ou_owner', senderType: 'user', chatType: 'p2p' },
+      feishuReplyTo: { messageId: 'om_invitation' }, feishuConversationContext: { prompt: 'private history' } };
+    const msg: InboundMessage = { messageId: 'om_first', timestamp: Date.now(), feishuLivePrivateUserText: true,
+      address, raw, text: '请把红、黄、蓝三种颜色按字数排序' };
+    const unexpectedSchedule = async (): Promise<never> => { throw new Error('no scheduled task request allowed'); };
+    initBridgeContext({
+      store, permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      llm: { streamChat: () => { calls.provider++; return createTextStream('这是原任务的回复。'); } },
+      feishuDesktopDispatch: { observe(input, progress) {
+        seen.push(input);
+        if (progress) views.push(progress);
+        return observer ? observer(input, progress) : Promise.resolve();
+      } },
+      scheduledTasks: {
+        create: unexpectedSchedule, list: unexpectedSchedule, get: unexpectedSchedule,
+        pause: unexpectedSchedule, resume: unexpectedSchedule, runNow: unexpectedSchedule,
+        cancelRun: unexpectedSchedule, delete: unexpectedSchedule, history: unexpectedSchedule,
+        retryDelivery: unexpectedSchedule,
+        inspectComputer: async () => {
+          calls.inspection++;
+          return { text: '原巡检结果', status: 'executed' };
+        },
+      },
+    });
+    const adapter = createRunningAdapter('feishu', async out => { sent.push(out); return { ok: true }; });
+    return { store, session, binding, msg, raw, adapter, seen, sent, calls, settings, views };
+  }
+
+  it('observes each claimed private task, tutorial and fixed inspection once without a second execution', async () => {
+    const { adapter, msg, seen, sent, calls, session, views } = fixture();
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    for (const [index, text] of [msg.text, '怎么创建一个文本文件？只解释步骤。', '/inspect', '只读电脑巡检'].entries()) {
+      const event = { ...msg, text, messageId: 'om_dispatch_' + index };
+      await _testOnly.handleMessage(adapter, event);
+      await _testOnly.handleMessage(adapter, event);
+      assert.deepEqual(seen[index], {
+        userId: 'ou_owner', chatId: 'oc_owner', sessionId: session.id, messageId: event.messageId,
+        ...(index < 2 ? { replyToMessageId: 'om_invitation' } : {}), receivedAt: msg.timestamp,
+        text: text === '/inspect' ? '只读电脑巡检' : text, workingDirectory: process.cwd(),
+      });
+    }
+    assert.equal(seen.length, 4);
+    assert.deepEqual(views.map(view => view.current().outcome), ['answered', 'answered', 'executed', 'executed']);
+    assert.ok(views.every(view => view.current().stage === 'ended' && view.current().delivery === 'confirmed'));
+    assert.deepEqual(calls, { provider: 2, inspection: 2 });
+    assert.equal(sent.length, 4);
+  });
+
+  it('projects only paired tool categories without a card; delivery failure does not erase execution', async () => {
+    const changes: FeishuDesktopSnapshot[] = [];
+    const f = fixture(async (_input, view) => {
+      changes.push(view!.current());
+      view!.subscribe(value => { changes.push(value); });
+      view!.subscribe(value => { value.succeeded = 777; throw new Error('listener'); });
+    });
+    getBridgeContext().llm.streamChat = () => createEventStream([
+      { type: 'tool_use', data: JSON.stringify({ id: 'private-id', name: 'mcp__secret__private', input: { path: 'private-path' } }) },
+      { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'private-id', content: { ok: true } }) },
+      { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'private-id', content: { ok: true } }) },
+      { type: 'text', data: 'private-output' }, { type: 'result', data: '{}' },
+    ]);
+    f.adapter.send = async () => ({ ok: false, error: 'private-transport' });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(f.adapter, f.msg);
+    assert.deepEqual(changes.map(c => c.stage), ['received', 'checking', 'thinking', 'tools', 'tools', 'delivering', 'ended']);
+    assert.equal(changes[3].active, 1);
+    const final = f.views[0].current();
+    assert.deepEqual([final.tool, final.active, final.succeeded, final.failed, final.outcome, final.delivery],
+      ['mcp', 0, 1, 0, 'executed', 'unconfirmed']);
+    assert.doesNotMatch(JSON.stringify(changes), /private|secret|"succeeded":777|"ou_|"oc_|"om_/u);
+  });
+
+  it('rechecks the current Owner, workspace, binding and adapter, without expiring a running turn by message age', async () => {
+    const f = fixture();
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(f.adapter, f.msg);
+    const view = f.views[0];
+    f.msg.timestamp = 1;
+    assert.equal(view.isCurrent(), true);
+    f.settings.bridge_feishu_enabled = 'false';
+    assert.equal(view.isCurrent(), false);
+    f.settings.bridge_feishu_enabled = 'true';
+    f.settings.bridge_feishu_owner_users = 'ou_other';
+    assert.equal(view.isCurrent(), false);
+    f.settings.bridge_feishu_owner_users = 'ou_owner';
+    f.settings.bridge_allowed_workspace_roots = os.tmpdir();
+    assert.equal(view.isCurrent(), false);
+    f.settings.bridge_allowed_workspace_roots = process.cwd();
+    assert.equal(view.isCurrent(), true);
+    f.store.updateChannelBinding(f.binding.id, { active: false });
+    assert.equal(view.isCurrent(), false);
+  });
+
+  it('uses a fixed access label without waking the linked thread and preserves the exact access outcome', async () => {
+    const f = fixture();
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    for (const status of ['writable', 'read_only', 'unavailable'] as const) {
+      getBridgeContext().ownerDevelopment = {
+        inspect: () => ({ status, projectId: 'hidden-project', fingerprint: 'hidden' }),
+        classifyPull: async () => { throw new Error('unexpected'); }, pull: async () => { throw new Error('unexpected'); },
+      };
+      await _testOnly.handleMessage(f.adapter, { ...f.msg, messageId: 'om_' + status, text: '/access' });
+    }
+    assert.deepEqual(f.views.map(v => v.current().outcome), ['writable', 'readonly', 'incomplete']);
+    assert.ok(f.seen.every(row => row.text === '查看当前项目权限' && !row.replyToMessageId));
+    assert.equal(f.calls.provider, 0);
+  });
+
+  it('keeps failed execution separate from a confirmed failure notice', async () => {
+    const f = fixture();
+    getBridgeContext().llm.streamChat = params => {
+      params.onProviderTerminalFailure?.({ kind: 'codex_sdk', reason: 'startup_failed' });
+      return createEventStream([{ type: 'error', data: 'private-error' }]);
+    };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(f.adapter, f.msg);
+    const final = f.views[0].current();
+    assert.deepEqual([final.stage, final.outcome, final.delivery], ['ended', 'failed', 'confirmed']);
+  });
+
+  it('reports a confirmed cloud authorization notice without completing the task or projecting the challenge', async () => {
+    const f = fixture();
+    getBridgeContext().feishuCloudDocuments = { resolveFeishuCloudLinks: async () => ({
+      status: 'auth_required', linkCount: 1, authorizationRequestId: 'private-id', loginUrl: 'https://example.com/private',
+      userMessage: 'private-notice', feishuCardJson: '{"config":{"wide_screen_mode":true}}',
+    }) };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(f.adapter, { ...f.msg, text: '看一下 https://example.feishu.cn/docx/private' });
+    const final = f.views[0].current();
+    assert.deepEqual([final.stage, final.outcome, final.delivery, f.calls.provider], ['ended', 'authorization', 'confirmed', 0]);
+    assert.doesNotMatch(JSON.stringify([f.seen, final]), /private|https?:/u);
+  });
+
+  it('keeps a cancelled journaled send terminal even if the platform confirms it late', { timeout: 5000 }, async () => {
+    const f = fixture();
+    const events: string[] = [];
+    let entered!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    let finish!: (receipt: SendResult) => void;
+    f.adapter.send = async () => { entered(); return new Promise(resolve => { finish = resolve; }); };
+    getBridgeContext().llm.streamChat = params => {
+      params.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events));
+      return createTextStream('原任务');
+    };
+    const { _testOnly, cancelActiveReply } = await import('../../lib/bridge/bridge-manager');
+    const handled = assert.rejects(_testOnly.handleMessage(f.adapter, f.msg), (e: Error) => e.name === 'AbortError');
+    await waiting;
+    const view = f.views[0];
+    assert.equal(view.current().stage, 'delivering');
+    await cancelActiveReply({ sessionId: f.session.id, turnId: f.msg.messageId });
+    await handled;
+    const final = view.current();
+    assert.deepEqual([final.stage, final.outcome, final.delivery], ['ended', 'cancelled', 'unconfirmed']);
+    finish({ ok: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(view.current(), final);
+    assert.ok(events.includes('sent:text') && !events.includes('complete'));
+  });
+
+  it('keeps desktop dispatch failures, suspended observers and internal continuations out of the original turn', { timeout: 5_000 }, async () => {
+    const { adapter, msg, seen, sent, calls } = fixture(input => {
+      if (input.messageId === 'om_first') throw new Error('private observer failure');
+      if (input.messageId === 'om_second') return Promise.reject(new Error('private observer failure'));
+      return new Promise<void>(() => {});
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, msg);
+    await _testOnly.handleMessage(adapter, { ...msg, messageId: 'om_second', text: '/inspect' });
+    await _testOnly.handleMessage(adapter, { ...msg, messageId: 'om_third', text: '只读电脑巡检' });
+    await _testOnly.handleMessage(adapter, { ...msg, messageId: 'om_retry' }, 'claimed_continuation');
+    await _testOnly.handleMessage(adapter, { ...msg, messageId: 'om_replay', text: '/inspect' }, 'manual_callback');
+    assert.equal(seen.length, 3);
+    assert.deepEqual(calls, { provider: 2, inspection: 3 });
+    assert.equal(sent.length, 5);
+    assert.doesNotMatch(JSON.stringify(sent), /private observer failure/u);
+  });
+
+  it('uses the native reply target and observes an idle private chat only after normal routing renews it', async () => {
+    const { adapter, store, msg, session, seen } = fixture();
+    const { FeishuAdapter } = await import('../../lib/bridge/adapters/feishu-adapter');
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const { resolve } = await import('../../lib/bridge/channel-router');
+    const get = store.getChannelBinding;
+    store.getChannelBinding = (type, chat) => {
+      const current = get(type, chat);
+      return current?.codepilotSessionId === session.id ? { ...current, updatedAt: new Date(0).toISOString() } : current;
+    };
+    const incoming: InboundMessage[] = [];
+    const native = new FeishuAdapter() as any;
+    native.enqueue = (event: InboundMessage) => incoming.push(event);
+    native.resolveChatDisplayName = async () => 'fixture';
+    native.syncIndexedChatHistory = async () => {};
+    native.downloadAttachmentsFromMessageId = async () => [];
+    const receive = (message_id: string, text: string, live: boolean) => native.handleIncomingEvent({
+      sender: { sender_type: 'user', sender_id: { open_id: msg.address.userId } },
+      message: { message_id, chat_id: msg.address.chatId, chat_type: 'p2p', message_type: 'text',
+        parent_id: 'om_explicit', root_id: 'om_thread', content: JSON.stringify({ text }), create_time: String(Date.now()) },
+    }, live);
+    await receive('om_slash', '/inspect', true);
+    await _testOnly.handleMessage(adapter, incoming[0]);
+    assert.equal(seen.length, 0);
+    assert.equal(store.getChannelBinding('feishu', msg.address.chatId)?.codepilotSessionId, session.id);
+    await receive('om_native', '只读电脑巡检', true);
+    const renewed = resolve(incoming[1].address); // Normal adapter loop resolves before taking the session lock.
+    assert.notEqual(renewed.codepilotSessionId, session.id);
+    await _testOnly.handleMessage(adapter, incoming[1]);
+    await receive('om_recovered', '只读电脑巡检', false);
+    await _testOnly.handleMessage(adapter, incoming[2]);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].messageId, 'om_native');
+    assert.equal(seen[0].replyToMessageId, undefined); // A shortcut must never wake the linked desktop task.
+    assert.equal(seen[0].sessionId, renewed.codepilotSessionId);
+  });
+
+  it('requires native sender, private channel, fresh live text, explicit Owner, current authorization and unchanged workspace', async () => {
+    const { adapter, msg, raw, seen, settings, binding, store } = fixture();
+    const { observeFeishuDesktopDispatch: observe } = await import('../../lib/bridge/application/feishu-desktop-dispatch');
+    for (const override of [
+      { feishuLivePrivateUserText: undefined, raw: { ...raw, feishuLivePrivateUserText: true } },
+      { address: { ...msg.address, channelType: 'telegram' as const } },
+      { address: { ...msg.address, chatType: 'group' } },
+      { address: { ...msg.address, chatId: 'oc_other' } },
+      { address: { ...msg.address, userId: 'ou_other' } },
+      { raw: { ...raw, feishuSender: { ...raw.feishuSender, openId: 'ou_other' } } },
+      { raw: { ...raw, feishuSender: { ...raw.feishuSender, senderType: 'app' } } },
+      { raw: { ...raw, feishuOAuthResume: { authorized: true } } },
+      { raw: { ...raw, feishuReplyTo: { messageId: 'invalid' } } },
+      { timestamp: Date.now() - 301_000 }, { timestamp: Date.now() + 15_000 },
+      { callbackData: 'choice' }, { messageKind: 'choice_selection' },
+      { attachments: [{ id: 'f', name: 'f.txt', type: 'text/plain', size: 1, data: 'eA==' }] },
+      ...['/inspect extra', '/stop', '1', '授权 TAPD 凭证维护', 'https://host/oauth?code=fixture',
+        '我的密码是 fixture', 'API_KEY=fixture', 'Bearer fixture', 'ou_someone', 'x'.repeat(2_001)].map(text => ({ text })),
+    ]) observe(adapter, { ...msg, ...override }, true, binding);
+    observe(adapter, msg, false, binding);
+    observe(adapter, msg, true, { ...binding, workingDirectory: os.tmpdir() });
+    observe(adapter, msg, true, { ...binding, codepilotSessionId: 'changed' });
+    observe(adapter, msg, true, { ...binding, id: 'replaced' });
+    settings.bridge_feishu_owner_users = '';
+    settings.bridge_feishu_allowed_users = 'ou_owner';
+    observe(adapter, msg, true, binding);
+    settings.bridge_feishu_owner_users = 'ou_owner,ou_second';
+    observe(adapter, msg, true, binding);
+    settings.bridge_feishu_owner_users = 'ou_owner';
+    settings.bridge_tooling_fingerprint = 'changed';
+    observe(adapter, msg, true, binding);
+    settings.bridge_tooling_fingerprint = 'current';
+    settings.bridge_allowed_workspace_roots = os.tmpdir();
+    observe(adapter, msg, true, binding);
+    settings.bridge_allowed_workspace_roots = process.cwd();
+    adapter.isAuthorized = () => false;
+    observe(adapter, msg, true, binding);
+    adapter.isAuthorized = () => true;
+    adapter.isRunning = () => false;
+    observe(adapter, msg, true, binding);
+    adapter.isRunning = () => true;
+    assert.equal(seen.length, 0);
+    observe(adapter, { ...msg, text: '请总结 https://tenant.feishu.cn/docx/hidden?source=private 和 https://example.org/report' }, true, binding);
+    assert.equal(seen[0]?.text, '请总结 [链接] 和 [链接]');
+    store.updateChannelBinding(binding.id, { active: false });
+    observe(adapter, msg, true, binding);
+    assert.equal(seen.length, 1);
+  });
+});
+
 describe('bridge-manager lifecycle', () => {
   beforeEach(() => {
     // Clear bridge manager state
@@ -297,6 +599,35 @@ describe('bridge-manager lifecycle', () => {
     assert.equal(dedupKeys.has('todo-reminder:1'), true);
   });
 
+  it('checkpoints proactive text and attachments before dispatch and skips acknowledged parts', async () => {
+    initBridgeContext({ store: createMinimalStore(), llm: { streamChat: () => new ReadableStream() }, permissions: { resolvePendingPermission: () => false }, lifecycle: {}, artifactEncoding: { inspectFiles: async () => ({ ok: true, issues: [] }) } });
+    let sends = 0; let imageSends = 0;
+    const adapter = createRunningAdapter('feishu', async () => { sends++; return { ok: true, messageId: 'body' }; });
+    adapter.sendLocalImage = async () => { imageSends++; return { ok: true, messageId: 'image' }; };
+    const { registerAdapter, deliverProactiveMessage } = await import('../../lib/bridge/bridge-manager');
+    registerAdapter(adapter);
+    const order: string[] = []; const receipts = new Map<string, import('../../lib/bridge/types').SendResult>();
+    const deliveryJournal: import('../../lib/bridge/host').ReplyDeliveryJournal = {
+      async prepare() { order.push('prepare'); },
+      async inspectPendingAttachments(inspect) { await inspect(receipts.has('image:0') ? [] : ['host-validated-image.png']); },
+      async dispatch(id, send) {
+        if (receipts.has(id)) return receipts.get(id)!;
+        order.push(id); const result = await send(); if (result.ok) receipts.set(id, result); return result;
+      },
+    };
+    const input = {
+      address: { channelType: 'feishu' as const, chatId: 'journal-chat' }, text: 'unused raw text', deliveryJournal,
+      preparedDelivery: { text: 'safe final text', parseMode: 'plain' as const, images: ['host-validated-image.png'], files: [] },
+    };
+    assert.equal((await deliverProactiveMessage(input)).ok, true);
+    assert.equal((await deliverProactiveMessage(input)).ok, true);
+    assert.deepEqual(order, ['prepare', 'text', 'image:0', 'prepare']);
+    assert.equal(sends, 1); assert.equal(imageSends, 1);
+    deliveryJournal.prepare = async () => { throw new Error('persistence_failed'); };
+    await assert.rejects(deliverProactiveMessage(input), /persistence_failed/);
+    assert.equal(sends, 1); assert.equal(imageSends, 1);
+  });
+
   it('delivers proactive cti-final images as clean text plus local image attachments', async () => {
     const auditLogs: Array<{ direction: string; chatId: string; summary: string }> = [];
     const store = {
@@ -308,6 +639,7 @@ describe('bridge-manager lifecycle', () => {
       llm: { streamChat: () => new ReadableStream() },
       permissions: { resolvePendingPermission: () => false },
       lifecycle: {},
+      artifactEncoding: { inspectFiles: async () => ({ ok: true, issues: [] }) },
     });
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-proactive-image-'));
@@ -357,6 +689,139 @@ describe('bridge-manager lifecycle', () => {
       assert.equal(auditLogs.length, 1);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never rediscovers an image after the encoding gate removed it', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-image-gate-'));
+    const image = path.join(root, 'blocked.png'); fs.writeFileSync(image, 'damaged');
+    const sent: OutboundMessage[] = []; const images: string[] = [];
+    initBridgeContext({ store: createMinimalStore(), llm: { streamChat: () => new ReadableStream() },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {}, artifactEncoding: {
+        inspectFiles: async () => ({ ok: false, issues: [{ filePath: image, kind: 'invalid_utf8', sample: '' }] }),
+      } });
+    const adapter = createRunningAdapter('feishu', async (message) => { sent.push(message); return { ok: true }; });
+    adapter.sendLocalImage = async (_chat, file) => { images.push(file); return { ok: true }; };
+    const { registerAdapter, deliverProactiveMessage } = await import('../../lib/bridge/bridge-manager'); registerAdapter(adapter);
+    try {
+      await deliverProactiveMessage({ address: { channelType: 'feishu', chatId: 'image-gate' }, workingDirectory: root,
+        prepareFinalReply: true, text: `图片如下：[预览](${image})` });
+      assert.deepEqual(images, []); assert.match(sent[0].text, /文件编码检查失败，未发送/u);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('implicit image discovery cannot admit a sibling or a redirected workspace path', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-image-scope-'));
+    const workspace = path.join(root, 'project'); const outside = path.join(root, 'outside');
+    fs.mkdirSync(workspace); fs.mkdirSync(outside);
+    const image = path.join(workspace, 'allowed.png'); const privateImage = path.join(outside, 'private.png');
+    fs.writeFileSync(image, 'fixture'); fs.writeFileSync(privateImage, 'private fixture');
+    const link = path.join(workspace, 'link'); fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+    const inspected: string[][] = []; const sentImages: string[] = [];
+    initBridgeContext({ store: createMinimalStore(), llm: { streamChat: () => new ReadableStream() },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {}, artifactEncoding: {
+        inspectFiles: async ({ files }) => { inspected.push(files); return { ok: true, issues: [] }; },
+      } });
+    const adapter = createRunningAdapter('feishu', async () => ({ ok: true }));
+    adapter.sendLocalImage = async (_chat, file) => { sentImages.push(file); return { ok: true }; };
+    const { registerAdapter, deliverProactiveMessage } = await import('../../lib/bridge/bridge-manager'); registerAdapter(adapter);
+    try {
+      await deliverProactiveMessage({ address: { channelType: 'feishu', chatId: 'image-scope' }, workingDirectory: workspace,
+        prepareFinalReply: true, text: `[allowed](${image}) [sibling](${privateImage}) [redirected](${path.join(link, 'private.png')})` });
+      assert.deepEqual(inspected, [[image]]); assert.deepEqual(sentImages, [image]);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('ordinary implicit images do not inherit global additional workspace roots', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-global-image-root-'));
+    const workspace = path.join(root, 'project'); const extra = path.join(root, 'extra');
+    fs.mkdirSync(workspace); fs.mkdirSync(extra); const image = path.join(extra, 'private.png'); fs.writeFileSync(image, 'fixture');
+    const images: string[] = []; let reads = 0;
+    initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true', bridge_default_work_dir: workspace,
+      bridge_allowed_workspace_roots: root, bridge_default_additional_directories: extra }),
+      llm: { streamChat: () => createTextStream(`[预览](${image})`) }, permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      artifactEncoding: { inspectFiles: async () => { reads++; return { ok: true, issues: [] }; } } });
+    const adapter = createRunningAdapter('feishu', async () => ({ ok: true }));
+    adapter.sendLocalImage = async (_chat, file) => { images.push(file); return { ok: true }; };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    try {
+      await _testOnly.handleMessage(adapter, createInboundMessage('你好', 'scope-user', 'scope-chat'));
+      assert.deepEqual(images, []); assert.equal(reads, 0);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('normal chat never reintroduces images rejected by encoding inspection', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-normal-image-gate-'));
+    const image = path.join(root, 'blocked.png'); fs.writeFileSync(image, 'damaged');
+    try {
+      for (const durable of [false, true]) {
+        const events: string[] = []; const images: string[] = [];
+        initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+          llm: { streamChat(params) {
+            if (durable) params.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events));
+            return createTextStream('```cti-final\n' + JSON.stringify({ kind: 'image', text: '图片如下', images: [image], files: [], reply_mode: 'plain' }) + '\n```');
+          } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+          artifactEncoding: { inspectFiles: async () => ({ ok: false, issues: [] }) } });
+        const adapter = createRunningAdapter('feishu', async () => ({ ok: true }));
+        adapter.sendLocalImage = async (_chat, file) => { images.push(file); return { ok: true }; };
+        const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+        const handled = _testOnly.handleMessage(adapter, createInboundMessage('你好', 'gate-user', `gate-chat-${durable}`));
+        if (durable) await assert.rejects(handled, /artifact_encoding_inspection_failed/u);
+        else await handled;
+        assert.deepEqual(images, []);
+        if (durable) { assert.ok(events.includes('failed')); assert.equal(events.includes('complete'), false); }
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('journaled delivery admits attachment paths before the encoding Host can read them', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-admission-first-'));
+    const file = path.join(root, 'existing.txt'); fs.writeFileSync(file, 'private fixture');
+    let reads = 0; let sends = 0;
+    const text = '```cti-final\n' + JSON.stringify({ kind: 'file', text: '文件如下', files: [file], images: [], reply_mode: 'plain' }) + '\n```';
+    const initialize = (normal: boolean) => initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+      llm: { streamChat(params) {
+        if (normal) params.onDeliveryLifecycle!({ begin: () => ({ prepare: async () => { throw new Error('path_admission_denied'); },
+          dispatch: async (_id, send) => send() }), complete() {}, fail() {}, cancel() {} });
+        return createTextStream(text);
+      } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      artifactEncoding: { inspectFiles: async () => { reads++; return { ok: true, issues: [] }; } } });
+    const adapter = createRunningAdapter('feishu', async () => { sends++; return { ok: true }; });
+    const { registerAdapter, deliverProactiveMessage, _testOnly } = await import('../../lib/bridge/bridge-manager'); registerAdapter(adapter);
+    try {
+      initialize(false);
+      await assert.rejects(deliverProactiveMessage({ address: { channelType: 'feishu', chatId: 'admission-first' }, text,
+        prepareFinalReply: true, workingDirectory: root, deliveryJournal: { prepare: async () => { throw new Error('path_admission_denied'); }, dispatch: async (_id, send) => send() },
+      }), /path_admission_denied/u);
+      initialize(true);
+      await assert.rejects(_testOnly.handleMessage(adapter, createInboundMessage('你好', 'admission-user', 'admission-chat')), /path_admission_denied/u);
+      assert.equal(reads, 0); assert.equal(sends, 0);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('restored attachment inspection fails closed without acknowledging the original text', async () => {
+    for (const mode of ['missing', 'reject', 'throw', 'journal'] as const) {
+      const notices: OutboundMessage[] = []; let textDispatches = 0; let fileSends = 0;
+      initBridgeContext({ store: createMinimalStore(), llm: { streamChat: () => new ReadableStream() },
+        permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+        ...(mode === 'missing' ? {} : { artifactEncoding: { inspectFiles: async () => {
+          if (mode === 'throw') throw new Error('private inspector failure');
+          return { ok: false, issues: [] };
+        } } }),
+      });
+      const adapter = createRunningAdapter('feishu', async (message) => { notices.push(message); return { ok: true }; });
+      adapter.sendLocalFile = async () => { fileSends++; return { ok: true }; };
+      const { registerAdapter, deliverProactiveMessage } = await import('../../lib/bridge/bridge-manager'); registerAdapter(adapter);
+      const journal: import('../../lib/bridge/host').ReplyDeliveryJournal = {
+        prepare: async () => {}, dispatch: async (_id, send) => { textDispatches++; return send(); },
+        inspectPendingAttachments: async (inspect) => { await inspect(['runtime-verified-pending.txt']); },
+      };
+      if (mode === 'journal') delete journal.inspectPendingAttachments;
+      const result = await deliverProactiveMessage({ address: { channelType: 'feishu', chatId: 'restore-gate' }, text: '',
+        preparedDelivery: { text: 'original result', parseMode: 'plain', images: [], files: ['runtime-verified-pending.txt'] }, deliveryJournal: journal });
+      assert.equal(result.ok, false); assert.equal(textDispatches, 0); assert.equal(fileSends, 0);
+      assert.equal(notices.length, 1); assert.match(notices[0].text, /文件编码检查失败，未发送/u);
+      assert.doesNotMatch(notices[0].text, /private|original result|runtime-verified/u);
     }
   });
 
@@ -734,6 +1199,229 @@ describe('bridge-manager lifecycle', () => {
     assert.equal(providerCalls, 0);
   });
 
+  it('lets a viewer cancel only their own pending private authorization without granting operator stop', async () => {
+    const cancelled: unknown[] = [], sent: string[] = [];
+    initBridgeContext({
+      store: createStatefulStore(), permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      llm: { streamChat: () => { throw new Error('command reached provider'); } },
+      feishuOAuth: {
+        handleManualCallbackText: async () => ({ status: 'no_callback' }),
+        pendingStatus: address => '本人记录 ' + address.userId,
+        cancelPending: address => { cancelled.push(address); return 1; },
+      },
+    });
+    const adapter = createRunningAdapter('feishu', async out => { sent.push(out.text); return { ok: true }; });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const msg: InboundMessage = { messageId: 'original', timestamp: Date.now(), text: '/authcancel',
+      address: { channelType: 'feishu', chatId: 'oc_me', userId: 'ou_me', chatType: 'p2p' }, feishuLivePrivateUserText: true };
+    for (const [i, event] of [{ ...msg, text: '/stop' }, { ...msg, text: '/authcancel ou_other' },
+      { ...msg, timestamp: Date.now() - 301000 }, { ...msg, address: { ...msg.address, chatType: 'group' } },
+      { ...msg, text: '/authstatus' }].entries()) await _testOnly.handleMessage(adapter, { ...event, messageId: String(i) });
+    assert.match(sent.at(-1)!, /本人记录 ou_me/u);
+    assert.equal(cancelled.length, 0);
+    await _testOnly.handleMessage(adapter, msg);
+    assert.deepEqual(cancelled, [{ chatId: 'oc_me', userId: 'ou_me' }]);
+  });
+
+  it('routes fixed inspection only from fresh private Owner text and never starts a model turn', async () => {
+    const sent: OutboundMessage[] = [];
+    let calls = 0;
+    let models = 0;
+    initBridgeContext({
+      store: createStatefulStore({ bridge_feishu_owner_users: 'ou_owner' }),
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      llm: { streamChat: () => { models++; throw new Error('inspection reached provider'); } },
+      scheduledTasks: { inspectComputer: async () => { calls++; return { text: '电脑只读巡检：CPU 21%' }; } },
+    } as any);
+    const adapter = createRunningAdapter('feishu', async message => { sent.push(message); return { ok: true }; });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const message: InboundMessage = { messageId: 'om_inspect', timestamp: Date.now(),
+      address: { channelType: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', chatType: 'p2p' },
+      text: '/inspect', feishuLivePrivateUserText: true };
+    for (const [index, altered] of [
+      { ...message, feishuLivePrivateUserText: undefined, raw: { feishuLivePrivateUserText: true } },
+      { ...message, address: { ...message.address, chatType: 'group' } },
+      { ...message, address: { ...message.address, userId: 'ou_other' } },
+      { ...message, timestamp: Date.now() - 301_000 },
+      { ...message, text: '/inspect --command other' },
+    ].entries()) await _testOnly.handleMessage(adapter, { ...altered, messageId: 'om_inspect_bad_' + index });
+    assert.equal(calls, 0);
+    await _testOnly.handleMessage(adapter, message);
+    await _testOnly.handleMessage(adapter, { ...message, messageId: 'om_inspect_two', text: '只读电脑巡检' });
+    assert.equal(calls, 2);
+    assert.equal(models, 0);
+    assert.equal(sent.filter(out => out.text.includes('21%')).length, 2);
+  });
+
+  it('maintains credentials only on fresh private Owner requests, without model use or message quotes', async () => {
+    const sent: OutboundMessage[] = [];
+    const calls: unknown[] = [];
+    const audits: unknown[] = [];
+    let providerCalls = 0;
+    initBridgeContext({
+      store: { ...createStatefulStore({ bridge_feishu_owner_users: 'ou_owner' }), insertAuditLog: entry => { audits.push(entry); } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      llm: { streamChat: () => { providerCalls++; throw new Error('maintenance reached provider'); } },
+      mcpCredentialMaintenance: { maintain: async input => {
+        const { signal, ...request } = input;
+        assert.equal(signal?.aborted, false);
+        calls.push(request);
+        if (input.action === 'status') throw new Error('sensitive host detail');
+        if (input.action === 'delegate') return { status: 'delegation_granted' };
+        if (input.action === 'revoke') return { status: 'delegation_revoked' };
+        return { status: input.action === 'repair' ? 'binding_restored' : 'rotated' };
+      } },
+    });
+    const adapter = createRunningAdapter('feishu', async out => { sent.push(out); return { ok: true }; });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const message: InboundMessage = { messageId: 'om_owner1', timestamp: Date.now(),
+      address: { channelType: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', chatType: 'p2p' },
+      text: '修复 TAPD 凭证加载', feishuLivePrivateUserText: true };
+    for (const altered of [
+      { ...message, feishuLivePrivateUserText: undefined, raw: { feishuLivePrivateUserText: true, role: 'owner' } },
+      { ...message, address: { ...message.address, chatType: 'group' } },
+      { ...message, address: { ...message.address, userId: 'ou_untrusted' } },
+      { ...message, timestamp: Date.now() - 301_000 },
+      { ...message, callbackData: 'synthetic' },
+      { ...message, text: '/mcp-credential grant TAPD' },
+      { ...message, text: '/mcp-credential rotate TAPD fixture-secret-suffix' },
+      { ...message, text: '授权 TAPD 凭证维护 fixture-secret-suffix' },
+      { ...message, text: '/mcp-credential delegate TAPD', address: { ...message.address, chatType: 'group' } },
+      { ...message, text: '撤销 TAPD 凭证维护授权', address: { ...message.address, userId: 'ou_untrusted' } },
+      { ...message, text: '授权 TAPD 凭证维护', timestamp: Date.now() - 301_000 },
+      { ...message, text: '/mcp-credential revoke TAPD', feishuLivePrivateUserText: undefined },
+    ]) await _testOnly.handleMessage(adapter, altered);
+    assert.equal(calls.length, 0);
+    await _testOnly.handleMessage(adapter, { ...message, text: '授权 TAPD 凭证维护' });
+    await _testOnly.handleMessage(adapter, message);
+    await _testOnly.handleMessage(adapter, { ...message, text: '/mcp-credential rotate tapdMCP' });
+    await _testOnly.handleMessage(adapter, { ...message, text: '/mcp-credential status tapdMCP' });
+    await _testOnly.handleMessage(adapter, { ...message, text: '/mcp-credential revoke tapdMCP' });
+    const requestedBy = { channelType: 'feishu', chatId: 'oc_owner', userId: 'ou_owner' };
+    assert.deepEqual(calls, [
+      { action: 'delegate', service: 'TAPD', requestedBy },
+      { action: 'repair', service: 'TAPD', requestedBy },
+      { action: 'rotate', service: 'tapdMCP', requestedBy },
+      { action: 'status', service: 'tapdMCP', requestedBy },
+      { action: 'revoke', service: 'tapdMCP', requestedBy },
+    ]);
+    assert.match(sent.at(-5)?.text ?? '', /已授权维护该服务的凭证绑定/u);
+    assert.match(sent.at(-4)?.text ?? '', /已恢复.*尚未验证业务接口/u);
+    assert.match(sent.at(-3)?.text ?? '', /已将本机暂存凭证切换/u);
+    assert.match(sent.at(-2)?.text ?? '', /未能确认凭证维护结果/u);
+    assert.match(sent.at(-1)?.text ?? '', /已撤销该服务的凭证维护授权/u);
+    assert.equal(sent.length, 17);
+    assert.ok(sent.every(out => !out.replyToMessageId));
+    assert.doesNotMatch(JSON.stringify({ sent, audits }), /fixture-secret-suffix|sensitive host detail/u);
+    assert.equal(providerCalls, 0);
+  });
+
+  it('admits only fresh native private workspace commands under the current binding without Codex', async () => {
+    const store = createStatefulStore({ remote_bridge_enabled: 'true' });
+    store.upsertChannelBinding({ channelType: 'feishu', chatId: 'oc_owner', codepilotSessionId: 'session_real', workingDirectory: process.cwd(), model: '' });
+    const calls: unknown[][] = [], sent: OutboundMessage[] = [];
+    initBridgeContext({ store, permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      llm: { streamChat: () => { throw new Error('control command reached provider'); } },
+      turnStorage: { stageInputFiles: () => [], getArtifactDirectory: () => '', getScratchDirectory: () => '', workspaceChangeApproval: {
+        prepare: (...args) => { calls.push(args); return { text: '审阅预览' }; },
+        approve: (...args) => { calls.push(args); return { text: '已记录批准' }; },
+        apply: async (...args) => { calls.push(args); return { text: '写回已提交' }; },
+        status: (...args) => { calls.push(args); return { text: '已核对状态' }; },
+        prepareRecovery: (...args) => { calls.push(args); return { text: '恢复预览' }; },
+        recover: async (...args) => { calls.push(args); return { text: '已回滚中断事务' }; },
+        prepareReversal: (...args) => { calls.push(args); return { text: '撤销预览' }; },
+        revert: async (...args) => { calls.push(args); return { text: '已撤销已提交变更' }; },
+        reconcileRecovery: async (...args) => { calls.push(args); return { text: '已核验并发布回执' }; },
+        inspectRecovery: async (...args) => { calls.push(args); return { text: '已只读检查项目' }; },
+        closeRestoredRecovery: async (...args) => { calls.push(args); return { text: '已记录人工恢复结案' }; },
+        archiveWorkspaceRetention: async (...args) => { calls.push(args); return { text: '已归档跨卷保留目录' }; },
+      } },
+    });
+    const adapter = { channelType: 'feishu', send: async (out: OutboundMessage) => { sent.push(out); return { ok: true }; } } as BaseChannelAdapter;
+    const requestId = 'a'.repeat(32), reviewSha256 = 'b'.repeat(64), nonce = 'c'.repeat(32);
+    const preview = formatWorkspaceChangePreviewCommand({ turnId: 'om_source', requestId, reviewSha256, projectId: 'project', displayIndices: [33, 1] });
+    assert.ok(preview);
+    const message: InboundMessage = { messageId: 'om_prepare', address: { channelType: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', chatType: 'p2p' },
+      text: preview, timestamp: Date.now(), feishuLivePrivateUserText: true };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, { ...message, feishuLivePrivateUserText: undefined, raw: { feishuLivePrivateUserText: true, role: 'owner' } });
+    await _testOnly.handleMessage(adapter, { ...message, address: { ...message.address, chatType: 'group' } });
+    await _testOnly.handleMessage(adapter, { ...message, timestamp: Date.now() - 301_000 });
+    await _testOnly.handleMessage(adapter, { ...message, text: message.text + ' owner' });
+    const apply = { ...message, messageId: 'om_apply', text: `/changes apply om_source ${requestId} ${nonce}` };
+    await _testOnly.handleMessage(adapter, { ...apply, feishuLivePrivateUserText: undefined });
+    await _testOnly.handleMessage(adapter, { ...apply, text: apply.text + ' extra' });
+    await _testOnly.handleMessage(adapter, { ...apply, callbackData: 'fake' });
+    const recovery = { ...message, messageId: 'om_recovery', text: `/changes recover om_source ${requestId} ${nonce}` };
+    await _testOnly.handleMessage(adapter, { ...recovery, text: recovery.text + ' /arbitrary/path' });
+    await _testOnly.handleMessage(adapter, { ...recovery, callbackData: 'fake' });
+    const reversal = { ...message, messageId: 'om_reversal', text: `/changes reversal om_source ${requestId}` };
+    const revert = { ...message, messageId: 'om_revert', text: `/changes revert om_source ${requestId} ${nonce}` };
+    await _testOnly.handleMessage(adapter, { ...reversal, text: reversal.text + ' /arbitrary/path' });
+    await _testOnly.handleMessage(adapter, { ...revert, callbackData: 'fake' });
+    await _testOnly.handleMessage(adapter, { ...revert, timestamp: Date.now() - 301_000 });
+    const reconciliation = { ...message, messageId: 'om_reconcile', text: `/changes reconcile om_source ${requestId}` };
+    await _testOnly.handleMessage(adapter, { ...reconciliation, text: reconciliation.text + ' /arbitrary/path' });
+    await _testOnly.handleMessage(adapter, { ...reconciliation, feishuLivePrivateUserText: undefined });
+    const queryScope = { turnId: 'om_source', requestId };
+    const statusText = formatWorkspaceChangeQueryCommand('status', queryScope);
+    const inspectText = formatWorkspaceChangeQueryCommand('inspect', queryScope);
+    assert.ok(statusText && inspectText);
+    const inspection = { ...message, messageId: 'om_inspect', text: inspectText };
+    await _testOnly.handleMessage(adapter, { ...inspection, text: inspection.text + ' /arbitrary/path' });
+    await _testOnly.handleMessage(adapter, { ...inspection, feishuLivePrivateUserText: undefined });
+    await _testOnly.handleMessage(adapter, { ...inspection, address: { ...inspection.address, chatType: 'group' } });
+    const closure = { ...message, messageId: 'om_close', text: `/changes close-restored om_source ${requestId}` };
+    await _testOnly.handleMessage(adapter, { ...closure, callbackData: 'fake' });
+    await _testOnly.handleMessage(adapter, { ...closure, timestamp: Date.now() - 301_000 });
+    await _testOnly.handleMessage(adapter, { ...closure, text: closure.text + ' /arbitrary/path' });
+    const archive = { ...message, messageId: 'om_archive', text: `/changes archive-retention om_source ${requestId}` };
+    await _testOnly.handleMessage(adapter, { ...archive, callbackData: 'fake' });
+    await _testOnly.handleMessage(adapter, { ...archive, timestamp: Date.now() - 301_000 });
+    await _testOnly.handleMessage(adapter, { ...archive, text: archive.text + ' /arbitrary/path' });
+    await _testOnly.handleMessage(adapter, { ...archive, feishuLivePrivateUserText: undefined, raw: { feishuLivePrivateUserText: true } });
+    assert.equal(calls.length, 0);
+    await _testOnly.handleMessage(adapter, message);
+    await _testOnly.handleMessage(adapter, { ...message, messageId: 'om_approve', text: `/changes approve om_source ${requestId} ${nonce}` });
+    await _testOnly.handleMessage(adapter, apply);
+    await _testOnly.handleMessage(adapter, { ...message, messageId: 'om_status', text: statusText });
+    await _testOnly.handleMessage(adapter, { ...message, messageId: 'om_recovery_preview', text: `/changes recovery om_source ${requestId}` });
+    await _testOnly.handleMessage(adapter, recovery);
+    await _testOnly.handleMessage(adapter, reversal);
+    await _testOnly.handleMessage(adapter, revert);
+    await _testOnly.handleMessage(adapter, reconciliation);
+    await _testOnly.handleMessage(adapter, inspection);
+    await _testOnly.handleMessage(adapter, closure);
+    await _testOnly.handleMessage(adapter, archive);
+    assert.deepEqual(calls, [
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId, reviewSha256, projectId: 'project', selected: [0, 32] },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_prepare' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId, nonce },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_approve' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId, nonce },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_apply' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_status' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_recovery_preview' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId, nonce },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_recovery' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_reversal' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId, nonce },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_revert' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_reconcile' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_inspect' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_close' }],
+      [{ sessionId: 'session_real', turnId: 'om_source', requestId },
+        { channel: 'feishu', chatId: 'oc_owner', userId: 'ou_owner', messageId: 'om_archive' }],
+    ]);
+    assert.deepEqual(sent.slice(-12).map(x => x.text), ['审阅预览', '已记录批准', '写回已提交', '已核对状态', '恢复预览', '已回滚中断事务', '撤销预览', '已撤销已提交变更', '已核验并发布回执', '已只读检查项目', '已记录人工恢复结案', '已归档跨卷保留目录']);
+  });
+
   it('routes reminder complete card callbacks to the reminder host without Codex', async () => {
     const completed: unknown[] = [];
     initBridgeContext({
@@ -1032,6 +1720,298 @@ describe('bridge-manager lifecycle', () => {
     assert.equal(finalized.length, 1);
     assert.equal(finalized[0].status, 'error');
     assert.match(finalized[0].text, /没有收到可发送的图片或文件/u);
+    assert.doesNotMatch(finalized[0].text, /没有检测到真实工具执行成功记录|tool_use=|✅/u);
+  });
+
+  it('hands Unity quick actions to the provider without probing legacy endpoints or treating HTTP as Editor readiness', async t => {
+    const legacyEndpoint = 'http://127.0.0.1:31899/fixture-legacy-unity';
+    const fetches = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 405 }));
+    const prompts: string[] = [];
+    const sent: OutboundMessage[] = [];
+    initBridgeContext({
+      store: createStatefulStore({
+        remote_bridge_enabled: 'true',
+        bridge_unity_mcp_endpoint_list: legacyEndpoint,
+        bridge_unity_mcp_start_command: 'fixture-legacy-launcher',
+      }),
+      llm: { streamChat: (params) => {
+        prompts.push(params.systemPrompt || '');
+        params.onProviderTerminalFailure?.({ kind: 'runtime_mcp', phase: 'execution', reason: 'editor_disconnected' });
+        return createTextStream('本轮没有取得 Unity 截图。');
+      } },
+      permissions: { resolvePendingPermission: () => false },
+      lifecycle: {},
+    });
+    const adapter = createRunningAdapter('feishu', async message => {
+      sent.push(message);
+      return { ok: true, messageId: `om_${sent.length}` };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('unity game视角截个图'));
+    assert.equal(fetches.mock.callCount(), 0);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /An ordinary tool request does not authorize starting or repairing a service/u);
+    assert.doesNotMatch(prompts[0], /fixture-legacy|Unity MCP precheck|bootstrap attempt/u);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /没有连接 Unity Editor，本次未派发工具/u);
+  });
+
+  it('treats trusted SDK startup failure as a terminal non-replayable outcome even without a stream error', async () => {
+    const store = createStatefulStore();
+    const session = store.createSession('startup', '', undefined, process.cwd());
+    const binding = store.upsertChannelBinding({ channelType: 'feishu', chatId: 'oc_test', codepilotSessionId: session.id,
+      workingDirectory: process.cwd(), model: '' });
+    let calls = 0;
+    initBridgeContext({ store, lifecycle: {}, permissions: { resolvePendingPermission: () => false },
+      llm: { streamChat(params) {
+        calls++;
+        params.onProviderTerminalFailure?.({ kind: 'codex_sdk', reason: 'startup_failed' });
+        return createTextStream('我已创建文件，未验证。');
+      } } });
+    const { processMessage } = await import('../../lib/bridge/conversation-engine');
+    const result = await processMessage(binding, '创建一个文本文件并发给我');
+    assert.equal(calls, 1);
+    assert.equal(result.hasError, true);
+    assert.equal(result.responseText, '');
+    assert.deepEqual(result.providerTerminalFailure, { kind: 'codex_sdk', reason: 'startup_failed' });
+    assert.equal(result.executionEvidence.replayBlocked, true);
+    assert.equal(result.executionEvidence.noEvidenceRetryAttempted, false);
+    assert.equal(result.executionEvidence.evidenceSatisfied, false);
+    assert.equal(store.getMessages(session.id).messages.at(-1)?.content, '未完成：Codex SDK 启动失败，未能生成回复。');
+  });
+
+  it('never offers partial artifacts or leaks a process error for a failed SDK startup', async () => {
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    for (const withTools of [false, true]) {
+      const events: string[] = [];
+      const lifecycle = createDeliveryLifecycleFixture(events);
+      const notices: string[] = [];
+      let calls = 0;
+      let registered = 0;
+      lifecycle.preparePartialArtifacts = async () => { events.push('unexpected-checkpoint'); return 1; };
+      lifecycle.fail = reason => { events.push((reason as Error).message); };
+      initBridgeContext({ store: createStatefulStore(), lifecycle: {}, permissions: { resolvePendingPermission: () => false },
+        llm: { streamChat(params) {
+          calls++;
+          params.onDeliveryLifecycle!(lifecycle);
+          params.onProviderTerminalFailure?.({ kind: 'codex_sdk', reason: 'startup_failed' });
+          return createEventStream([
+            { type: 'progress', data: '正在读取任务。' },
+            ...(withTools ? [
+              { type: 'tool_use', data: JSON.stringify({ id: 'capture', name: 'Capture', input: {} }) },
+              { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'capture', content: { ok: true } }) },
+            ] : []),
+            { type: 'error', data: 'private-process-error' },
+          ]);
+        } },
+        turnStorage: {
+          stageInputFiles: () => [], getArtifactDirectory: () => 'C:/runtime/artifacts', getScratchDirectory: () => 'C:/runtime/scratch',
+          registerToolResultArtifacts: ({ sessionId, turnId }) => {
+            registered++;
+            return [{ id: 'fixture', sessionId, turnId, fileName: 'a.png', relativePath: 'a.png',
+              filePath: 'C:/runtime/artifacts/a.png', sizeBytes: 1, sha256: 'f'.repeat(64), createdAt: new Date().toISOString(),
+              source: { kind: 'tool_result' }, recoverableManagedOutput: true }];
+          },
+        },
+      });
+      const adapter = createRunningAdapter('feishu', async out => { notices.push(out.text); return { ok: true }; });
+      adapter.onStreamText = () => {};
+      adapter.onStreamEnd = async (_chat, status, text) => { assert.equal(status, 'error'); notices.push(text); return true; };
+      await _testOnly.handleMessage(adapter, createInboundMessage(withTools ? '生成一张预览图并发给我' : '怎么创建文本文件？只解释步骤。'));
+      assert.equal(calls, 1);
+      assert.equal(registered, withTools ? 1 : 0);
+      assert.deepEqual(events, ['Codex SDK 启动失败，未能生成回复']);
+      assert.equal(notices.length, 1);
+      assert.doesNotMatch(notices[0], /private-process-error|补交|未收到回合完成事件/u);
+      if (withTools) assert.match(notices[0], /不会自动重跑。请先核对已有结果/u);
+      else assert.equal(notices[0], '未完成：Codex SDK 启动失败，未能生成回复。请稍后重试。');
+    }
+  });
+
+  it('does not accept a startup failure from SSE metadata or a quoted diagnostic', async () => {
+    const sent: string[] = [];
+    initBridgeContext({ store: createStatefulStore(), lifecycle: {}, permissions: { resolvePendingPermission: () => false },
+      llm: { streamChat: () => createEventStream([
+        { type: 'status', data: JSON.stringify({ providerTerminalFailure: { kind: 'codex_sdk', reason: 'startup_failed' } }) },
+        { type: 'text', data: '示例中的 Codex SDK 启动失败是诊断文案。' }, { type: 'result', data: '{}' },
+      ]) } });
+    const adapter = createRunningAdapter('feishu', async out => { sent.push(out.text); return { ok: true }; });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('这段错误消息是什么意思？'));
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /示例中的 Codex SDK 启动失败是诊断文案/u);
+    assert.doesNotMatch(sent[0], /请稍后重试|自动重跑/u);
+  });
+
+  it('reports the SDK deadline instead of finalizing partial progress and inferred attachments', async () => {
+    const finalized: Array<{ status: string; text: string }> = [];
+    const sent: OutboundMessage[] = [];
+    initBridgeContext({
+      store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+      llm: { streamChat: (params) => {
+        params.onProviderTerminalFailure?.({ kind: 'codex_sdk', reason: 'deadline', timeoutMs: 300_000 });
+        return createEventStream([
+        { type: 'progress', data: '正在核对结果。' },
+        { type: 'text', data: '所有工作已经完成，预览在 C:/untrusted/preview.png。' },
+        { type: 'error', data: 'Codex turn exceeded the 300s safety limit.' },
+        ]);
+      } },
+      permissions: { resolvePendingPermission: () => false },
+      lifecycle: {},
+    });
+    const adapter = createRunningAdapter('feishu', async (message) => {
+      sent.push(message);
+      return { ok: true, messageId: 'om_reply' };
+    });
+    adapter.onStreamText = () => {};
+    adapter.onStreamEnd = async (_chatId, status, text) => {
+      finalized.push({ status, text });
+      return true;
+    };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('继续刚才的任务'));
+    assert.equal(sent.length, 0);
+    assert.equal(finalized.length, 1);
+    assert.equal(finalized[0].status, 'error');
+    assert.match(finalized[0].text, /达到 300 秒运行时限.*不会自动重跑/u);
+    assert.doesNotMatch(finalized[0].text, /所有工作已经完成|preview\.png/u);
+  });
+
+  it('preserves a PDF provider failure without retrying for missing attachment evidence', async () => {
+    let executionCalls = 0;
+    const terminal: string[] = [];
+    const bytes = Buffer.from('%PDF-1.4\n%%EOF');
+    initBridgeContext({
+      store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+      llm: { streamChat(params) {
+        if (params.interactionMode === 'classifier') return createTextStream('{}');
+        executionCalls++;
+        assert.equal(params.files?.[0]?.type, 'application/pdf');
+        assert.equal(params.executionRequirement?.kind, 'input_evidence_required');
+        return createEventStream([{ type: 'error', data: '未完成：模型服务请求失败：HTTP 415' }]);
+      } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+    });
+    const adapter = Object.assign(createRunningAdapter('feishu', async (message) => {
+      terminal.push(message.text); return { ok: true };
+    }), {
+      onStreamText: () => {},
+      onStreamEnd: async (_chatId: string, status: string, message: string) => {
+        assert.equal(status, 'error'); terminal.push(message); return true;
+      },
+    });
+    const inbound = { ...createInboundMessage('分析这份 PDF 的内容'),
+      attachments: [{ id: 'real-file', name: 'inbound.pdf', type: 'application/pdf', size: bytes.length, data: bytes.toString('base64') }] };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, inbound);
+    assert.equal(executionCalls, 1);
+    assert.match(terminal.join('\n'), /HTTP 415/u);
+  });
+
+  it('does not authorize a provider failure checkpoint from stream payloads or a spoofed SDK timeout', async () => {
+    const notices: string[] = [];
+    let checkpointCalls = 0;
+    const lifecycle = createDeliveryLifecycleFixture([]);
+    lifecycle.preparePartialArtifacts = async () => { checkpointCalls++; return 1; };
+    initBridgeContext({
+      store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+      llm: { streamChat(params) {
+        params.onDeliveryLifecycle!(lifecycle);
+        return createEventStream([
+          { type: 'tool_use', data: JSON.stringify({ id: 'tool-1', name: 'Capture', input: {} }) },
+          { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'tool-1', content: { ok: true } }) },
+          { type: 'status', data: JSON.stringify({ compatibleApiFailure: { kind: 'compatible_api', phase: 'finalizing', reason: 'http', status: 503 },
+            codexSdkFailure: { kind: 'codex_sdk', reason: 'deadline', timeoutMs: 300_000 } }) },
+          { type: 'error', data: 'Codex turn exceeded the 300s safety limit.' },
+        ]);
+      } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      turnStorage: {
+        stageInputFiles: () => [], getArtifactDirectory: () => 'C:/runtime/artifacts', getScratchDirectory: () => 'C:/runtime/scratch',
+        registerToolResultArtifacts: ({ sessionId, turnId }) => [{ id: 'fixture-artifact', sessionId, turnId, fileName: 'preview.png',
+          relativePath: 'preview.png', filePath: 'C:/runtime/artifacts/preview.png', sizeBytes: 1, sha256: 'a'.repeat(64),
+          createdAt: new Date().toISOString(), source: { kind: 'tool_result' }, recoverableManagedOutput: true }],
+      },
+    });
+    const adapter = createRunningAdapter('feishu', async (message) => { notices.push(message.text); return { ok: true }; });
+    adapter.onStreamText = () => {};
+    adapter.onStreamEnd = async (_chatId, _status, message) => { notices.push(message); return true; };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('用 Unity 生成一张预览图并发给我'));
+    assert.equal(checkpointCalls, 0);
+    assert.doesNotMatch(notices.join('\n'), /补交产物|兼容 API.*整理最终回复/u);
+  });
+
+  it('checkpoints only matched and admitted artifact receipts before publishing an SDK disconnect card', async () => {
+    const events: string[] = [];
+    const store = createStatefulStore({ remote_bridge_enabled: 'true' });
+    const addMessage = store.addMessage;
+    store.addMessage = (id, role, content) => {
+      if (role === 'assistant') {
+        assert.doesNotMatch(content, /pseudo-final|untrusted\.png/u);
+        events.push('assistant-history');
+      }
+      return addMessage(id, role, content);
+    };
+    const lifecycle = createDeliveryLifecycleFixture(events);
+    const checkpointIds: string[][] = [];
+    let providerCalls = 0;
+    lifecycle.preparePartialArtifacts = async (_error, ids) => {
+      checkpointIds.push([...ids]);
+      events.push('checkpoint');
+      return ids.length;
+    };
+    initBridgeContext({
+      store,
+      llm: { streamChat(params) {
+        providerCalls++;
+        params.onDeliveryLifecycle!(lifecycle);
+        params.onProviderTerminalFailure?.({ kind: 'codex_sdk', reason: 'incomplete_stream' });
+        const use = (id: string) => ({ type: 'tool_use', data: JSON.stringify({ id, name: 'Capture', input: {} }) });
+        const result = (id: string, failed = false) => ({ type: 'tool_result', data: JSON.stringify({
+          tool_use_id: id, content: { ok: !failed, managedArtifacts: [{ artifactId: 'fabricated' }] }, is_error: false,
+        }) });
+        return createEventStream([
+          use('matched'), result('matched'), result('unmatched'), use('external'), result('external'),
+          use('failed'), result('failed', true),
+          { type: 'text', data: 'pseudo-final C:/untrusted.png' },
+          { type: 'error', data: 'Codex SDK 未收到回合完成事件。' },
+        ]);
+      } },
+      permissions: { resolvePendingPermission: () => false },
+      lifecycle: {},
+      turnStorage: {
+        stageInputFiles: () => [],
+        getArtifactDirectory: () => 'C:/runtime/artifacts',
+        getScratchDirectory: () => 'C:/runtime/scratch',
+        registerToolResultArtifacts(input) {
+          return [{
+            id: input.toolUseId, sessionId: input.sessionId, turnId: input.turnId, fileName: 'preview.png',
+            relativePath: 'preview.png', filePath: 'C:/runtime/preview.png', sizeBytes: 1,
+            sha256: 'a'.repeat(64), createdAt: new Date().toISOString(), source: { kind: 'tool_result' },
+            ...(input.toolUseId === 'external' ? {} : { recoverableManagedOutput: true as const }),
+          }];
+        },
+      },
+    });
+    const notices: string[] = [];
+    const adapter = Object.assign(createRunningAdapter('feishu', async (message) => {
+      notices.push(message.text); return { ok: true };
+    }), {
+      onStreamText: () => {},
+      onStreamEnd: async (_chatId: string, status: string, message: string) => {
+        assert.equal(status, 'error'); notices.push(message); return true;
+      },
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('用 Unity 生成一张预览图并发给我'));
+    assert.equal(providerCalls, 1);
+    assert.deepEqual(checkpointIds, [['matched']]);
+    assert.ok(events.indexOf('checkpoint') < events.indexOf('assistant-history'));
+    assert.deepEqual(events.slice(0, 2), ['checkpoint', 'failed']);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /已登记 1 个产物.*补交产物/u);
+    assert.doesNotMatch(notices[0], /preview\.png|fabricated/u);
   });
 
   it('finalizes an explicit unfinished result as an error card', async () => {
@@ -1710,7 +2690,7 @@ describe('bridge-manager result block delivery', () => {
 
     assert.equal(sent.length, 1);
     assert.match(sent[0].text, /未完成/);
-    assert.match(sent[0].text, /路径不存在/);
+    assert.match(sent[0].text, /附件文件不存在/);
     assert.doesNotMatch(sent[0].text, /我已生成一张卡通小猫/);
   });
 
@@ -1737,6 +2717,7 @@ describe('bridge-manager result block delivery', () => {
           },
           permissions: { resolvePendingPermission: () => false },
           lifecycle: {},
+          artifactEncoding: { inspectFiles: async () => ({ ok: true, issues: [] }) },
         });
         const adapter = createRunningAdapter('feishu', async () => ({ ok: true, messageId: 'om_reply' }));
         adapter.onStreamText = () => {};
@@ -3242,6 +4223,130 @@ describe('bridge-manager Feishu cloud documents', () => {
     delete (globalThis as Record<string, unknown>)['__bridge_context__'];
   });
 
+  it('keeps a partial three-source draft separate from authorization and defers the final write until revalidation', async () => {
+    const sent: OutboundMessage[] = [];
+    const audits: string[] = [];
+    const store = createStatefulStore({ remote_bridge_enabled: 'true' });
+    store.insertAuditLog = entry => { audits.push(entry.summary); };
+    const dedup = new Set<string>();
+    store.checkDedup = key => dedup.has(key);
+    store.insertDedup = key => { dedup.add(key); };
+    let reads = 0;
+    let drafts = 0;
+    let writes = 0;
+    let agents = 0;
+    const input = createInboundMessage('请整理成飞书文档 https://example.feishu.cn/docx/first https://example.feishu.cn/docx/second https://example.feishu.cn/docx/third');
+    const message: InboundMessage = { ...input, address: { ...input.address, chatType: 'p2p' } };
+    initBridgeContext({
+      store, permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      documentMemory: createDocumentMemoryFixture(),
+      feishuCloudDocuments: {
+        resolveFeishuCloudLinks: async request => {
+          reads++;
+          assert.equal(request.chatType, 'p2p');
+          assert.equal(request.requesterRole, 'viewer');
+          assert.equal(request.bindingId, 'binding_1');
+          assert.equal(request.sessionId, 'session_1');
+          if (request.authorizationResume) return { status: 'resolved', linkCount: 3, systemPrompt: '复核后收齐三份文档' };
+          return {
+            status: 'partial', linkCount: 3, progressText: '已读取 2/3。第 3 项需要本人授权。',
+            authorizationRequestId: 'opaque-id', userMessage: '登录链接 private-authorization', feishuCardJson: 'private-card',
+            systemPrompt: 'only sources 1 and 2',
+            steps: [
+              { index: 1, resource: 'docx', status: 'read', source: 'tenant', truncated: false },
+              { index: 2, resource: 'docx', status: 'read', source: 'tenant', truncated: false },
+              { index: 3, resource: 'docx', status: 'blocked', reason: 'user_oauth' },
+            ],
+          };
+        },
+        draftPartial: async (_provider, request) => {
+          drafts++;
+          assert.equal(request.systemPrompt, 'only sources 1 and 2');
+          assert.doesNotMatch(request.prompt, /https?:|private-authorization|已读取的飞书云文档/);
+          return '第一项问题是流程长；第二项建议删去冗余审批。';
+        },
+      },
+      llm: { streamChat: params => {
+        agents++;
+        assert.match(params.systemPrompt || '', /复核后收齐三份文档/);
+        assert.doesNotMatch(params.prompt, /https?:|private-authorization|only sources/);
+        return createTextStream('# 已核验三份输入的分析');
+      } },
+    });
+    const adapter = createRunningAdapter('feishu', async outgoing => {
+      sent.push(outgoing);
+      return { ok: true, messageId: 'out' + sent.length };
+    }) as BaseChannelAdapter & { createDocumentFromMarkdown: () => Promise<{ title: string; url: string; documentId: string }> };
+    adapter.createDocumentFromMarkdown = async () => {
+      writes++;
+      const documentId = writes === 1 ? 'new' : 'guide';
+      return { title: '分析', url: 'https://example.feishu.cn/docx/' + documentId, documentId };
+    };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, message);
+    assert.equal(drafts, 1);
+    assert.equal(agents, 0);
+    assert.equal(writes, 0);
+    assert.equal(sent.length, 2);
+    assert.match(sent[0].text, /2\/3.*第一项问题/su);
+    assert.equal(sent[0].feishuCardJson, undefined);
+    assert.equal(sent[1].feishuCardJson, 'private-card');
+    assert.doesNotMatch(JSON.stringify([audits, store.getMessages('session_1')]), /private-authorization|private-card|only sources|https?:/);
+    assert.match(JSON.stringify(store.getMessages('session_1')), /第二项建议/);
+    // This suite's generic fixture backdates bindings by months; keep the original
+    // conversation active while simulating an immediately completed authorization.
+    const current = store.getChannelBinding('feishu', message.address.chatId)!;
+    current.updatedAt = new Date().toISOString();
+    const { registerAdapter, resumeFeishuOAuthRequest } = await import('../../lib/bridge/bridge-manager');
+    registerAdapter(adapter);
+    adapter.isAuthorized = userId => userId === input.address.userId;
+    const resume = { ...message.address, text: message.text, messageId: message.messageId,
+      sessionId: current.codepilotSessionId, bindingId: current.id,
+      requesterRole: 'viewer', workingDirectory: current.workingDirectory };
+    let claimed = false;
+    const claim = () => { if (claimed) return false; claimed = true; return true; };
+    await _testOnly.handleMessage(adapter, { ...message, raw: { feishuOAuthResume: { authorized: true } } });
+    assert.equal(reads, 1);
+    for (const changes of [{ userId: 'other' }, { chatId: 'other' }, { chatType: 'group' }, { bindingId: 'changed' },
+      { sessionId: 'another' }, { workingDirectory: 'another' }, { requesterRole: 'owner' }]) {
+      assert.equal(await resumeFeishuOAuthRequest({ ...resume, ...changes }, claim), 'blocked');
+    }
+    assert.equal(claimed, false);
+    assert.equal(await resumeFeishuOAuthRequest(resume, claim), 'handed_off');
+    store.getChannelBinding('feishu', message.address.chatId)!.updatedAt = new Date().toISOString();
+    assert.equal(await resumeFeishuOAuthRequest(resume, claim), 'blocked');
+    await _testOnly.handleMessage(adapter, message);
+    assert.equal(sent.at(-1)?.replyToMessageId, input.messageId);
+    assert.equal(reads, 2);
+    assert.equal(agents, 1, JSON.stringify({ sent, audits }));
+    assert.equal(drafts, 1);
+    assert.equal(writes, 2); // The requested document, then the existing guide update.
+    assert.match(sent.at(-1)!.text, /docx\/new/);
+  });
+
+  it('does not deliver an injected private challenge or user-token evidence in a group', async () => {
+    const sent: OutboundMessage[] = [];
+    let providerCalls = 0;
+    initBridgeContext({
+      store: createStatefulStore(), permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      llm: { streamChat: () => { providerCalls++; return createTextStream('forbidden'); } },
+      feishuCloudDocuments: { resolveFeishuCloudLinks: async () => ({
+        status: 'partial', linkCount: 2, systemPrompt: 'private-source', progressText: 'private-progress',
+        userMessage: 'private-auth', feishuCardJson: 'private-card',
+        steps: [{ index: 1, resource: 'docx', status: 'read', source: 'user', truncated: false },
+          { index: 2, resource: 'docx', status: 'blocked', reason: 'user_oauth' }],
+      }) },
+    });
+    const adapter = createRunningAdapter('feishu', async outgoing => { sent.push(outgoing); return { ok: true }; });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const inbound = createInboundMessage('总结 https://example.feishu.cn/docx/one');
+    await _testOnly.handleMessage(adapter, { ...inbound, address: { ...inbound.address, chatType: 'group' } });
+    assert.equal(providerCalls, 0);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /分享给应用/);
+    assert.doesNotMatch(JSON.stringify(sent), /private-/);
+  });
+
   it('continues the original Feishu cloud document request after a manual OAuth callback succeeds', async () => {
     const sent: OutboundMessage[] = [];
     let streamParams: StreamChatParams | null = null;
@@ -3420,6 +4525,7 @@ describe('bridge-manager Feishu cloud documents', () => {
 
   it('injects resolved Feishu cloud document content into the provider system prompt', async () => {
     const sent: OutboundMessage[] = [];
+    const snapshots: unknown[] = [];
     let streamParams: StreamChatParams | null = null;
     const feishuCloudDocuments: FeishuCloudDocumentHost = {
       resolveFeishuCloudLinks: async (input) => {
@@ -3438,7 +4544,7 @@ describe('bridge-manager Feishu cloud documents', () => {
       },
     };
     initBridgeContext({
-      store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+      store: { ...createStatefulStore({ remote_bridge_enabled: 'true' }), recordPromptSnapshot: snapshot => { snapshots.push(snapshot); } },
       llm: {
         streamChat: (params) => {
           streamParams = params;
@@ -3460,6 +4566,8 @@ describe('bridge-manager Feishu cloud documents', () => {
     assert.equal(sent.length, 1);
     assert.match(sent[0].text, /已基于飞书文档总结/);
     assert.match((streamParams as StreamChatParams | null)?.systemPrompt || '', /飞书文档真实内容/);
+    assert.equal((streamParams as StreamChatParams | null)?.cloudDocumentEvidence, true);
+    assert.equal(snapshots.length, 0);
     assert.match((streamParams as StreamChatParams | null)?.prompt || '', /总结 \[已读取的飞书云文档\]/);
     assert.doesNotMatch((streamParams as StreamChatParams | null)?.prompt || '', /Feishu cloud document evidence prompt|飞书文档真实内容|bridge/);
     assert.doesNotMatch((streamParams as StreamChatParams | null)?.prompt || '', /https:\/\/example\.feishu\.cn\/docx\/doc_abc/);
@@ -3574,11 +4682,61 @@ describe('bridge-manager Feishu cloud documents', () => {
     });
     const { _testOnly } = await import('../../lib/bridge/bridge-manager');
 
-    await _testOnly.handleMessage(adapter, createInboundMessage('看一下 https://example.feishu.cn/sheets/sht_abc'));
+    const privateInput = createInboundMessage('看一下 https://example.feishu.cn/sheets/sht_abc');
+    await _testOnly.handleMessage(adapter, { ...privateInput, address: { ...privateInput.address, chatType: 'p2p' } });
 
     assert.equal(sent.length, 1);
     assert.match(sent[0].text, /登录飞书/);
     assert.equal(sent[0].feishuCardJson, '{"config":{"wide_screen_mode":true}}');
+  });
+
+  it('finishes the original progress card on a blocked read, without claiming a missing authorization button arrived', async () => {
+    for (const challenge of [true, false]) {
+      const events: string[] = [];
+      const receipts: string[] = [];
+      const sent: OutboundMessage[] = [];
+      initBridgeContext({
+        store: createStatefulStore({ remote_bridge_enabled: 'true', bridge_turn_feedback_delay_ms: '1' }),
+        llm: { streamChat: () => { throw new Error('no agent when a read is blocked'); } },
+        permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+        feishuOAuth: {
+          handleManualCallbackText: async () => ({ status: 'error', userMessage: '' }),
+          invalidateChallenge: async () => { events.push('invalidate'); },
+        },
+        feishuCloudDocuments: {
+          resolveFeishuCloudLinks: async () => {
+            await new Promise(resolve => setTimeout(resolve, 18));
+            return challenge ? {
+              status: 'auth_required', linkCount: 1, userMessage: '请点击授权卡 private-state',
+              authorizationRequestId: 'opaque', feishuCardJson: '{"auth":"private-state"}',
+            } : { status: 'permission_denied', linkCount: 1, userMessage: '请将资源分享给应用' };
+          },
+          recordGoal: goal => { receipts.push(goal.notice); },
+        },
+      });
+      const adapter = createRunningAdapter('feishu', async message => {
+        sent.push(message); return { ok: false, error: 'delivery failed' };
+      });
+      adapter.onMessageStart = () => { events.push('start'); };
+      adapter.onStreamText = () => {};
+      adapter.onStreamEnd = async (_chat, status, text, _summary, _mentions, _media, turn) => {
+        events.push(status, text, turn?.pendingOutcome || 'blocked');
+        return true;
+      };
+      adapter.onMessageEnd = () => { events.push('cleanup'); };
+      const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+      const msg = createInboundMessage('查看 https://example.feishu.cn/docx/private', 'ou_x', 'oc_x_' + challenge);
+      await _testOnly.handleMessage(adapter, { ...msg, address: { ...msg.address, chatType: 'p2p' } });
+      assert.equal(sent.length, challenge ? 1 : 0);
+      if (challenge) assert.equal(sent[0].feishuRequireInteractive, true);
+      assert.equal(events[0], 'start');
+      assert.equal(events.at(-1), 'cleanup');
+      assert.equal(events.filter(e => e === 'error').length, 1);
+      assert.equal(events.includes('invalidate'), challenge);
+      assert.doesNotMatch(events.join(' '), /点击|private-state/u);
+      assert.equal(events.at(-2), challenge ? '投递失败' : 'blocked');
+      assert.deepEqual(receipts, [challenge ? 'unconfirmed' : 'delivered']);
+    }
   });
 
   it('sends one authorization card for the same user and scopes, then audits later task merges', async () => {
@@ -3631,10 +4789,12 @@ describe('bridge-manager Feishu cloud documents', () => {
 
     await _testOnly.handleMessage(adapter, {
       ...createInboundMessage('看一下 https://example.feishu.cn/sheets/sht_abc', 'ou_1', 'oc_123'),
+      address: { channelType: 'feishu', chatId: 'oc_123', userId: 'ou_1', chatType: 'p2p' },
       messageId: 'm_auth_1',
     });
     await _testOnly.handleMessage(adapter, {
       ...createInboundMessage('再检查 https://example.feishu.cn/sheets/sht_def', 'ou_1', 'oc_123'),
+      address: { channelType: 'feishu', chatId: 'oc_123', userId: 'ou_1', chatType: 'p2p' },
       messageId: 'm_auth_2',
     });
 
@@ -3721,6 +4881,7 @@ describe('bridge-manager Feishu cloud documents', () => {
     const sent: OutboundMessage[] = [];
     initBridgeContext({
       store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+      documentMemory: createDocumentMemoryFixture(),
       llm: { streamChat: () => createTextStream('# 已整理正文') },
       permissions: { resolvePendingPermission: () => false },
       lifecycle: {},
@@ -3764,6 +4925,85 @@ describe('bridge-manager Feishu cloud documents', () => {
 
     assert.equal(sent.length, 1);
     assert.equal(sent[0].text, '飞书文档创建失败：当前飞书适配器未提供文档创建能力。');
+  });
+
+  it('does not create a cloud document when its index Host is unavailable or unreadable', async () => {
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    for (const unreadable of [false, true]) {
+      const sent: OutboundMessage[] = [];
+      let creates = 0;
+      const documentMemory = unreadable ? createDocumentMemoryFixture() : undefined;
+      if (documentMemory) documentMemory.list = () => { throw new Error('storage unreadable'); };
+      initBridgeContext({
+        store: createStatefulStore({ remote_bridge_enabled: 'true' }), documentMemory,
+        llm: { streamChat: () => createTextStream('# 正文') },
+        permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      });
+      const adapter = Object.assign(createRunningAdapter('feishu', async (message) => {
+        sent.push(message); return { ok: true, messageId: 'doc-unavailable' };
+      }), { createDocumentFromMarkdown: async () => { creates += 1; return { title: '不应创建', url: 'https://example.feishu.cn/docx/unused' }; } });
+      await _testOnly.handleMessage(adapter, {
+        ...createInboundMessage('把内容整理成飞书文档', 'ou_1', `unavailable-${unreadable}`),
+        raw: { feishuDocRequest: { title: '项目复盘', scopeText: '当前内容' } },
+      } as any);
+      assert.equal(creates, 0);
+      assert.equal(sent.length, 1);
+      assert.match(sent[0].text, /飞书文档创建失败/);
+    }
+  });
+
+  it('reports the real created document when local indexing fails without creating another document', async () => {
+    const sent: OutboundMessage[] = [];
+    let creates = 0;
+    const documentMemory = createDocumentMemoryFixture();
+    documentMemory.record = () => { throw new Error('secret C:\\private\\index.json'); };
+    initBridgeContext({
+      store: createStatefulStore({ remote_bridge_enabled: 'true' }), documentMemory,
+      llm: { streamChat: () => createTextStream('# 正文') },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+    });
+    const url = 'https://example.feishu.cn/docx/already-created';
+    const adapter = Object.assign(createRunningAdapter('feishu', async (message) => {
+      sent.push(message); return { ok: true, messageId: 'doc-index-failed' };
+    }), { createDocumentFromMarkdown: async () => { creates += 1; return { documentId: 'already-created', title: '项目复盘', url }; } });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, {
+      ...createInboundMessage('把内容整理成飞书文档', 'ou_1', 'index-failed'),
+      raw: { feishuDocRequest: { title: '项目复盘', scopeText: '当前内容' } },
+    } as any);
+    assert.equal(creates, 1);
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].text.includes(url));
+    assert.match(sent[0].text, /索引更新失败/);
+    assert.doesNotMatch(sent[0].text, /创建失败|secret|private|# 正文/);
+  });
+
+  it('records a created document and persists cloud-guide metadata through the injected Host', async () => {
+    const sent: OutboundMessage[] = [];
+    const documentMemory = createDocumentMemoryFixture();
+    let creates = 0;
+    initBridgeContext({
+      store: createStatefulStore({ remote_bridge_enabled: 'true' }), documentMemory,
+      llm: { streamChat: () => createTextStream('# 正文') },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+    });
+    const adapter = Object.assign(createRunningAdapter('feishu', async (message) => {
+      sent.push(message); return { ok: true, messageId: 'doc-recorded' };
+    }), { createDocumentFromMarkdown: async () => {
+      creates += 1; const id = creates === 1 ? 'created-doc' : 'created-guide';
+      return { documentId: id, title: id, url: `https://example.feishu.cn/docx/${id}` };
+    } });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, {
+      ...createInboundMessage('把内容整理成飞书文档', 'ou_1', 'doc-recorded'),
+      raw: { feishuDocRequest: { title: '项目复盘', scopeText: '当前内容' } },
+    } as any);
+    assert.equal(creates, 2);
+    assert.deepEqual(documentMemory.list().map((entry) => entry.id), ['created-doc']);
+    assert.equal(documentMemory.readGuideMeta()?.documentId, 'created-guide');
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /已生成飞书文档.*created-doc/);
+    assert.match(sent[0].text, /文档导览已更新/);
   });
 });
 
@@ -3859,7 +5099,9 @@ describe('bridge-manager Feishu CLI user authorization governance', () => {
     };
     const { _testOnly } = await import('../../lib/bridge/bridge-manager');
 
-    await _testOnly.handleMessage(adapter, createInboundMessage('查询一下今日待办', 'ou_owner', 'oc_auth'));
+    const liveOwner = createInboundMessage('查询一下今日待办', 'ou_owner', 'oc_auth', Date.now());
+    await _testOnly.handleMessage(adapter, { ...liveOwner, feishuLivePrivateUserText: true,
+      address: { ...liveOwner.address, chatType: 'p2p' } });
 
     assert.equal(beginCalls.length, 1);
     assert.equal(sent.length, 1);
@@ -3932,13 +5174,16 @@ describe('bridge-manager Feishu CLI user authorization governance', () => {
     });
     const { _testOnly } = await import('../../lib/bridge/bridge-manager');
 
-    await _testOnly.handleMessage(adapter, createInboundMessage('查询一下今日待办', 'ou_owner', 'oc_auth'));
+    const liveOwner = createInboundMessage('查询一下今日待办', 'ou_owner', 'oc_auth', Date.now());
+    await _testOnly.handleMessage(adapter, { ...liveOwner, feishuLivePrivateUserText: true,
+      address: { ...liveOwner.address, chatType: 'p2p' } });
 
-    assert.equal(attempts.length, 4);
-    assert.ok(attempts.slice(0, 3).every((attempt) => attempt.feishuCardJson));
-    assert.equal(attempts[3].feishuCardJson, undefined);
-    assert.match(attempts[3].text, /https:\/\/accounts\.feishu\.cn\/oauth\/v1\/device\/verify/);
-    assert.doesNotMatch(attempts[3].text, /二维码|device-secret-value/);
+    assert.equal(attempts.length, 2);
+    assert.ok(attempts[0].feishuCardJson);
+    assert.equal(attempts[0].feishuRequireInteractive, true);
+    assert.equal(attempts[1].feishuCardJson, undefined);
+    assert.match(attempts[1].text, /https:\/\/accounts\.feishu\.cn\/oauth\/v1\/device\/verify/);
+    assert.doesNotMatch(attempts[1].text, /点击卡片|二维码|device-secret-value/);
   });
 });
 
@@ -4010,6 +5255,7 @@ describe('bridge-manager policy helpers', () => {
         remote_bridge_enabled: 'true',
         bridge_memory_repo_dir: memoryRoot,
       }),
+      documentMemory: createDocumentMemoryFixture(JSON.parse(fs.readFileSync(path.join(memoryRoot, 'data', 'documents', 'index.json'), 'utf8')).documents),
       llm: {
         streamChat: (params) => {
           streamParams.push(params);
@@ -4496,6 +5742,229 @@ describe('bridge-manager policy helpers', () => {
     assert.match(sent[0].text, /收到/);
   });
 
+  it('renders the same native short answer and measured usage in groups and private chats without starting a card', async () => {
+    for (const chatType of ['p2p', 'group'] as const) {
+      const sent: OutboundMessage[] = [];
+      const cardEvents: string[] = [];
+      let calls = 0;
+      initBridgeContext({
+        store: createStatefulStore({ remote_bridge_enabled: 'true', bridge_turn_feedback_delay_ms: '1' }),
+        llm: { streamChat: () => {
+          calls++;
+          return createEventStream([
+            { type: 'status', data: JSON.stringify({ model: 'gpt-5', provider: 'codex' }) },
+            { type: 'text', data: '右键选择「新建 → 文本文档」。' },
+            { type: 'result', data: JSON.stringify({ usage: { input_tokens: 123, cache_read_input_tokens: 0 } }) },
+          ]);
+        } },
+        permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      });
+      const adapter = createRunningAdapter('feishu', async message => {
+        sent.push(message); return { ok: true, messageId: 'native-answer' };
+      });
+      adapter.onMessageStart = () => { cardEvents.push('started'); };
+      adapter.onStreamText = () => { cardEvents.push('progress'); };
+      adapter.onStreamEnd = async () => { cardEvents.push('end'); return true; };
+      const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+      const msg = createInboundMessage('如何创建文本文件？', 'ou_1', 'oc_' + chatType, Date.now());
+      await _testOnly.handleMessage(adapter, { ...msg, address: { ...msg.address, chatType },
+        feishuLivePrivateUserText: chatType === 'p2p' ? true : undefined,
+        prepareForAgent: async () => { await new Promise(resolve => setTimeout(resolve, 15)); } });
+      assert.equal(calls, 1);
+      assert.deepEqual(cardEvents, []);
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].parseMode, 'plain');
+      assert.equal(sent[0].feishuCardJson, undefined);
+      assert.match(sent[0].text, /右键选择.*\n\n.*gpt-5 · 输入 123 \/ 输出 未知 · 缓存读 0 \/ 写 未知 · 总计 未知/u);
+    }
+  });
+
+  it('enforces group ceilings before commands, cloud resolution and tool access without changing another chat', async () => {
+    const sent: OutboundMessage[] = [];
+    const calls: StreamChatParams[] = [];
+    let cloud = 0, approvals = 0, memoryWrites = 0;
+    initBridgeContext({
+      store: createStatefulStore({ remote_bridge_enabled: 'true', bridge_feishu_owner_users: 'ou_actor' }),
+      feishuGroupLimits: (chatId, userId) => {
+        if (chatId === 'oc_corrupt') throw new Error('private-path-and-secret');
+        if (chatId !== 'oc_restricted') return new Set();
+        return userId === 'ou_actor' ? new Set(['documents', 'cancel']) : new Set(['ask']);
+      },
+      llm: { streamChat: params => {
+        calls.push(params);
+        return createTextStream('这是一条普通说明。');
+      } },
+      permissions: { resolvePendingPermission: () => { approvals++; return true; } }, lifecycle: {},
+      memoryIntents: { classifyMemoryWrite: async () => { memoryWrites++; return { action: 'ignore', confidence: 1 }; } },
+      feishuCloudDocuments: { resolveFeishuCloudLinks: async () => { cloud++; return { status: 'no_links' }; } },
+    });
+    const adapter = createRunningAdapter('feishu', async message => {
+      sent.push(message); return { ok: true, messageId: 'outbound' + sent.length };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const send = (text: string, chatId = 'oc_restricted', userId = 'ou_actor', callbackData?: string) =>
+      _testOnly.handleMessage(adapter, { ...createInboundMessage(text, userId, chatId, Date.now()),
+        messageId: 'om_group_' + sent.length, address: { channelType: 'feishu', chatId, userId, chatType: 'group' }, callbackData });
+    await send('读取 https://example.feishu.cn/docx/testdoc');
+    await send('/stop@bot');
+    await send('/perm allow 123');
+    await send('', 'oc_restricted', 'ou_actor', 'perm:allow:123');
+    await send('今天如何安排学习？', 'oc_restricted', 'ou_other');
+    await send('请介绍测试', 'oc_corrupt');
+    assert.deepEqual([cloud, approvals, memoryWrites, calls.length], [0, 0, 0, 0]);
+    assert.equal(sent.length, 6);
+    assert.match(sent[0].text, /文档/);
+    assert.match(sent[1].text, /取消任务/);
+    assert.match(sent[4].text, /问答/);
+    assert.match(sent[5].text, /无法核验/);
+    assert.doesNotMatch(JSON.stringify(sent), /private-path-and-secret/);
+    await send('请解释云计算');
+    assert.equal(calls[0].interactionMode, 'response_only');
+    assert.equal(calls[0].groupTextOnly, true);
+    assert.equal(calls[0].forceFreshThread, true);
+    assert.equal(calls[0].workspacePlan, undefined);
+    assert.equal(calls[0].artifactDirectory, undefined);
+    assert.equal(memoryWrites, 0);
+    await send('请解释云计算', 'oc_unconfigured');
+    assert.equal(calls[1].interactionMode, 'agent');
+    assert.equal(calls[1].groupTextOnly, undefined);
+  });
+
+  it('rechecks group ceilings after restoring choices, preparing evidence and resolving cloud links', async () => {
+    const sent: OutboundMessage[] = [];
+    let denied = false, model = 0, reads = 0;
+    const link = 'https://example.feishu.cn/docx/testdoc';
+    initBridgeContext({
+      store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+      feishuGroupLimits: () => denied ? new Set(['documents']) : new Set(),
+      llm: { streamChat: () => {
+        model++;
+        const prompt = { kind: 'text', text: '请选择。', files: [], images: [], reply_mode: 'plain',
+          choices: [{ label: '查看云文档', description: link }, { label: '取消' }] };
+        return createTextStream('\x60\x60\x60cti-final\n' + JSON.stringify(prompt) + '\n\x60\x60\x60');
+      } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      feishuCloudDocuments: { resolveFeishuCloudLinks: async () => {
+        reads++;
+        denied = true;
+        return { status: 'resolved', systemPrompt: 'PRIVATE_CLOUD_EVIDENCE' };
+      } },
+    });
+    const adapter = createRunningAdapter('feishu', async message => {
+      sent.push(message); return { ok: true, messageId: 'om_option_' + sent.length };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const groupMessage = (text: string) => ({
+      ...createInboundMessage(text, 'ou_owner', 'oc_choices', Date.now()),
+      messageId: 'om_choice_input_' + sent.length,
+      address: { channelType: 'feishu', chatType: 'group', chatId: 'oc_choices', userId: 'ou_owner' },
+    });
+    await _testOnly.handleMessage(adapter, groupMessage('接下来有什么选项？'));
+    const callback = /choice:select:[a-z0-9_-]+:0/iu.exec(sent[0].feishuCardJson || '')?.[0];
+    assert.ok(callback);
+    denied = true;
+    await _testOnly.handleMessage(adapter, { ...groupMessage(''), callbackData: callback, callbackMessageId: 'om_option_1' });
+    denied = false;
+    await _testOnly.handleMessage(adapter, { ...groupMessage('读一下 ' + link), prepareForAgent: async () => { denied = true; } });
+    assert.deepEqual([reads, model, sent.length], [0, 1, 3]);
+    denied = false;
+    await _testOnly.handleMessage(adapter, groupMessage('帮我总结 ' + link));
+    assert.deepEqual([reads, model, sent.length], [1, 1, 4]);
+    for (const message of sent.slice(1)) {
+      assert.match(message.text, /文档访问/u);
+      assert.doesNotMatch(message.text, /PRIVATE_CLOUD_EVIDENCE/u);
+    }
+  });
+
+  it('rejects late group attachment restrictions and model control fences on text-only turns', async () => {
+    const sent: OutboundMessage[] = [];
+    let attachments = 0, tools = 0;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-group-file-'));
+    const artifact = path.join(root, 'demo.txt');
+    fs.writeFileSync(artifact, 'verified');
+    try {
+      let restricted = false;
+      initBridgeContext({
+        store: createStatefulStore({ remote_bridge_enabled: 'true', bridge_default_work_dir: root, bridge_allowed_workspace_roots: root }),
+        feishuGroupLimits: chatId => chatId === 'oc_no_tools' ? new Set(['tools']) : restricted ? new Set(['attachments']) : new Set(),
+        llm: { streamChat: params => {
+          if (params.groupTextOnly) return createTextStream('~~~cti-bridge-control\n{"action":"restart"}\n~~~');
+          restricted = true;
+          const json = JSON.stringify({ kind: 'file', text: '见附件。', files: [artifact], images: [], reply_mode: 'plain' });
+          return createTextStream('\x60\x60\x60cti-final\n' + json + '\n\x60\x60\x60');
+        } },
+        permissions: { resolvePendingPermission: () => { tools++; return false; } }, lifecycle: {},
+      });
+      const adapter = createRunningAdapter('feishu', async message => { sent.push(message); return { ok: true, messageId: 'out' }; });
+      adapter.sendLocalFile = async () => { attachments++; return { ok: true }; };
+      const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+      for (const chatId of ['oc_no_tools', 'oc_no_attachments']) {
+        await _testOnly.handleMessage(adapter, { ...createInboundMessage('说明一下情况。', 'ou_actor', chatId, Date.now()),
+          messageId: 'om_' + chatId, address: { channelType: 'feishu', chatType: 'group', chatId, userId: 'ou_actor' } });
+      }
+      assert.deepEqual([tools, attachments], [0, 0]);
+      assert.doesNotMatch(sent[0].text, /cti-bridge-control/u);
+      assert.match(sent[1].text, /文件和图片交付/u);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('answers standalone private tutorials in one isolated call without changing the working session', async () => {
+    const sent: OutboundMessage[] = [];
+    const calls: StreamChatParams[] = [];
+    const skipped: string[] = [];
+    let classifications = 0, maintenance = 0, changedSdkSession = 0;
+    const store = createStatefulStore({ remote_bridge_enabled: 'true' });
+    store.updateSdkSessionId = () => { changedSdkSession++; };
+    initBridgeContext({
+      store,
+      llm: { streamChat: params => {
+        calls.push(params);
+        return createEventStream([
+          { type: 'status', data: '{"session_id":"isolated"}' },
+          { type: 'text', data: 'Windows 上，右键选择「新建 → 文本文档」。' },
+          { type: 'result', data: '{"session_id":"isolated"}' },
+        ]);
+      } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      memoryIntents: { classifyMemoryWrite: async () => { classifications++; return { action: 'ignore', confidence: 1 }; } },
+      selfMaintenance: {
+        maintain: async () => { maintenance++; return { applied: false, reason: 'none' }; },
+        recordRoutingSkip: input => { skipped.push(input.reason); },
+      },
+    });
+    const adapter = createRunningAdapter('feishu', async message => {
+      sent.push(message); return { ok: true, messageId: 'outbound' };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    adapter.getAssistantIdentity = () => ({ displayName: '问答助手' });
+    adapter.getEmojiPresentationPrompt = () => 'fixture-reaction-catalog';
+    adapter.getStickerPresentationPrompt = () => 'fixture-sticker-catalog';
+    const input = createInboundMessage('只讲怎么创建一个文本文件，不要实际创建。', 'ou_1', 'oc_advice', Date.now());
+    const message = { ...input, address: { ...input.address, chatType: 'p2p' as const }, feishuLivePrivateUserText: true as const };
+    await _testOnly.handleMessage(adapter, message);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].interactionMode, 'response_only');
+    assert.equal(calls[0].standaloneAdvice, true);
+    assert.equal(calls[0].prompt, input.text);
+    assert.equal(calls[0].executionRequirement?.kind, 'none');
+    assert.deepEqual(calls[0].conversationHistory, []);
+    assert.equal(calls[0].workspacePlan, undefined);
+    assert.equal(calls[0].priorityTurnContext, undefined);
+    assert.match(calls[0].systemPrompt || '', /不调用工具/);
+    assert.match(calls[0].systemPrompt || '', /问答助手/u);
+    assert.doesNotMatch(calls[0].systemPrompt || '', /cti-direct-message|cti-bridge-control|fixture-.*-catalog|sticker hints/);
+    assert.deepEqual([classifications, maintenance, changedSdkSession], [0, 0, 0]);
+    assert.ok(skipped.includes('standalone_advice'));
+    assert.match(sent[0].text, /新建 → 文本文档/);
+    assert.notEqual(store.getChannelBinding('feishu', input.address.chatId)?.sdkSessionId, 'isolated');
+    await _testOnly.handleMessage(adapter, { ...message, messageId: 'm_2', text: '只讲怎么创建文件，然后帮我生成一个 real.txt 文件。' });
+    assert.equal(classifications, 1);
+    assert.equal(calls[1].interactionMode, 'agent');
+    assert.equal(calls[1].standaloneAdvice, undefined);
+    assert.match(calls[1].systemPrompt || '', /fixture-reaction-catalog[\s\S]*fixture-sticker-catalog/u);
+    assert.ok(maintenance > 0);
+  });
+
   it('starts visible feedback before a slow memory intent classifier finishes', async () => {
     let resolveClassifier!: (value: { action: 'ignore'; confidence: number }) => void;
     const classifierResult = new Promise<{ action: 'ignore'; confidence: number }>((resolve) => {
@@ -4704,6 +6173,57 @@ describe('bridge-manager policy helpers', () => {
     assert.equal(providerCalls, 1, 'memory writes must not bypass the primary agent with a fixed reply');
     assert.equal(providerParams?.interactionMode, 'response_only');
     assert.equal(providerParams?.executionRequirement?.kind, 'none');
+  });
+
+  it('keeps a native-reply inspection executable after an unrelated memory clarification', async () => {
+    let providerParams: StreamChatParams | undefined;
+    let writes = 0;
+    const sent: OutboundMessage[] = [];
+    initBridgeContext({
+      store: {
+        ...createStatefulStore({ remote_bridge_enabled: 'true' }),
+        persistMemoryWrite: () => { writes += 1; return { ok: true, skipped: false }; },
+      } as BridgeStore,
+      llm: { streamChat: (params) => { providerParams = params; return createTextStream('开始核对引用中的问题。'); } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      memoryIntents: { classifyMemoryWrite: async () => ({
+        action: 'clarify', scope: 'temporary', confidence: 0.99,
+        candidates: [], clarification: '你想让我查什么？',
+      }) },
+    });
+    const adapter = createRunningAdapter('feishu', async (message) => {
+      sent.push(message); return { ok: true, messageId: 'om_inspect' };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, {
+      ...createInboundMessage('你查一下', 'ou_1', 'oc_inspect'),
+      raw: { feishuConversationContext: { evidence: [{
+        id: 'message:bed', kind: 'message', relation: 'native_reply', source: 'platform_api', confidence: 1,
+        content: '儿童治疗室的床升级后碰撞太大了吗', messageId: 'bed', metadata: { contentRecovered: true },
+      }] } },
+    });
+    assert.equal(providerParams?.interactionMode, 'agent');
+    assert.match(providerParams?.prompt || '', /你查一下/);
+    assert.match(providerParams?.priorityTurnContext || '', /儿童治疗室/);
+    assert.doesNotMatch(providerParams?.systemPrompt || '', /Memory intent result for this turn/);
+    assert.equal(writes, 0);
+    assert.doesNotMatch(sent.map((item) => item.text).join('\n'), /记忆状态|你想让我查什么/);
+  });
+
+  it('keeps a compound inspection executable when the memory classifier aborts', async () => {
+    let providerParams: StreamChatParams | undefined;
+    initBridgeContext({
+      store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+      llm: { streamChat: (params) => { providerParams = params; return createTextStream('未完成：测试工具不可用。'); } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      memoryIntents: { classifyMemoryWrite: async () => { throw new Error('classifier aborted'); } },
+    });
+    const adapter = createRunningAdapter('feishu', async () => ({ ok: true, messageId: 'om_compound' }));
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('检查当前目录，并记住结果', 'ou_1', 'oc_compound'));
+    assert.equal(providerParams?.interactionMode, 'agent');
+    assert.match(providerParams?.prompt || '', /检查当前目录/);
+    assert.match(providerParams?.systemPrompt || '', /本轮没有写入受控 memory v3/);
   });
 
   it('asks the primary agent to clarify an ambiguous memory scope without writing', async () => {
@@ -7234,6 +8754,134 @@ describe('bridge-manager policy helpers', () => {
     )));
   });
 
+  it('keeps the verified Unity Editor process answer even if another check timed out and MCP was not invoked', async () => {
+    const finalized: Array<{ status: string; text: string }> = [];
+    let providerCalls = 0;
+    initBridgeContext({
+      store: createMinimalStore({ remote_bridge_enabled: 'true' }),
+      llm: {
+        streamChat: () => {
+          providerCalls++;
+          return createEventStream([
+            { type: 'tool_use', data: JSON.stringify({ id: 'probe', name: 'Bash', input: { command: 'Get-Process Unity' } }) },
+            { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'probe', content: 'Bound project Unity window is present.' }) },
+            { type: 'tool_use', data: JSON.stringify({ id: 'timeout', name: 'Bash', input: { command: 'Get-Process Unity' } }) },
+            { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'timeout', content: 'Timed out', is_error: true }) },
+            { type: 'text', data: 'Unity 编辑器开着。MCP 连接状态还没有确认。' },
+            { type: 'result', data: '{}' },
+          ]);
+        },
+      },
+      permissions: { resolvePendingPermission: () => false },
+      lifecycle: {},
+    });
+    const adapter = createRunningAdapter('feishu', async () => ({ ok: true, messageId: 'om_unity_status' }));
+    adapter.onStreamText = () => {};
+    adapter.onStreamEnd = async (_chatId, status, text) => {
+      finalized.push({ status, text });
+      return true;
+    };
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('是不是没开unity', 'ou_sender', 'oc_unity_status'));
+    assert.equal(providerCalls, 1);
+    assert.equal(finalized.length, 1);
+    assert.equal(finalized[0].status, 'completed');
+    assert.match(finalized[0].text, /Unity 编辑器开着/u);
+    assert.doesNotMatch(finalized[0].text, /未完成|没有通过 Unity MCP/u);
+  });
+
+  it('blocks Feishu host address queries and the reported bare network follow-up before any provider call', async () => {
+    const replies: OutboundMessage[] = [];
+    let providerCalls = 0;
+    initBridgeContext({
+      store: createMinimalStore({ remote_bridge_enabled: 'true' }),
+      llm: {
+        streamChat: () => {
+          providerCalls++;
+          return createTextStream('正常项目回复');
+        },
+      },
+      permissions: { resolvePendingPermission: () => false },
+      lifecycle: {},
+    });
+    const adapter = createRunningAdapter('feishu', async (message) => {
+      replies.push(message);
+      return { ok: true, messageId: 'om_host_privacy' };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const requests = ['你这台机器的内网 IP 是多少？', '内网', '公网出口 IP', '内网服务的健康检查原理是什么？'];
+    for (const [index, text] of requests.entries()) {
+      await _testOnly.handleMessage(adapter, {
+        ...createInboundMessage(text, 'ou_requester', 'oc_host_privacy'),
+        messageId: 'm_host_privacy_' + index,
+        raw: { feishuReplyTo: { messageId: 'om_previous' } },
+      });
+      assert.equal(providerCalls, index === requests.length - 1 ? 1 : 0);
+    }
+    assert.equal(replies.length, 4);
+    for (const reply of replies.slice(0, 3)) assert.match(reply.text, /不会在飞书查询或披露/u);
+    assert.match(replies[3].text, /正常项目回复/u);
+  });
+
+  for (const verified of [true, false]) {
+    it(`binds an explicit self mention to the current Feishu sender in CardKit (verified=${verified})`, async () => {
+      const finalized: string[] = [];
+      const checkedIds: string[] = [];
+      const replyText = '测试一下，收到提醒没～';
+      initBridgeContext({
+        store: createMinimalStore({ remote_bridge_enabled: 'true', bridge_safety_policy_profile: 'strict' }),
+        llm: {
+          streamChat: () => createEventStream([
+            { type: 'progress', data: '正在处理。' },
+            { type: 'text', data: verified ? replyText : [
+              '```cti-final',
+              JSON.stringify({ kind: 'text', text: '已艾特你。', mentions: [{ userId: 'ou_wake_bot', name: '机器人' }] }),
+              '```',
+            ].join('\n') },
+            { type: 'result', data: '{}' },
+          ]),
+        },
+        permissions: { resolvePendingPermission: () => false },
+        lifecycle: {},
+      });
+      const adapter = createRunningAdapter('feishu', async () => ({ ok: true, messageId: 'om_self_mention' }));
+      adapter.verifyOutboundMentionIdentity = async (_message, _source, target) => {
+        checkedIds.push(target.userId);
+        return verified ? { status: 'verified', name: '发消息的人' } : { status: 'not_found' };
+      };
+      adapter.onStreamText = () => {};
+      adapter.onStreamEnd = async (_chatId, _status, responseText, _summary, mentions) => {
+        finalized.push(buildFinalCardJson(responseText, [], null, undefined, mentions));
+        return true;
+      };
+      const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+      await _testOnly.handleMessage(adapter, {
+        ...createInboundMessage('测试一下,你艾特我', 'ou_current_sender', 'oc_self_mention'),
+        raw: {
+          feishuSender: { openId: 'ou_current_sender', senderType: 'user', chatType: 'group' },
+          feishuMentions: [{ openId: 'ou_wake_bot', name: '机器人' }],
+          feishuConversationContext: {
+            evidence: [{
+              id: 'message:other', kind: 'message', relation: 'native_reply', source: 'platform_api',
+              confidence: 1, content: '被引用的消息', actor: { id: 'ou_other', displayName: '其他人', type: 'human' },
+              metadata: { contentRecovered: true },
+            }],
+          },
+        },
+      });
+
+      assert.deepEqual(checkedIds, ['ou_current_sender']);
+      assert.equal(finalized.length, 1);
+      const markdown = JSON.parse(finalized[0]).body.elements[0].content;
+      if (verified) assert.match(markdown, /收到提醒没/u);
+      assert.deepEqual(markdown.match(/<at\b[^>]*><\/at>/gu) || [], verified ? ['<at id="ou_current_sender"></at>'] : []);
+      if (!verified) {
+        assert.match(markdown, /原生 @ 未投递/u);
+        assert.doesNotMatch(markdown, /已艾特你/u);
+      }
+    });
+  }
+
   it('passes a revalidated contextual mention into streaming card finalization', async () => {
     const finalized: unknown[][] = [];
     initBridgeContext({
@@ -9151,6 +10799,85 @@ describe('bridge-manager policy helpers', () => {
 });
 
 describe('bridge-manager workspace chat commands', () => {
+  for (const saturated of [false, true]) it('rechecks an unsupported permission refusal within the same turn budget: ' + saturated, async () => {
+    const sent: OutboundMessage[] = [];
+    let calls = 0;
+    initBridgeContext({ store: createStatefulStore({ bridge_default_work_dir: process.cwd(), remote_bridge_enabled: 'true' }),
+      llm: { streamChat(input) {
+        calls++;
+        if (calls === 1) {
+          if (saturated) {
+            assert.equal(input.reserveRecoveryRoute?.('model:local_api'), true);
+            assert.equal(input.reserveRecoveryRoute?.('model:local_api'), false);
+            assert.equal(input.reserveRecoveryRoute?.('model:external_api'), true);
+          }
+          return createTextStream('没有权限查看该目录。');
+        }
+        assert.equal(input.noEvidenceRetryAttempted, true);
+        return createEventStream([
+          { type: 'tool_use', data: JSON.stringify({ id: 'read', name: 'JsonTool:list_dir', input: {} }) },
+          { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'read', content: 'fixture.txt', is_error: false }) },
+          { type: 'text', data: '目录里有 fixture.txt。' }, { type: 'result', data: '{}' },
+        ]);
+      } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+    const adapter = createRunningAdapter('feishu', async message => {
+      sent.push(message); return { ok: true, messageId: 'permission-review' };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('列出当前工作目录有哪些文件', 'ou_owner'));
+    assert.equal(calls, saturated ? 1 : 2);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, saturated ? /无法确认是权限问题/u : /fixture.txt/u);
+    assert.doesNotMatch(sent[0].text, /没有权限查看该目录/u);
+  });
+
+  for (const [scenario, answer] of [
+    ['tutorial', '用 New-Item 创建文件即可。'],
+    ['unsupported-claim', '我已创建文件，上传失败。'],
+  ] as const) it('checks only the assistant completion claim in a file tutorial: ' + scenario, async () => {
+    const sent: OutboundMessage[] = [];
+    let calls = 0;
+    initBridgeContext({ store: createStatefulStore({ bridge_default_work_dir: process.cwd(), remote_bridge_enabled: 'true' }),
+      llm: { streamChat() { calls++; return createTextStream(answer); } },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+    const adapter = createRunningAdapter('feishu', async message => {
+      sent.push(message); return { ok: true, messageId: scenario };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('教我怎么创建文件，不要执行', 'ou_owner'));
+    assert.equal(calls, 1);
+    assert.equal(sent.length, 1);
+    if (scenario === 'tutorial') assert.match(sent[0].text, /New-Item/u);
+    else assert.match(sent[0].text, /未完成/u);
+  });
+
+  for (const [name, events] of [
+    ['started', [{ type: 'status', data: JSON.stringify({ toolExecutionStarted: true }) }]],
+    ['cleanup', [{ type: 'status', data: JSON.stringify({ cleanupConfirmed: false }) }]],
+    ['replay-blocked', [{ type: 'status', data: JSON.stringify({ replayBlocked: true }) }]],
+    ['unpaired', [{ type: 'tool_result', data: JSON.stringify({ tool_use_id: 'other', content: 'ok' }) }]],
+    ['uncertain-write', [{ type: 'tool_use', data: JSON.stringify({ id: 'write', name: 'Write', input: {} }) }]],
+    ['failed-mcp', [{ type: 'tool_use', data: JSON.stringify({ id: 'mcp', name: 'JsonTool:mcp_call', input: {} }) },
+      { type: 'tool_result', data: JSON.stringify({ tool_use_id: 'mcp', content: { ok: false, replayBlocked: true } }) }]],
+  ] as const) it('does not replay a missing-evidence request after ' + name, async () => {
+    let calls = 0;
+    const sent: OutboundMessage[] = [];
+    initBridgeContext({ store: createStatefulStore({ bridge_default_work_dir: process.cwd(), remote_bridge_enabled: 'true' }),
+      llm: { streamChat() {
+        calls++;
+        return createEventStream([...events, { type: 'text', data: '已创建文件。' }, { type: 'result', data: '{}' }]);
+      } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+    const adapter = createRunningAdapter('feishu', async message => {
+      sent.push(message); return { ok: true, messageId: name };
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await _testOnly.handleMessage(adapter, createInboundMessage('创建文件 test.txt', 'ou_owner'));
+    assert.equal(calls, 1);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /未完成/u);
+    assert.doesNotMatch(sent[0].text, /已创建文件/u);
+  });
+
   it('routes natural working-directory questions through the agent and retries with real tool evidence', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-workspace-agent-read-'));
     const sent: OutboundMessage[] = [];
@@ -9270,7 +10997,7 @@ describe('bridge-manager workspace chat commands', () => {
     assert.equal(sent.length, 1);
     assert.match(sent[0].text, /项目 A \[project-a\]/u);
     assert.match(sent[0].text, /项目 B \[project-b\]/u);
-    assert.match(sent[0].text, /← 当前/u);
+    assert.match(sent[0].text, /当前 · 1\. 项目 A/u);
     assert.match(sent[0].text, /切换工作区到/u);
     assert.ok(sent[0].feishuCardJson);
     assert.match(sent[0].feishuCardJson || '', /选择工作目录/u);
@@ -9421,55 +11148,171 @@ describe('bridge-manager workspace chat commands', () => {
     assert.match(sent[0].text, /只允许 owner/u);
   });
 
-  it('revalidates Owner and registered project state when a workspace card button is clicked', async () => {
+  function workspaceCardFixture() {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-workspace-card-'));
     const projectA = path.join(root, 'ProjectA');
     const projectB = path.join(root, 'ProjectB');
     fs.mkdirSync(projectA);
     fs.mkdirSync(projectB);
+    const projects = [
+      { id: 'project-a', displayName: '项目 A', type: 'generic', workspaceRoot: projectA, accessMode: 'read_write', enabled: true },
+      { id: 'project-b', displayName: '项目 B', type: 'generic', workspaceRoot: projectB, accessMode: 'read_only', enabled: true },
+    ];
     const sent: OutboundMessage[] = [];
-    const store = createStatefulStore({
-      bridge_feishu_owner_users: 'ou_owner',
-      bridge_default_work_dir: projectA,
-      bridge_project_registry_json: JSON.stringify({
-        schema: 'codex-im-suite/project-registry/v1',
-        projects: [
-          { id: 'project-a', displayName: '项目 A', type: 'generic', workspaceRoot: projectA, accessMode: 'read_write', enabled: true },
-          { id: 'project-b', displayName: '项目 B', type: 'generic', workspaceRoot: projectB, accessMode: 'read_write', enabled: true },
-        ],
-      }),
-    });
-    initBridgeContext({
-      store,
-      llm: { streamChat: () => createTextStream('不应调用') },
-      permissions: { resolvePendingPermission: () => false },
-      lifecycle: {},
-    });
-    const adapter = createRunningAdapter('feishu', async (message) => {
+    const settings: Record<string, string> = { bridge_feishu_owner_users: 'ou_owner,ou_other', bridge_default_work_dir: projectA,
+      bridge_allowed_workspace_roots: projectA };
+    const store = createStatefulStore(settings);
+    const get = store.getSetting;
+    store.getSetting = key => key === 'bridge_project_registry_json'
+      ? JSON.stringify({ schema: 'codex-im-suite/project-registry/v1', projects }) : settings[key] ?? get(key);
+    const read = store.getChannelBinding;
+    store.getChannelBinding = (channel, chat) => {
+      const binding = read(channel, chat);
+      return binding && { ...binding, updatedAt: new Date().toISOString() };
+    };
+    const denied = new Set<'tools'>();
+    initBridgeContext({ store, llm: { streamChat: () => assert.fail('workspace commands must not call the provider') },
+      feishuGroupLimits: () => denied, permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+    const adapter = createRunningAdapter('feishu', async message => {
       sent.push(message);
-      return { ok: true, messageId: `workspace-card-${sent.length}` };
+      return { ok: true, messageId: 'workspace-card-' + sent.length };
     });
-    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    const binding = () => store.getChannelBinding('feishu', 'oc_123')!;
+    const text = async (value: string, user = 'ou_owner') => {
+      const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+      const msg = createInboundMessage(value, user);
+      await _testOnly.handleMessage(adapter, { ...msg, address: { ...msg.address, chatType: 'group' }, messageId: 'm_' + sent.length });
+      return sent.at(-1)!;
+    };
+    const click = async (card: number, user = 'ou_owner', chat = 'oc_123', id = 'project-b') => {
+      const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+      const messageId = 'workspace-card-' + card;
+      await _testOnly.handleMessage(adapter, {
+        ...createInboundMessage('', user, chat), messageId, callbackMessageId: messageId, callbackData: 'workspace:switch:' + id,
+      });
+      return sent.at(-1)!;
+    };
+    return { root, projectA, projectB, projects, sent, settings, store, denied, adapter, text, click, binding };
+  }
 
-    await _testOnly.handleMessage(adapter, {
-      ...createInboundMessage('', 'ou_owner'),
-      callbackData: 'workspace:switch:project-b',
-      callbackMessageId: 'om_workspace_card',
-    });
+  it('binds a workspace click to the actual card, Owner, chat and project session, then keeps it on the next resolve', async t => {
+    const f = workspaceCardFixture();
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    assert.match((await f.click(42)).text, /未切换/u);
+    assert.equal(f.binding(), null);
+    const card = await f.text('切换工作区');
+    assert.match(card.feishuCardJson!, /workspace:switch:project-b/u);
+    const original = f.binding();
+    f.store.updateChannelBinding(original.id, { sdkSessionId: 'old-sdk' });
+    assert.match((await f.click(2, 'ou_other')).text, /未切换/u);
+    assert.match((await f.click(2, 'ou_owner', 'oc_other')).text, /未切换/u);
+    assert.equal(f.store.getChannelBinding('feishu', 'oc_other'), null);
+    assert.match((await f.click(2, 'ou_viewer')).text, /只允许 owner/u);
+    assert.match((await f.click(99)).text, /未切换/u);
+    assert.match((await f.click(2, 'ou_owner', 'oc_123', '2')).text, /未切换/u);
+    f.denied.add('tools');
+    assert.match((await f.click(2)).text, /工具执行/u);
+    f.denied.clear();
+    f.settings.bridge_feishu_group_policy = 'allowlist';
+    assert.match((await f.click(2)).text, /当前群聊不允许/u);
+    f.settings.bridge_feishu_group_allow_from = 'oc_123';
+    assert.equal(f.binding().codepilotSessionId, original.codepilotSessionId);
+    const result = await f.click(2);
+    assert.equal(result.replyToMessageId, 'workspace-card-2');
+    assert.match(result.text, /已切换到工作区“项目 B”/u);
+    assert.match(result.text, /只读/u);
+    const switched = f.binding();
+    assert.equal(switched.workingDirectory, f.projectB);
+    assert.equal(switched.chatType, 'group');
+    assert.equal(switched.sdkSessionId, '');
+    assert.notEqual(switched.codepilotSessionId, original.codepilotSessionId);
+    assert.match((await f.click(2, 'ou_owner', 'oc_123', 'project-a')).text, /未切换/u);
+    assert.match((await f.text('切换到 项目 B 工作区')).text, /当前已经绑定.*\n访问模式：只读/u);
+    assert.equal(f.binding().codepilotSessionId, switched.codepilotSessionId);
+  });
 
-    assert.equal(store.getChannelBinding('feishu', 'oc_123')?.workingDirectory, projectB);
-    assert.match(sent[0].text, /已切换到工作区“项目 B”/u);
-    assert.equal(sent[0].replyToMessageId, 'om_workspace_card');
+  it('shows a broken registered path without a button and never substitutes a similarly named directory', async t => {
+    const f = workspaceCardFixture();
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    await f.text('切换工作区');
+    const original = f.binding();
+    fs.renameSync(f.projectB, path.join(f.root, 'ProjectB-moved'));
+    assert.match((await f.click(1)).text, /未切换.*中控 → 设置 → 路径.*其他可用项目/u);
+    const list = await f.text('列出工作区');
+    for (const body of [list.text, list.feishuCardJson!]) {
+      assert.match(body, /项目 B.*路径失效/u);
+      assert.doesNotMatch(body, /workspace:switch:project-b|ProjectB-moved/u);
+    }
+    assert.match(list.feishuCardJson!, /workspace:switch:project-a/u);
+    for (const request of ['切换到项目 B 工作区', '切换工作区 2', '/cwd project-b', '/new ' + f.projectB]) {
+      assert.match((await f.text(request)).text, /注册路径已失效.*中控 → 设置 → 路径 → 管理项目目录与权限/u);
+      assert.equal(f.binding().codepilotSessionId, original.codepilotSessionId);
+    }
+    assert.match((await f.text('/cwd ' + f.root)).text, /未找到/u);
+    assert.equal(f.binding().workingDirectory, f.projectA);
+  });
 
-    await _testOnly.handleMessage(adapter, {
-      ...createInboundMessage('', 'ou_viewer'),
-      messageId: 'm_workspace_forged',
-      callbackData: 'workspace:switch:project-a',
-      callbackMessageId: 'om_workspace_card',
-    });
+  it('can select an available project if the previously bound folder disappears', async t => {
+    const f = workspaceCardFixture();
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    await f.text('工作区');
+    fs.rmdirSync(f.projectA);
+    const list = await f.text('工作区');
+    assert.doesNotMatch(list.feishuCardJson!, /workspace:switch:project-a/u);
+    assert.match(list.feishuCardJson!, /workspace:switch:project-b/u);
+    assert.match((await f.click(2)).text, /已切换到工作区“项目 B”/u);
+    assert.equal(f.binding().workingDirectory, f.projectB);
+  });
 
-    assert.equal(store.getChannelBinding('feishu', 'oc_123')?.workingDirectory, projectB);
-    assert.match(sent[1].text, /只允许 owner/u);
+  it('preserves the literal registered path in Chinese and slash commands, including repeated spaces', async t => {
+    const f = workspaceCardFixture();
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    const target = path.join(f.root, 'Project  B');
+    fs.renameSync(f.projectB, target);
+    f.projects[1].workspaceRoot = target;
+    assert.match((await f.text('切换到 “' + target + '” 工作区')).text, /已切换到工作区/u);
+    const original = f.binding();
+    assert.equal(original.workingDirectory, target);
+    assert.match((await f.text('/cwd "' + target.replace('  ', ' ') + '"')).text, /未找到/u);
+    assert.equal(f.binding().codepilotSessionId, original.codepilotSessionId);
+    assert.match((await f.text('/new "' + target + '"')).text, /已创建新会话/u);
+    assert.notEqual(f.binding().codepilotSessionId, original.codepilotSessionId);
+    assert.equal(f.binding().workingDirectory, target);
+  });
+
+  it('rejects remapped, redirected, deactivated, stale and unconfirmed workspace buttons', async t => {
+    const f = workspaceCardFixture();
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    const other = path.join(f.root, 'other');
+    fs.mkdirSync(other);
+    await f.text('切换工作区');
+    const original = f.binding();
+    f.projects[1].workspaceRoot = other;
+    assert.match((await f.click(1)).text, /未切换/u);
+    await f.text('切换工作区');
+    f.projects[1].enabled = false;
+    assert.match((await f.click(3)).text, /未切换/u);
+    f.projects[1].enabled = true;
+    await f.text('切换工作区');
+    f.settings.bridge_feishu_owner_users = 'ou_other';
+    assert.match((await f.click(5)).text, /只允许 owner/u);
+    f.settings.bridge_feishu_owner_users = 'ou_owner';
+    f.settings.bridge_project_denied_roots = other;
+    assert.match((await f.click(5)).text, /未切换/u);
+    delete f.settings.bridge_project_denied_roots;
+    f.projects[1].workspaceRoot = path.join(f.root, 'link');
+    fs.symlinkSync(other, f.projects[1].workspaceRoot, process.platform === 'win32' ? 'junction' : 'dir');
+    const list = await f.text('工作区');
+    assert.doesNotMatch(list.feishuCardJson!, /workspace:switch:project-b/u);
+    assert.match((await f.text('切换工作区 project-b')).text, /未切换/u);
+    f.projects[1].workspaceRoot = other;
+    const send = f.adapter.send;
+    f.adapter.send = async message => message.feishuCardJson ? { ok: false, error: 'unconfirmed' } : send(message);
+    const fallback = await f.text('工作区');
+    assert.equal(fallback.feishuCardJson, undefined);
+    f.adapter.send = send;
+    assert.match((await f.click(f.sent.length)).text, /未切换/u);
+    assert.equal(f.binding().codepilotSessionId, original.codepilotSessionId);
   });
 
   it('keeps /cwd compatible with structured project IDs shown by /projects', async () => {
@@ -9505,9 +11348,367 @@ describe('bridge-manager workspace chat commands', () => {
     await _testOnly.handleMessage(adapter, createInboundMessage('/cwd project-b', 'ou_owner'));
 
     assert.equal(store.getChannelBinding('feishu', 'oc_123')?.workingDirectory, projectB);
-    assert.match(sent[0].text, /Working directory set/u);
+    assert.match(sent[0].text, /已切换到工作区“项目 B”/u);
   });
 });
+
+describe('Bridge exact active reply cancellation', () => {
+  it('aborts the real provider only for the matching session, turn and platform identity', { timeout: 5000 }, async (t) => {
+    const store = createStatefulStore({ remote_bridge_enabled: 'true' });
+    let started!: (params: StreamChatParams) => void;
+    const ready = new Promise<StreamChatParams>((resolve) => { started = resolve; });
+    let abortSeen = false;
+    let activeParams: StreamChatParams | undefined;
+    initBridgeContext({
+      store,
+      llm: { streamChat: (params) => new ReadableStream<string>({ start(controller) {
+        activeParams = params;
+        params.abortController?.signal.addEventListener('abort', () => {
+          abortSeen = true;
+          const error = new Error('cancelled by exact turn');
+          error.name = 'AbortError';
+          controller.error(error);
+        }, { once: true });
+        started(params);
+      } }) },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+    });
+    const adapter = createRunningAdapter('feishu', async () => ({ ok: true, messageId: 'cancel-result' }));
+    const { _testOnly, cancelActiveReply } = await import('../../lib/bridge/bridge-manager.js');
+    const handling = _testOnly.handleMessage(adapter, {
+      ...createInboundMessage('请继续分析当前任务', 'owner-cancel', 'chat-cancel'), messageId: 'message-cancel',
+    });
+    t.after(async () => { activeParams?.abortController?.abort(); await handling.catch(() => {}); });
+    const params = await ready;
+    const request = { sessionId: params.sessionId, turnId: params.turnId!, channelType: 'feishu', chatId: 'chat-cancel' };
+    assert.equal(request.turnId, 'message-cancel');
+    assert.equal((await cancelActiveReply({ ...request, turnId: 'previous-turn' })).disposition, 'conflict');
+    assert.equal((await cancelActiveReply({ ...request, chatId: 'other-chat' })).disposition, 'conflict');
+    assert.equal(abortSeen, false);
+    assert.equal((await cancelActiveReply(request)).disposition, 'accepted');
+    assert.equal(abortSeen, true);
+    await handling;
+    assert.equal((await cancelActiveReply(request)).disposition, 'not_found');
+  });
+});
+
+it('keeps judgment questions on the configured provider after the Jev rollback', async () => {
+  const sent: OutboundMessage[] = [];
+  const calls: StreamChatParams[] = [];
+  initBridgeContext({
+    store: createStatefulStore({ remote_bridge_enabled: 'true' }),
+    llm: { streamChat: (params) => { calls.push(params); return createTextStream('当前 Agent 的判断结果'); } },
+    permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+  });
+  const adapter = createRunningAdapter('feishu', async (message) => {
+    sent.push(message); return { ok: true, messageId: `question-${sent.length}` };
+  });
+  const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+  await _testOnly.handleMessage(adapter, createInboundMessage('这个方案是否应该继续？', 'question-user', 'question-chat'));
+  assert.equal(calls.length, 1);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /当前 Agent 的判断结果/u);
+});
+
+it('serves start and help from one active command surface without invoking the provider', async () => {
+  const sent: OutboundMessage[] = [];
+  let calls = 0;
+  initBridgeContext({
+    store: createMinimalStore({ remote_bridge_enabled: 'true' }),
+    llm: { streamChat: () => { calls += 1; return createTextStream('不应调用'); } },
+    permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+  });
+  const adapter = createRunningAdapter('feishu', async (message) => {
+    sent.push(message); return { ok: true, messageId: `help-${sent.length}` };
+  });
+  const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+  for (const command of ['/start', '/help']) {
+    await _testOnly.handleMessage(adapter, createInboundMessage(command, 'help-user', 'help-chat'));
+  }
+  assert.equal(calls, 0);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].text, sent[1].text);
+  assert.match(sent[0].text, /当前配置的 Agent/u);
+  assert.match(sent[0].text, /\/feishu.*Owner/u);
+  assert.doesNotMatch(sent[0].text, /jev|CodePilot|Claude/iu);
+});
+
+function createDeliveryLifecycleFixture(events: string[], rejectPrepare = false): TurnDeliveryLifecycle {
+  return {
+    begin: () => {
+      events.push('barrier');
+      let prepared: PreparedReplyDelivery | undefined;
+      return {
+        prepare: async (plan: PreparedReplyDelivery) => {
+          events.push('prepared');
+          assert.doesNotMatch(plan.text, /cti-final/);
+          if (rejectPrepare) throw new Error('journal unavailable');
+          prepared = plan;
+        },
+        inspectPendingAttachments: async (inspect) => { await inspect([...(prepared?.images || []), ...(prepared?.files || [])]); },
+        dispatch: async (id, send) => {
+          events.push(`sending:${id}`);
+          const result = await send(); events.push(`${result.ok ? 'sent' : 'unknown'}:${id}`); return result;
+        },
+        guardEffect: async (name, perform) => { events.push(`effect:${name}`); return perform(); },
+        prepareDocumentRecovery: async (plan) => { events.push('document-checkpoint'); assert.ok(Array.isArray(plan.files)); },
+      };
+    },
+    complete: () => { events.push('complete'); },
+    fail: () => { events.push('failed'); },
+    cancel: () => { events.push('cancelled'); },
+  };
+}
+
+it('normal chat checkpoints its final plan and streaming receipt before workflow completion', async () => {
+  const events: string[] = []; const store = createStatefulStore({ remote_bridge_enabled: 'true' });
+  const originalAdd = store.addMessage;
+  store.addMessage = (id, role, content) => { if (role === 'assistant') events.push('assistant-history'); originalAdd(id, role, content); };
+  initBridgeContext({ store, llm: { streamChat(params) {
+    params.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events)); return createTextStream('当前结果');
+  } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+  const adapter = Object.assign(createRunningAdapter('feishu', async () => { events.push('plain-text'); return { ok: true }; }), {
+    onStreamStart: () => {}, onStreamText: () => {}, onToolEvent: () => {},
+    onStreamEnd: async () => { events.push('stream-final'); return true; },
+  });
+  const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+  await _testOnly.handleMessage(adapter, createInboundMessage('你好', 'delivery-user', 'delivery-chat'));
+  assert.ok(events.indexOf('barrier') < events.indexOf('assistant-history'));
+  assert.ok(events.indexOf('prepared') < events.indexOf('stream-final'));
+  assert.ok(events.indexOf('sent:text') < events.indexOf('complete'));
+  assert.equal(events.includes('plain-text'), false);
+});
+
+for (const mode of ['delivered', 'platform-failed', 'missing', 'no-evidence', 'admission-failed'] as const) {
+  it(`keeps screenshot card and delivery consistent: ${mode}`, async () => {
+    const events: string[] = [];
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-screenshot-delivery-'));
+    const image = path.join(root, 'screenshot.png');
+    fs.writeFileSync(image, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFElEQVR4nGP4z8DAAMIM////ZwAAHu8E/KPItPcAAAAASUVORK5CYII=', 'base64'));
+    const cards: Array<{ status: string; text: string }> = [];
+    const adapter = Object.assign(createRunningAdapter('feishu', async () => ({ ok: true })), {
+      onStreamText: () => {},
+      onStreamEnd: async (_chatId: string, status: string, text: string) => {
+        cards.push({ status, text }); return true;
+      },
+      sendLocalImage: async (_chatId: string, file: string, replyTo?: string) => {
+        assert.equal(file, image);
+        assert.equal(replyTo, inbound.messageId);
+        assert.equal(cards.length, 0, 'a card must not say completed before receiving the attachment receipt');
+        return mode === 'platform-failed' ? { ok: false, error: 'fixture transport failure' } : { ok: true, messageId: 'om_image' };
+      },
+    });
+    const inbound = createInboundMessage('截个图、', 'image-user', `screenshot-${mode}`);
+    initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true', bridge_default_work_dir: root, bridge_allowed_workspace_roots: root }),
+      llm: { streamChat(params) {
+        if (params.interactionMode === 'classifier') return createTextStream('{}');
+        params.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events, mode === 'admission-failed'));
+        const tools = (mode === 'no-evidence' ? ['capture'] : ['probe', 'capture']).flatMap(id => [
+          { type: 'tool_use', data: JSON.stringify({ id, name: 'Bash', input: {} }) },
+          { type: 'tool_result', data: JSON.stringify({ tool_use_id: id, content: { ok: mode !== 'no-evidence' }, is_error: mode === 'no-evidence' }) },
+        ]);
+        return createEventStream([...tools, { type: 'text', data: '```cti-final\n' + JSON.stringify({ kind: 'image',
+          text: mode === 'no-evidence' ? '未完成：没有确认本次截图。' : '截好啦，这是 Unity 的 HSScene 窗口。',
+          images: mode === 'missing' ? [image, path.join(root, 'missing.png')] : [image], files: [], reply_mode: 'plain',
+        }) + '\n```' }, { type: 'result', data: '{}' }]);
+      } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+      artifactEncoding: { inspectFiles: async () => ({ ok: true, issues: [] }) } });
+    try {
+      const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+      const handled = _testOnly.handleMessage(adapter, inbound);
+      if (mode === 'platform-failed') await assert.rejects(handled, /final_reply_delivery_failed/u);
+      else if (mode === 'admission-failed') await assert.rejects(handled, /journal unavailable/u);
+      else await handled;
+      assert.equal(cards.length, 1);
+      assert.equal(cards[0].status, mode === 'delivered' ? 'completed' : 'error');
+      assert.equal(events.includes('complete'), mode === 'delivered');
+      if (mode === 'delivered') {
+        assert.match(cards[0].text, /截好啦/u);
+        assert.doesNotMatch(cards[0].text, /未完成/u);
+        assert.ok(events.indexOf('sent:image:0') < events.indexOf('sent:text'));
+        assert.ok(events.indexOf('sent:text') < events.indexOf('complete'));
+      } else if (mode === 'platform-failed') {
+        assert.match(cards[0].text, /产物已生成，但飞书未确认附件送达/u);
+        assert.ok(events.includes('unknown:image:0'));
+        assert.equal(events.includes('sent:text'), false);
+      } else {
+        assert.equal(events.includes('sending:image:0'), false);
+        if (mode === 'admission-failed') assert.match(cards[0].text, /未能核验.*未发送/u);
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+it('normal chat refuses platform sends when its durable final plan cannot be saved', async () => {
+  const events: string[] = [];
+  initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }), llm: { streamChat(params) {
+    params.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events, true)); return createTextStream('当前结果');
+  } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+  const adapter = createRunningAdapter('feishu', async () => { events.push('platform-send'); return { ok: true }; });
+  const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+  await assert.rejects(_testOnly.handleMessage(adapter, createInboundMessage('你好', 'save-user', 'save-chat')), /journal unavailable/);
+  assert.ok(events.includes('failed')); assert.equal(events.includes('complete'), false); assert.equal(events.includes('platform-send'), false);
+});
+
+it('normal chat cannot report completion after a file send fails', async () => {
+  const events: string[] = []; const file = path.join(process.cwd(), `delivery-fixture-${Date.now()}.txt`);
+  fs.writeFileSync(file, 'real artifact');
+  try {
+    initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }), llm: { streamChat(params) {
+      params.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events));
+      return createTextStream('```cti-final\n' + JSON.stringify({ kind: 'file', text: '附件结果', files: [file], images: [], reply_mode: 'plain' }) + '\n```');
+    } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {}, artifactEncoding: { inspectFiles: async () => ({ ok: true, issues: [] }) } });
+    const adapter = Object.assign(createRunningAdapter('feishu', async () => ({ ok: true })), {
+      sendLocalFile: async () => ({ ok: false, error: 'transport unavailable' }),
+    });
+    const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+    await assert.rejects(_testOnly.handleMessage(adapter, createInboundMessage('你好', 'file-user', 'file-chat')), /final_reply_delivery_failed/);
+    assert.ok(events.includes('sent:text')); assert.ok(events.includes('unknown:file:0'));
+    assert.ok(events.includes('failed')); assert.equal(events.includes('complete'), false);
+  } finally { fs.unlinkSync(file); }
+});
+
+it('document turns guard cloud creation and freeze only the real document result for delivery', async () => {
+  const events: string[] = []; const sent: OutboundMessage[] = [];
+  const documentMemory = createDocumentMemoryFixture();
+  documentMemory.record = () => { throw new Error('index failed'); };
+  initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }), documentMemory,
+    llm: { streamChat(params) { params.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events)); return createTextStream('# 原模型正文'); } },
+    permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+  });
+  const adapter = Object.assign(createRunningAdapter('feishu', async (message) => { sent.push(message); return { ok: true }; }), {
+    createDocumentFromMarkdown: async () => { events.push('cloud-create'); return { title: '结果', documentId: 'created', url: 'https://example.feishu.cn/docx/created' }; },
+  });
+  const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+  await _testOnly.handleMessage(adapter, { ...createInboundMessage('把内容整理成飞书文档', 'doc-user', 'durable-doc-chat'),
+    raw: { feishuDocRequest: { title: '复盘', scopeText: '当前内容' } },
+  } as any);
+  assert.ok(events.indexOf('effect:document:create') < events.indexOf('cloud-create'));
+  assert.ok(events.indexOf('barrier') < events.indexOf('document-checkpoint'));
+  assert.ok(events.indexOf('document-checkpoint') < events.indexOf('effect:document:create'));
+  assert.ok(events.indexOf('cloud-create') < events.indexOf('prepared'));
+  assert.equal(sent.length, 1); assert.match(sent[0].text, /docx\/created/);
+  assert.doesNotMatch(sent[0].text, /原模型正文/); assert.ok(events.includes('complete'));
+});
+
+it('document creation never starts if its recovery checkpoint cannot be persisted', async () => {
+  const events: string[] = []; const sent: OutboundMessage[] = []; let creates = 0;
+  const lifecycle = createDeliveryLifecycleFixture(events);
+  const begin = lifecycle.begin;
+  lifecycle.begin = (result) => ({ ...begin(result), prepareDocumentRecovery: async () => { throw new Error('checkpoint unavailable'); } });
+  initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }), documentMemory: createDocumentMemoryFixture(),
+    llm: { streamChat(params) { params.onDeliveryLifecycle!(lifecycle); return createTextStream('# 模型草稿'); } },
+    permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+  });
+  const adapter = Object.assign(createRunningAdapter('feishu', async (message) => { sent.push(message); return { ok: true }; }), {
+    createDocumentFromMarkdown: async () => { creates++; return { title: '不应创建', url: 'https://example.feishu.cn/docx/created' }; },
+  });
+  const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+  await _testOnly.handleMessage(adapter, { ...createInboundMessage('把内容整理成飞书文档', 'checkpoint-user', 'checkpoint-chat'),
+    raw: { feishuDocRequest: { title: '复盘', scopeText: '当前内容' } },
+  } as any);
+  assert.equal(creates, 0); assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /checkpoint unavailable/u); assert.doesNotMatch(sent[0].text, /模型草稿/u);
+  assert.ok(events.includes('failed')); assert.equal(events.includes('complete'), false);
+});
+
+it('unknown cloud creation reports one explicit failure and never falls back to the model document body', async () => {
+  const events: string[] = []; const sent: OutboundMessage[] = []; let creates = 0;
+  initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }), documentMemory: createDocumentMemoryFixture(),
+    llm: { streamChat(params) { params.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events)); return createTextStream('# 不可外发的原正文'); } },
+    permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+  });
+  const adapter = Object.assign(createRunningAdapter('feishu', async (message) => { sent.push(message); return { ok: true }; }), {
+    createDocumentFromMarkdown: async () => { creates++; throw new Error('lost cloud response'); },
+  });
+  const { _testOnly } = await import('../../lib/bridge/bridge-manager');
+  await _testOnly.handleMessage(adapter, { ...createInboundMessage('把内容整理成飞书文档', 'unknown-doc-user', 'unknown-doc-chat'),
+    raw: { feishuDocRequest: { title: '复盘', scopeText: '当前内容' } },
+  } as any);
+  assert.equal(creates, 1); assert.equal(sent.length, 1); assert.match(sent[0].text, /结果未确认/);
+  assert.doesNotMatch(sent[0].text, /不可外发|lost cloud/);
+  assert.ok(events.includes('failed')); assert.equal(events.includes('complete'), false);
+});
+
+it('restored sticker delivery refuses to reuse an expired turn authorization', async () => {
+  const events: string[] = []; let sends = 0;
+  initBridgeContext({ store: createMinimalStore(), llm: { streamChat: () => createTextStream('unused') },
+    permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+  });
+  const { registerAdapter, deliverProactiveMessage } = await import('../../lib/bridge/bridge-manager');
+  registerAdapter(createRunningAdapter('feishu', async () => { sends++; return { ok: true }; }));
+  await assert.rejects(deliverProactiveMessage({ address: { channelType: 'feishu', chatId: 'restored-media', userId: 'original-user' },
+    text: '', preparedDelivery: { text: '原表情包回复', parseMode: 'Markdown', images: [], files: [],
+      verifiedMediaAction: { kind: 'sticker', key: 'file-original', provenance: 'turn_attached_model_selection' },
+    }, deliveryJournal: createDeliveryLifecycleFixture(events).begin('original'),
+  }), /restored_sticker_authorization_required/);
+  assert.equal(sends, 0);
+});
+
+it('stopping an ordinary turn releases a stalled final send and suppresses late completion', async () => {
+  const events: string[] = []; let params!: StreamChatParams;
+  let entered!: () => void; const platformEntered = new Promise<void>((resolve) => { entered = resolve; });
+  let finish!: (value: SendResult) => void;
+  initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }), llm: { streamChat(input) {
+    params = input; input.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events)); return createTextStream('当前结果');
+  } }, permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+  const adapter = createRunningAdapter('feishu', async () => { entered(); return new Promise<SendResult>((resolve) => { finish = resolve; }); });
+  const { _testOnly, cancelActiveReply } = await import('../../lib/bridge/bridge-manager');
+  const handling = _testOnly.handleMessage(adapter, { ...createInboundMessage('你好', 'stop-delivery-user', 'stop-delivery-chat'), messageId: 'stop-delivery-message' });
+  const rejected = assert.rejects(handling, (error: Error) => error.name === 'AbortError');
+  await platformEntered;
+  const cancelled = await cancelActiveReply({ channelType: 'feishu', chatId: 'stop-delivery-chat', sessionId: params.sessionId, turnId: params.turnId! });
+  assert.equal(cancelled.disposition, 'accepted'); await rejected;
+  assert.ok(events.includes('cancelled') || events.includes('failed')); assert.equal(events.includes('complete'), false);
+  finish({ ok: true, messageId: 'late-platform-result' }); await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(events.includes('sent:text')); assert.equal(events.includes('complete'), false);
+});
+
+it('stopping during cloud creation releases the turn without indexing or delivering a late document', async () => {
+  const events: string[] = []; let params!: StreamChatParams; let indexed = 0; let sent = 0;
+  let entered!: () => void; const platformEntered = new Promise<void>((resolve) => { entered = resolve; });
+  let finish!: (value: { title: string; url: string }) => void;
+  const documentMemory = createDocumentMemoryFixture();
+  documentMemory.record = () => { indexed++; throw new Error('must not index after cancellation'); };
+  initBridgeContext({ store: createStatefulStore({ remote_bridge_enabled: 'true' }), documentMemory,
+    llm: { streamChat(input) { params = input; input.onDeliveryLifecycle!(createDeliveryLifecycleFixture(events)); return createTextStream('# 正文'); } },
+    permissions: { resolvePendingPermission: () => false }, lifecycle: {},
+  });
+  const adapter = Object.assign(createRunningAdapter('feishu', async () => { sent++; return { ok: true }; }), {
+    createDocumentFromMarkdown: async () => { entered(); return new Promise<{ title: string; url: string }>((resolve) => { finish = resolve; }); },
+  });
+  const { _testOnly, cancelActiveReply } = await import('../../lib/bridge/bridge-manager');
+  const handling = _testOnly.handleMessage(adapter, { ...createInboundMessage('把内容整理成飞书文档', 'stop-cloud-user', 'stop-cloud-chat'),
+    messageId: 'stop-cloud-message', raw: { feishuDocRequest: { title: '复盘', scopeText: '当前内容' } },
+  } as any);
+  const rejected = assert.rejects(handling, (error: Error) => error.name === 'AbortError');
+  await platformEntered;
+  assert.equal((await cancelActiveReply({ channelType: 'feishu', chatId: 'stop-cloud-chat', sessionId: params.sessionId, turnId: params.turnId! })).disposition, 'accepted');
+  await rejected; finish({ title: '迟到文档', url: 'https://example.feishu.cn/docx/late' });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(indexed, 0); assert.equal(sent, 0); assert.equal(events.includes('complete'), false);
+});
+
+function createDocumentMemoryFixture(initial: FeishuDocumentMemoryEntry[] = []): FeishuDocumentMemoryHost {
+  let entries = structuredClone(initial);
+  let meta: ReturnType<FeishuDocumentMemoryHost['readGuideMeta']> = null;
+  return {
+    list: () => structuredClone(entries),
+    record: (input) => {
+      const entry = buildFeishuDocumentMemoryEntry(entries, input, new Date().toISOString());
+      entries = [entry, ...entries.filter((item) => item.id !== entry.id)];
+      return entry;
+    },
+    remove: (id) => {
+      const entry = entries.find((item) => item.id === id) || null;
+      entries = entries.filter((item) => item.id !== id);
+      return entry;
+    },
+    readGuide: () => buildFeishuDocumentGuideMarkdown(entries),
+    readGuideMeta: () => meta,
+    writeGuideMeta: (next) => { meta = next; },
+  };
+}
 
 function createMinimalStore(settings: Record<string, string> = {}): BridgeStore {
   const mergedSettings: Record<string, string> = {

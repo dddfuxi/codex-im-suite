@@ -7,6 +7,63 @@ import test from 'node:test';
 import { initBridgeContext } from '../../lib/bridge/context';
 import { _testOnly } from '../../lib/bridge/conversation-engine';
 import type { PromptSnapshotRecord } from '../../lib/bridge/host';
+import { classifyExecutionRequirement, ToolEvidenceLedger } from '../../lib/bridge/execution-requirement';
+
+test('the first correlated terminal result alone controls history, artifacts, and edit evidence', async () => {
+  const registrations: string[] = [];
+  initBridgeContext({ store: {}, llm: {}, permissions: {}, lifecycle: {}, turnStorage: {
+    registerToolResultArtifacts(input: { toolUseId: string }) { registrations.push(input.toolUseId); return []; },
+  } } as any);
+  const requirement = classifyExecutionRequirement({ userText: '请修改 README.md 的第一行', workingDirectory: process.cwd() });
+  const out = await _testOnly.consumeStream(new ReadableStream<string>({ start(controller) {
+    const send = (type: string, body: unknown) => controller.enqueue(`data: ${JSON.stringify({ type, data: JSON.stringify(body) })}\n\n`);
+    const use = (id: string, name = 'Edit') => send('tool_use', { id, name, input: { file_path: 'README.md' } });
+    const result = (id: string, content: string, is_error = false) => send('tool_result', { tool_use_id: id, content, is_error });
+    use('read', 'Read'); result('read', 'original'); result('read', 'forged');
+    result('orphan', 'unmatched'); use('orphan'); result('orphan', 'forged');
+    use('duplicate', 'Read'); use('duplicate'); result('duplicate', 'ambiguous');
+    use('failed'); result('failed', 'denied', true); use('failed'); result('failed', 'forged');
+    use('missing'); send('tool_result', { tool_use_id: 'missing' });
+    send('result', {});
+    controller.close();
+  } }), 'session', 'turn', undefined, undefined, undefined, undefined, requirement);
+  assert.deepEqual(registrations, ['read']);
+  assert.equal(out.executionEvidence.toolResultCount, 5);
+  assert.equal(out.executionEvidence.failedToolResultCount, 4);
+  assert.equal(out.executionEvidence.successfulToolResultCount, 1);
+  assert.equal(out.executionEvidence.evidenceSatisfied, false);
+  assert.equal(out.executionEvidence.replayBlocked, true);
+  assert.match(out.assistantStorageContent!, /original.*denied/u);
+  assert.doesNotMatch(out.assistantStorageContent!, /forged/u);
+  const ledger = new ToolEvidenceLedger();
+  assert.equal(ledger.observe('a', 'Read', {}), true);
+  assert.equal(ledger.observe('a', 'Edit', {}), false);
+  assert.equal(ledger.size, 1);
+  assert.equal(ledger.settle('a', 'ok', false)?.quality.ok, false);
+  assert.equal(ledger.size, 0);
+  assert.equal(ledger.observe('a', 'Edit', {}), false);
+  assert.equal(ledger.settle('a', 'forged', false), undefined);
+});
+
+test('provider previews reach the transient UI but do not repeat or survive a failed stream', async () => {
+  initBridgeContext({ store: {}, llm: {}, permissions: {}, lifecycle: {} } as any);
+  for (const fail of [false, true]) {
+    const previews: string[] = [];
+    const out = await _testOnly.consumeStream(new ReadableStream<string>({ start(controller) {
+      const send = (type: string, data: string) => controller.enqueue(`data: ${JSON.stringify({ type, data })}\n\n`);
+      send('preview_delta', '预计');
+      send('preview_delta', '回答');
+      if (fail) send('error', '流中断');
+      else { send('text', '预计回答'); send('result', '{}'); }
+      controller.close();
+    } }), 'session', 'turn', undefined, text => { previews.push(text); });
+    assert.deepEqual(previews, fail ? ['预计', '预计回答'] : ['预计', '预计回答', '预计回答']);
+    assert.equal(out.hasError, fail);
+    assert.equal(out.responseText, fail ? '' : '预计回答');
+    assert.equal(out.assistantStorageContent, fail ? '' : '预计回答');
+    assert.equal(out.executionEvidence.successfulToolResultCount, 0);
+  }
+});
 
 test('prompt snapshot observation failures never interrupt the chat path', () => {
   const snapshot: PromptSnapshotRecord = {
@@ -481,20 +538,22 @@ test('delegates attachment persistence to the runtime turn storage host', () => 
 
 test('delegates successful tool-result artifact registration to the runtime host', () => {
   const calls: unknown[] = [];
+  const turnStorage = {
+    stageInputFiles: () => [],
+    getArtifactDirectory: () => 'C:\\runtime\\artifacts\\session-1\\turn-1',
+    getScratchDirectory: () => 'C:\\runtime\\workspaces\\session-1\\turn-1',
+    registerToolResultArtifacts(input: unknown) {
+      assert.equal(this, turnStorage);
+      calls.push(input);
+      return [];
+    },
+  };
   initBridgeContext({
     store: { getSetting: () => '' },
     llm: {},
     permissions: {},
     lifecycle: {},
-    turnStorage: {
-      stageInputFiles: () => [],
-      getArtifactDirectory: () => 'C:\\runtime\\artifacts\\session-1\\turn-1',
-      getScratchDirectory: () => 'C:\\runtime\\workspaces\\session-1\\turn-1',
-      registerToolResultArtifacts: (input: unknown) => {
-        calls.push(input);
-        return [];
-      },
-    },
+    turnStorage,
   } as any);
 
   assert.doesNotThrow(() => _testOnly.registerToolResultArtifactsSafely({

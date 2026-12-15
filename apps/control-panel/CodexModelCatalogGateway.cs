@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Text;
 using System.Text.Json;
 
 namespace ClaudeToImControlPanel;
@@ -174,29 +172,8 @@ internal sealed class CodexModelCatalogGateway
 
     private static async Task<CodexModelCatalogCliExecutionResult> ExecuteProcessAsync(CodexModelCatalogCliInvocation invocation)
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = invocation.FileName,
-            WorkingDirectory = invocation.WorkingDirectory,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-            CreateNoWindow = true,
-        };
-        foreach (var argument in invocation.Arguments) startInfo.ArgumentList.Add(argument);
-        foreach (var (key, value) in invocation.Environment)
-        {
-            if (value is null) startInfo.Environment.Remove(key);
-            else startInfo.Environment[key] = value;
-        }
-        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("无法启动 Runtime 模型目录 CLI。");
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(invocation.TimeoutMs);
-        await process.WaitForExitAsync(timeout.Token);
-        return new CodexModelCatalogCliExecutionResult(process.ExitCode, await stdoutTask, await stderrTask);
+        var result = await RuntimeCliProcess.ExecuteAsync(new ScheduledTaskCliInvocation(
+            invocation.FileName, invocation.Arguments, invocation.WorkingDirectory, invocation.Environment, invocation.TimeoutMs));
+        return new CodexModelCatalogCliExecutionResult(result.ExitCode, result.Stdout, result.Stderr);
     }
 }

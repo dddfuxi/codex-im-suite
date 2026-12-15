@@ -16,8 +16,12 @@ import type {
   ReminderActionHost,
   ScheduledTaskActionHost,
   BridgeControlHost,
+  McpCredentialMaintenanceHost,
+  OwnerDevelopmentHost,
+  OwnerPanelHost,
   ExtensionCatalogHost,
   FeishuCloudDocumentHost,
+  FeishuDesktopDispatchHost,
   FeishuCliUserAuthHost,
   FeishuOAuthManualHost,
   MemoryIntentHost,
@@ -27,9 +31,12 @@ import type {
   TurnReferenceResolverHost,
   TurnStorageHost,
   ArtifactEncodingInspectorHost,
+  FeishuDocumentMemoryHost,
 } from './host.js';
 
 export interface BridgeContext {
+  /** Return the selected state's current deny-only limits. Invalid data must throw. */
+  feishuGroupLimits?: (chatId: string, userId?: string) => ReadonlySet<import('@codex-im-suite/contracts/group-permissions').GroupFeature>;
   store: BridgeStore;
   llm: LLMProvider;
   permissions: PermissionGateway;
@@ -37,8 +44,12 @@ export interface BridgeContext {
   reminders?: ReminderActionHost;
   scheduledTasks?: ScheduledTaskActionHost;
   bridgeControl?: BridgeControlHost;
+  mcpCredentialMaintenance?: McpCredentialMaintenanceHost;
+  ownerDevelopment?: OwnerDevelopmentHost;
+  ownerPanel?: OwnerPanelHost;
   extensions?: ExtensionCatalogHost;
   feishuCloudDocuments?: FeishuCloudDocumentHost;
+  feishuDesktopDispatch?: FeishuDesktopDispatchHost;
   feishuCliUserAuth?: FeishuCliUserAuthHost;
   feishuOAuth?: FeishuOAuthManualHost;
   memoryIntents?: MemoryIntentHost;
@@ -48,6 +59,7 @@ export interface BridgeContext {
   turnReferences?: TurnReferenceResolverHost;
   turnStorage?: TurnStorageHost;
   artifactEncoding?: ArtifactEncodingInspectorHost;
+  documentMemory?: FeishuDocumentMemoryHost;
 }
 
 const CONTEXT_KEY = '__bridge_context__';

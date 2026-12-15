@@ -1,12 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CalendarClock, History, Pause, Play, RefreshCw, RotateCw, Trash2 } from 'lucide-react';
 
 import {
-  buildScheduledTaskStatus,
+  createScheduleSync,
   describeScheduledTaskAction,
   describeScheduledTaskSchedule,
+  executionLabel,
   formatDateTime,
+  nextRunLabel,
   getScheduledTaskCapability,
+  getScheduledTaskRunControls,
   type ScheduledTaskPanelItem,
   type ScheduledTaskPanelState,
   type ScheduledTaskRun,
@@ -15,25 +18,32 @@ import {
 type ScheduledTasksPageProps = {
   state: ScheduledTaskPanelState;
   run: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
-  refresh: () => Promise<void>;
+  publish: (next: ScheduledTaskPanelState) => void;
+  refreshRevision: number;
   pending: Record<string, boolean>;
 };
 
 const emptyCounts = { total: 0, enabled: 0, paused: 0, running: 0, failed: 0, quarantined: 0 };
-
-function statusClass(kind: 'normal' | 'attention' | 'disabled'): string {
-  return kind === 'normal' ? 'ok' : kind === 'attention' ? 'error' : 'idle';
-}
 
 function deliveryLabel(value?: string): string {
   if (value === 'delivered') return '已投递';
   if (value === 'failed') return '投递失败';
   if (value === 'pending') return '等待投递';
   if (value === 'not_requested') return '无需投递';
+  if (value === 'unknown') return '投递结果未知';
   return value || '尚无记录';
 }
 
-export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTasksPageProps) {
+export function ScheduledTasksPage({ state: initial, run, publish, refreshRevision, pending }: ScheduledTasksPageProps) {
+  const [snapshot, setSnapshot] = useState<ScheduledTaskPanelState>();
+  const state = snapshot ?? initial;
+  const send = useRef(run);
+  send.current = run;
+  const [sync] = useState(() => createScheduleSync((command, payload) => send.current(command, payload), initial, next => {
+    setSnapshot(next);
+    publish(next);
+  }));
+  const [verified, setVerified] = useState(false);
   const [history, setHistory] = useState<{ taskId: string; taskName: string; runs: ScheduledTaskRun[] } | null>(null);
   const [localError, setLocalError] = useState('');
   const counts = state.status?.counts ?? emptyCounts;
@@ -41,22 +51,37 @@ export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTa
   const runNow = getScheduledTaskCapability(capabilities, 'runNow');
   const cancelRun = getScheduledTaskCapability(capabilities, 'cancelRun');
   const retryDelivery = getScheduledTaskCapability(capabilities, 'retryDelivery');
+  const busy = Object.keys(pending).some(command => command.startsWith('scheduledTasks.'));
+  const runControlsBusy = busy || !verified;
+  const unavailableRunActions = [!runNow.enabled && '立即运行', !cancelRun.enabled && '取消运行'].filter(Boolean).join('、');
 
-  const mutate = async (command: string, payload: Record<string, unknown>) => {
-    setLocalError('');
-    try {
-      await run(command, payload);
-      await refresh();
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : String(error));
-    }
+  const refresh = async (action?: { command: string; payload: Record<string, unknown> }) => {
+    const result = await sync(action);
+    if (!result) return;
+    setVerified(result.verified);
+    setLocalError(result.notice);
+    if (action && history?.taskId === action.payload.taskId) setHistory(null);
   };
+  const mutate = (command: string, payload: Record<string, unknown>) => {
+    if (!runControlsBusy) return refresh({ command, payload });
+  };
+  useEffect(() => { void refresh(); }, [refreshRevision]);
+  useEffect(() => {
+    const update = () => { if (!document.hidden) void refresh(); };
+    document.addEventListener('visibilitychange', update);
+    const timer = counts.running && verified ? window.setInterval(update, 5000) : undefined;
+    return () => {
+      document.removeEventListener('visibilitychange', update);
+      window.clearInterval(timer);
+    };
+  }, [counts.running, verified]);
 
   const loadHistory = async (item: ScheduledTaskPanelItem) => {
     setLocalError('');
     try {
-      const result = await run('scheduledTasks.history', { taskId: item.task.id, limit: 50 }) as { runs?: ScheduledTaskRun[] };
-      setHistory({ taskId: item.task.id, taskName: item.task.name, runs: result.runs ?? [] });
+      const result = await run('scheduledTasks.history', { taskId: item.task.id, limit: 50 }) as { taskId?: string; runs?: ScheduledTaskRun[] };
+      if (result.taskId !== item.task.id || !Array.isArray(result.runs)) throw new Error('未能核验计划任务历史。');
+      setHistory({ taskId: item.task.id, taskName: item.task.name, runs: result.runs });
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : String(error));
     }
@@ -68,9 +93,9 @@ export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTa
         <AlertTriangle size={24} />
         <div>
           <h2>计划任务运行态不可用</h2>
-          <p>{state.error || '未能读取计划任务 CLI。面板不会展示或启用未经验证的入口。'}</p>
+          <p>{localError || state.error || '未能读取计划任务 CLI。面板不会展示或启用未经验证的入口。'}</p>
         </div>
-        <button className="command-button" onClick={() => void refresh()}><RefreshCw size={15} />重试</button>
+        <button className="command-button" disabled={busy} onClick={() => void refresh()}><RefreshCw size={15} />重试</button>
       </section>
     );
   }
@@ -78,7 +103,7 @@ export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTa
   return (
     <section className="content-stack scheduled-tasks-page">
       <div className="summary-grid scheduled-task-summary">
-        {Object.entries({ 总数: counts.total, 启用: counts.enabled, 暂停: counts.paused, 运行中: counts.running, 失败: counts.failed, 隔离: counts.quarantined }).map(([label, value]) => (
+        {Object.entries({ 总数: counts.total, 启用: counts.enabled, 暂停: counts.paused, 运行中: counts.running, 上次失败: counts.failed, 隔离: counts.quarantined }).map(([label, value]) => (
           <article className="metric compact" key={label}><span>{label}</span><strong>{value}</strong></article>
         ))}
       </div>
@@ -90,9 +115,9 @@ export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTa
         </div>
       )}
 
-      {(!runNow.enabled || !cancelRun.enabled || !retryDelivery.enabled) && (
+      {unavailableRunActions && (
         <div className="scheduled-task-capability-note">
-          当前面板已开放查看、暂停、恢复、历史和删除；立即运行、取消运行、仅重试投递会在 runtime daemon 控制接口接通后启用。
+          当前面板无法连接支持「{unavailableRunActions}」的 Bridge。请检查 Bridge 运行状态后刷新。
         </div>
       )}
 
@@ -102,8 +127,8 @@ export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTa
             <h2>统一计划任务</h2>
             <p className="panel-intro">任务定义、运行账本和投递状态分开保存；执行成功但飞书投递失败时不会重新运行 Agent。</p>
           </div>
-          <button className="command-button" onClick={() => void refresh()} disabled={pending['state.refresh']}>
-            <RefreshCw size={15} className={pending['state.refresh'] ? 'spin' : ''} />刷新
+          <button className="command-button" onClick={() => void refresh()} disabled={busy}>
+            <RefreshCw size={15} className={busy ? 'spin' : ''} />刷新
           </button>
         </div>
 
@@ -116,19 +141,16 @@ export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTa
         ) : (
           <div className="scheduled-task-list">
             {state.items.map((item) => {
-              const current = buildScheduledTaskStatus({
-                enabled: item.task.enabled,
-                running: Boolean(item.state?.runningRunId),
-                lastRunStatus: item.state?.lastRunStatus,
-                lastDeliveryStatus: item.state?.lastDeliveryStatus,
-              });
+              const controls = getScheduledTaskRunControls(capabilities, item, runControlsBusy);
+              const toggle = item.task.enabled ? 'pause' : 'resume';
               return (
                 <article className="scheduled-task-card" key={item.task.id}>
                   <div className="scheduled-task-card-head">
                     <div>
                       <div className="scheduled-task-title-row">
                         <h3>{item.task.name}</h3>
-                        <span className={`status-pill ${statusClass(current.kind)}`}>{current.label}</span>
+                        <span className={`status-pill ${item.task.enabled ? 'ok' : 'idle'}`}>{item.task.enabled ? '已启用' : '已暂停'}</span>
+                        {item.state?.runningRunId && <span className="status-pill ok">运行中</span>}
                       </div>
                       <div className="scheduled-task-meta">{describeScheduledTaskSchedule(item.task.schedule)} · {describeScheduledTaskAction(item.task.action)}</div>
                     </div>
@@ -136,25 +158,25 @@ export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTa
                   </div>
 
                   <div className="scheduled-task-facts">
-                    <div><span>下次运行</span><strong>{formatDateTime(item.state?.nextRunAt ?? '')}</strong></div>
-                    <div><span>执行状态</span><strong>{item.state?.lastExecutionStatus || item.state?.lastRunStatus || '尚无记录'}</strong></div>
-                    <div><span>投递状态</span><strong>{deliveryLabel(item.state?.lastDeliveryStatus)}</strong></div>
+                    <div><span>下次运行</span><strong>{nextRunLabel(item)}</strong></div>
+                    <div><span>上次执行</span><strong>{executionLabel(item.state?.lastExecutionStatus || item.state?.lastRunStatus)}</strong></div>
+                    <div><span>上次投递</span><strong>{deliveryLabel(item.state?.lastDeliveryStatus)}</strong></div>
                     <div><span>最近运行</span><strong>{formatDateTime(item.state?.lastRunAt ?? '')}</strong></div>
                   </div>
-                  {item.state?.lastError && <p className="scheduled-task-error">{item.state.lastError}</p>}
+                  {item.state?.lastError && <p className="scheduled-task-error">上次记录：{item.state.lastError}</p>}
 
                   <div className="scheduled-task-actions">
-                    <button className="mini-button" onClick={() => void mutate(item.task.enabled ? 'scheduledTasks.pause' : 'scheduledTasks.resume', { taskId: item.task.id, expectedVersion: item.task.version })}>
+                    <button className="mini-button" disabled={runControlsBusy || capabilities[toggle] !== true} onClick={() => void mutate('scheduledTasks.' + toggle, { taskId: item.task.id, expectedVersion: item.task.version })}>
                       {item.task.enabled ? <Pause size={14} /> : <Play size={14} />}{item.task.enabled ? '暂停' : '恢复'}
                     </button>
-                    <button className="mini-button" disabled={!runNow.enabled} title={runNow.reason} onClick={() => void mutate('scheduledTasks.runNow', { taskId: item.task.id })}>
+                    <button className="mini-button" disabled={!controls.runNow.enabled} title={controls.runNow.reason} onClick={() => void mutate('scheduledTasks.runNow', { taskId: item.task.id, expectedVersion: item.task.version })}>
                       <Play size={14} />立即运行
                     </button>
-                    <button className="mini-button" disabled={!item.state?.runningRunId || !cancelRun.enabled} title={!item.state?.runningRunId ? '当前任务没有运行中的实例。' : cancelRun.reason} onClick={() => void mutate('scheduledTasks.cancelRun', { taskId: item.task.id, runId: item.state?.runningRunId })}>
+                    <button className="mini-button" disabled={!controls.cancelRun.enabled} title={controls.cancelRun.reason} onClick={() => void mutate('scheduledTasks.cancelRun', { taskId: item.task.id, runId: item.state?.runningRunId })}>
                       <Pause size={14} />取消运行
                     </button>
-                    <button className="mini-button" onClick={() => void loadHistory(item)}><History size={14} />历史</button>
-                    <button className="mini-button danger" onClick={() => {
+                    <button className="mini-button" disabled={runControlsBusy || capabilities.history !== true} onClick={() => void loadHistory(item)}><History size={14} />历史</button>
+                    <button className="mini-button danger" disabled={runControlsBusy || capabilities.delete !== true} onClick={() => {
                       if (window.confirm(`永久删除计划任务“${item.task.name}”？`)) void mutate('scheduledTasks.delete', { taskId: item.task.id, expectedVersion: item.task.version });
                     }}><Trash2 size={14} />删除</button>
                   </div>
@@ -174,14 +196,15 @@ export function ScheduledTasksPage({ state, run, refresh, pending }: ScheduledTa
           {history.runs.length === 0 ? <div className="empty-inline">暂无运行记录。</div> : history.runs.map((runItem) => (
             <article className="scheduled-task-run" key={runItem.runId}>
               <div><strong>{formatDateTime(runItem.scheduledFor)}</strong><span>{runItem.trigger}</span></div>
-              <div><span>执行</span><strong>{runItem.executionStatus}</strong></div>
+              <div><span>执行</span><strong>{executionLabel(runItem.executionStatus)}</strong></div>
               <div><span>投递</span><strong>{deliveryLabel(runItem.deliveryStatus)}</strong></div>
               {runItem.deliveryStatus === 'failed' && (
-                <button className="mini-button" disabled={!retryDelivery.enabled} title={retryDelivery.reason} onClick={() => void mutate('scheduledTasks.retryDelivery', { taskId: history.taskId, runId: runItem.runId })}>
+                <button className="mini-button" disabled={runControlsBusy || !retryDelivery.enabled} title={retryDelivery.reason} onClick={() => void mutate('scheduledTasks.retryDelivery', { taskId: history.taskId, runId: runItem.runId })}>
                   <RotateCw size={14} />仅重试投递
                 </button>
               )}
-              {(runItem.error || runItem.summary) && <p>{runItem.error || runItem.summary}</p>}
+              {runItem.error && <p className="scheduled-task-error">{runItem.error}</p>}
+              {runItem.summary && <p style={{ whiteSpace: 'pre-line' }}>{runItem.summary}</p>}
             </article>
           ))}
         </section>

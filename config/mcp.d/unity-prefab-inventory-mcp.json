@@ -1,0 +1,27 @@
+{
+  "id": "unityPrefabInventoryMCP",
+  "displayName": "Unity Prefab 离线盘点",
+  "type": "stdio",
+  "version": "1.0.0",
+  "compatibility": {
+    "protocol": "extension-manifest/v1",
+    "suite": ">=0.2.0 <1.0.0"
+  },
+  "category": "mcp.game-engine",
+  "optional": true,
+  "installState": "bundled",
+  "enabled": true,
+  "aliases": ["offline prefab inventory", "Prefab 离线盘点", "预制体文件盘点"],
+  "source": "${SUITE_ROOT}/packages/mcp-unity-prefab/dist/offline-mcp/inventory.cjs",
+  "cwd": "${SUITE_ROOT}",
+  "isolation": {
+    "schema": "cti-mcp-isolation/v1",
+    "runtime": "node",
+    "cwdMode": "turn_primary",
+    "entryPoint": "server/inventory.cjs",
+    "roots": [{ "sourceDirectory": "${SUITE_ROOT}/packages/mcp-unity-prefab/dist/offline-mcp", "targetDirectory": "server" }],
+    "toolRuntimeIds": [],
+    "readOnlyTools": ["scan_unity_prefab_inventory"]
+  },
+  "description": "从本轮 Unity 项目副本读取 Prefab 路径与磁盘 .meta GUID；在可写隔离回合可导出受管 JSON。无需 Editor、网络或宿主记忆。"
+}

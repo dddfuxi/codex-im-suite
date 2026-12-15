@@ -34,6 +34,35 @@ describe('JsonFileStore', () => {
     assert.equal(store.getSetting('nonexistent'), null);
   });
 
+  it('refuses a corrupt sessions database instead of loading an empty writable store', () => {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const target = path.join(DATA_DIR, 'sessions.json');
+    fs.writeFileSync(target, '{damaged original sessions', 'utf8');
+    assert.throws(() => new JsonFileStore(makeSettings()), { code: 'json_invalid' });
+    assert.equal(fs.readFileSync(target, 'utf8'), '{damaged original sessions');
+  });
+
+  it('protects persisted sessions against stale instances and runtime corruption', () => {
+    const first = new JsonFileStore(makeSettings());
+    const stale = new JsonFileStore(makeSettings());
+    const session = first.createSession('first', 'model', undefined, '/tmp');
+    assert.throws(() => stale.createSession('stale', 'model', undefined, '/tmp'), { code: 'json_conflict' });
+    assert.deepEqual(new JsonFileStore(makeSettings()).getSession(session.id), JSON.parse(JSON.stringify(session)));
+    const target = path.join(DATA_DIR, 'sessions.json');
+    fs.writeFileSync(target, '{damaged after load', 'utf8');
+    assert.throws(() => first.createSession('later', 'model', undefined, '/tmp'), { code: 'json_conflict' });
+    assert.equal(fs.readFileSync(target, 'utf8'), '{damaged after load');
+  });
+
+  it('does not overwrite corrupt message history when appending a message', () => {
+    const store = new JsonFileStore(makeSettings());
+    const session = store.createSession('first', 'model', undefined, '/tmp');
+    const target = path.join(DATA_DIR, 'messages', `${session.id}.json`);
+    fs.writeFileSync(target, '{damaged history', 'utf8');
+    assert.throws(() => store.addMessage(session.id, 'user', 'new message'), { code: 'json_invalid' });
+    assert.equal(fs.readFileSync(target, 'utf8'), '{damaged history');
+  });
+
   it('createSession and getSession', () => {
     const store = new JsonFileStore(makeSettings());
     const session = store.createSession('test', 'model-1', 'system prompt', '/tmp');

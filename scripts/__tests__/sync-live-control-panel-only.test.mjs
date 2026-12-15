@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,7 +26,9 @@ async function fixture() {
   // publish, copy, verification and rollback logic is the production script.
   assert.match(source, /\$userHome = \[Environment\]::GetFolderPath\([^\r\n]+/);
   await put(root, 'scripts/sync-live-skill.ps1', source.replace(/\$userHome = \[Environment\]::GetFolderPath\([^\r\n]+/, '$userHome = $env:CTI_TEST_HOME'));
+  await put(root, 'scripts/distribution-checks.ps1', await readFile(path.join(suiteRoot, 'scripts/shared.ps1'), 'utf8'));
   await put(root, 'scripts/shared.ps1', String.raw`
+. (Join-Path $PSScriptRoot 'distribution-checks.ps1')
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -107,8 +110,8 @@ function Write-SuiteReleaseFingerprint { Add-TestLog 'fingerprint' 'write' }
   return { root, home, runtime, core, panel };
 }
 
-function run(f, { failure = '', output, panelOnly = true } = {}) {
-  return spawnSync(powershell, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(f.root, 'scripts/sync-live-skill.ps1'), ...(panelOnly ? ['-ControlPanelOnly'] : [])], {
+function run(f, { failure = '', output, panelOnly = true, extra = [] } = {}) {
+  return spawnSync(powershell, ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(f.root, 'scripts/sync-live-skill.ps1'), ...(panelOnly ? ['-ControlPanelOnly'] : []), ...extra], {
     encoding: 'utf8',
     env: { ...process.env, CTI_TEST_ROOT: f.root, CTI_TEST_HOME: f.home, CTI_TEST_PANEL: f.panel, CTI_TEST_FAILURE: failure, CTI_RELEASE_CONTROL_PANEL_DIR: output ?? '', CTI_RELEASE_RUN_ID: '' },
   });
@@ -186,6 +189,60 @@ test('panel-only restores previous panel and receipt when live copy fails partwa
   } finally { await cleanup(f); }
 });
 
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+const fixturePanelHash = (executable, html) => sha256([
+  `CodexImSuiteControlPanel.exe\n${sha256(executable).toUpperCase()}`,
+  `wwwroot/index.html\n${sha256(html).toUpperCase()}`,
+].join('\n'));
+
+for (const variant of ['new', 'already-installed', 'copy-fails', 'different-existing']) {
+  test(`prepared panel credential status companion: ${variant}`, { skip: process.platform !== 'win32' }, async () => {
+    const f = await fixture();
+    try {
+      const candidate = path.join(f.root, 'tmp/reviewed/panel');
+      const cli = 'mcp-credential-status-cli.mjs';
+      const companionPath = path.join(f.root, 'tmp/reviewed', cli);
+      const companionTarget = path.join(f.runtime, 'dist', cli);
+      const companionBytes = 'export {}; // status fixture';
+      await put(candidate, 'CodexImSuiteControlPanel.exe', 'prepared-panel');
+      await put(candidate, 'wwwroot/index.html', 'prepared-web');
+      await put(f.root, `tmp/reviewed/${cli}`, companionBytes);
+      if (variant === 'already-installed' || variant === 'different-existing') {
+        await put(f.runtime, `dist/${cli}`, variant === 'already-installed' ? companionBytes : 'unexpected-existing');
+      }
+      const result = run(f, {
+        failure: variant === 'copy-fails' ? 'copy' : '',
+        extra: [
+          '-PreparedControlPanel', candidate,
+          '-ExpectedControlPanelHash', fixturePanelHash('prepared-panel', 'prepared-web'),
+          '-ExpectedPreviousControlPanelHash', fixturePanelHash('old-panel', 'old-web'),
+          '-PreparedPanelCredentialStatus', companionPath,
+          '-ExpectedPanelCredentialStatusHash', sha256(companionBytes),
+        ],
+      });
+      await unchangedRuntime(f);
+      const receipt = JSON.parse((await readFile(path.join(f.panel, 'control-panel-deployment-receipt.json'), 'utf8')).replace(/^\uFEFF/, ''));
+      if (variant === 'copy-fails' || variant === 'different-existing') {
+        assert.notEqual(result.status, 0);
+        assert.deepEqual(receipt, { old: true });
+        assert.equal(await readFile(path.join(f.panel, 'CodexImSuiteControlPanel.exe'), 'utf8'), 'old-panel');
+        if (variant === 'copy-fails') await assert.rejects(readFile(companionTarget), { code: 'ENOENT' });
+        else {
+          assert.match(result.stderr, /refusing replacement/);
+          assert.equal(await readFile(companionTarget, 'utf8'), 'unexpected-existing');
+          assert.deepEqual(await calls(f), []);
+        }
+      } else {
+        assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+        assert.equal(await readFile(companionTarget, 'utf8'), companionBytes);
+        assert.equal(await readFile(path.join(f.panel, 'CodexImSuiteControlPanel.exe'), 'utf8'), 'prepared-panel');
+        assert.deepEqual(receipt.credentialStatusCompanion, { path: companionTarget, sha256: sha256(companionBytes), created: variant === 'new' });
+      }
+      await assert.rejects(readFile(path.join(f.runtime, 'dist/mcp-credential-set-cli.mjs')), { code: 'ENOENT' });
+    } finally { await cleanup(f); }
+  });
+}
+
 test('panel-only rejects unsafe publish output before stopping or building anything', { skip: process.platform !== 'win32' }, async () => {
   const f = await fixture();
   try {
@@ -200,11 +257,30 @@ test('panel-only rejects unsafe publish output before stopping or building anyth
 test('default full sync retains runtime-wide gate, package builds and release fingerprints', { skip: process.platform !== 'win32' }, async () => {
   const f = await fixture();
   try {
+    for (const entry of ['daemon.mjs', 'local-isolation-check-cli.mjs', 'model-api-control-cli.mjs',
+      'mcp-credential-status-cli.mjs', 'mcp-credential-set-cli.mjs', 'isolated-mcp-worker.cjs',
+      ...['CodexImSuite.WindowsIsolation.dll', 'CodexImSuite.WindowsIsolationHost.dll',
+        'CodexImSuite.WindowsIsolationHost.deps.json', 'CodexImSuite.WindowsIsolationHost.runtimeconfig.json'].map(name => 'windows-isolation/' + name)]) {
+      await put(f.root, 'packages/bridge-runtime/dist/' + entry, 'fixture');
+    }
     const result = run(f, { panelOnly: false });
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
     const events = await calls(f);
-    assert.deepEqual(events[0].value.roots, [f.runtime, f.core, path.join(f.root, 'release/portable')]);
+    const stop = events.findIndex(item => item.type === 'clear' && item.value.roots.includes(f.runtime));
+    assert.ok(stop > events.findIndex(item => item.type === 'dotnet'));
+    assert.deepEqual(events[stop].value.roots, [f.runtime, f.core, path.join(f.root, 'release/portable')]);
     assert.deepEqual(events.filter(item => item.type === 'npm').map(item => item.value), [['--workspace', 'packages/bridge-core', 'run', 'build'], ['--workspace', 'packages/bridge-runtime', 'run', 'build'], ['run', 'build']]);
     assert.equal(events.filter(item => item.type === 'fingerprint' && item.value === 'write').length, 2);
+  } finally { await cleanup(f); }
+});
+
+test('default full sync refuses missing distribution files before stopping live processes', { skip: process.platform !== 'win32' }, async () => {
+  const f = await fixture();
+  try {
+    const result = run(f, { panelOnly: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Incomplete Windows Runtime distribution/u);
+    assert.equal((await calls(f)).some(item => item.type === 'clear' || item.type === 'copy'), false);
+    await unchangedRuntime(f);
   } finally { await cleanup(f); }
 });

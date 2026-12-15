@@ -20,6 +20,10 @@ $env:CTI_VALIDATE_STRICT = if ($Strict) { 'true' } else { 'false' }
 $nodeScript = @'
 const fs = require("fs");
 const path = require("path");
+const { pathToFileURL } = require("url");
+
+(async () => {
+let parseMcpIsolationSpec;
 
 const manifestRoot = process.env.CTI_VALIDATE_MANIFEST_ROOT;
 const suiteRoot = process.env.CTI_VALIDATE_SUITE_ROOT;
@@ -60,7 +64,7 @@ const actionDirs = [
 
 const errors = [];
 const warnings = [];
-const seenIds = new Set();
+const seenIds = new Map();
 const seenActionIds = new Map();
 let checked = 0;
 let enabled = 0;
@@ -127,7 +131,7 @@ function validateUpdateBlock(manifest, filePath) {
   }
 }
 
-function validateExtensionManifest(filePath, allowedTypes, directoryLabel) {
+async function validateExtensionManifest(filePath, allowedTypes, directoryLabel) {
   checked += 1;
   let manifest;
   try {
@@ -148,10 +152,20 @@ function validateExtensionManifest(filePath, allowedTypes, directoryLabel) {
     addError(`${filePath}: id must not be empty`);
   } else if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) {
     addError(`${filePath}: invalid id '${id}'`);
-  } else if (seenIds.has(id.toLowerCase())) {
-    addError(`${filePath}: duplicate id '${id}'`);
   } else {
-    seenIds.add(id.toLowerCase());
+    const key = id.toLowerCase();
+    const previous = seenIds.get(key);
+    const family = directoryLabel.replace(/ overlay$/, "");
+    const overlay = directoryLabel.endsWith(" overlay");
+    if (previous && previous.id === id && previous.family === family && !previous.overlay && overlay) {
+      // Runtime reads suite definitions first, then selects the exact-ID installed overlay.
+      addWarning(`${path.basename(filePath)}: installed overlay overrides suite definition '${id}': ${previous.filePath}`);
+      seenIds.set(key, { id, family, overlay, filePath });
+    } else if (previous) {
+      addError(`${filePath}: duplicate id '${id}'`);
+    } else {
+      seenIds.set(key, { id, family, overlay, filePath });
+    }
   }
 
   const type = String(manifest.type || "");
@@ -162,9 +176,11 @@ function validateExtensionManifest(filePath, allowedTypes, directoryLabel) {
   if (manifest.enabled === false) {
     disabled += 1;
     addWarning(`${path.basename(filePath)}: extension disabled; runtime activation will be skipped`);
-    return;
+  } else {
+    enabled += 1;
   }
-  enabled += 1;
+
+  if (typeof manifest.enabled !== "boolean") addError(`${filePath}: enabled must be a boolean`);
 
   if (typeof manifest.optional !== "boolean") {
     addError(`${filePath}: optional must be a boolean`);
@@ -189,6 +205,22 @@ function validateExtensionManifest(filePath, allowedTypes, directoryLabel) {
     addError(`${filePath}: unsupported installState '${installState}'`);
   }
 
+  validateUpdateBlock(manifest, filePath);
+  let projectionOnly = false;
+  if (Object.hasOwn(manifest, "isolation")) {
+    try {
+      // Load the exact Runtime contract only when the optional field is present.
+      // Legacy manifests retain their existing no-build validation path.
+      parseMcpIsolationSpec ??= (await import(pathToFileURL(path.join(suiteRoot, "packages/contracts/dist/mcp-isolation.js")).href)).parseMcpIsolationSpec;
+      const isolation = parseMcpIsolationSpec(manifest.isolation);
+      projectionOnly = type === "stdio" && isolation?.cwdMode === "turn_primary";
+    } catch {
+      addError(`${filePath}: invalid isolation metadata or shared isolation contract unavailable; build packages/contracts before validating isolation`);
+    }
+  }
+  // Disabled definitions still obey the protocol, but need no runnable local installation.
+  if (manifest.enabled === false) return;
+
   const source = String(manifest.source || "");
   if (source && !isExternalSource(source)) {
     const expandedSource = expandManifestSource(source);
@@ -203,7 +235,7 @@ function validateExtensionManifest(filePath, allowedTypes, directoryLabel) {
     if (!String(manifest.cwd || "")) {
       addError(`${filePath}: MCP manifest must declare cwd`);
     }
-    if (!String(manifest.launcher || "")) {
+    if (!projectionOnly && !String(manifest.launcher || "")) {
       addError(`${filePath}: MCP manifest must declare launcher`);
     }
     if (type === "http" && !String(manifest.healthCheck?.url || "")) {
@@ -229,7 +261,6 @@ function validateExtensionManifest(filePath, allowedTypes, directoryLabel) {
     }
   }
 
-  validateUpdateBlock(manifest, filePath);
 }
 
 function validateRuntimeManifest(filePath) {
@@ -368,13 +399,17 @@ function validateActionManifest(filePath, directoryLabel, legacy, priority) {
   }
 }
 
+const seenDirectories = new Set();
 for (const dir of knownDirs) {
+  const directoryKey = path.resolve(dir.path).toLowerCase();
+  if (seenDirectories.has(directoryKey)) continue;
+  seenDirectories.add(directoryKey);
   if (!fs.existsSync(dir.path)) {
     if (dir.required) addError(`manifest directory does not exist: ${dir.path}`);
     continue;
   }
   for (const entry of fs.readdirSync(dir.path).filter((name) => name.endsWith(".json")).sort()) {
-    validateExtensionManifest(path.join(dir.path, entry), dir.types, dir.label);
+    await validateExtensionManifest(path.join(dir.path, entry), dir.types, dir.label);
   }
 }
 
@@ -415,6 +450,7 @@ if (strict && warnings.length > 0) {
 
 console.log(`extension manifest protocol: ${extensionProtocolId} | runtime protocol: ${runtimeProtocolId} | action protocol: ${actionProtocolId} | suite ${suiteVersion}`);
 console.log(`extension/runtime/action manifests valid: checked=${checked} enabled=${enabled} disabled=${disabled} warnings=${warnings.length}`);
+})().catch(() => { console.error("Manifest validation could not complete."); process.exitCode = 1; });
 '@
 
 $tempScript = Join-Path ([System.IO.Path]::GetTempPath()) ("cti-validate-manifests-" + [guid]::NewGuid().ToString("N") + ".cjs")

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace ClaudeToImControlPanel;
 
@@ -42,6 +43,12 @@ internal sealed record ControlCommandResult(
 
 internal sealed record RuntimeActionContract(string Id, string Label, bool Enabled, string Reason = "");
 
+internal sealed record BotFleetItem(string Id, string Name, string Harness, bool Pinned, bool Running, bool Connected,
+    bool Configured, string Detail, string Revision);
+internal sealed record BotFleetSnapshot(string CurrentId, bool CanManage, BotFleetItem[] Bots);
+
+internal sealed record RuntimeCredentialStatusContract(string Name, string Status, string? Source);
+
 internal sealed record RuntimeUnitContract(
     string UnitId,
     string Id,
@@ -57,7 +64,9 @@ internal sealed record RuntimeUnitContract(
     string Version,
     string Description,
     bool CanInstall,
-    RuntimeActionContract[] Actions);
+    RuntimeActionContract[] Actions,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RuntimeCredentialStatusContract[]? CredentialStatus = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CredentialStatusError = null);
 
 // panel-settings/v1 的只读模型目录 DTO；模型发现和鉴权仍由 Runtime 负责。
 internal sealed record CodexModelOptionContract(
@@ -108,7 +117,7 @@ internal sealed record ControlPanelStateContract(
     object ScheduledTasks,
     object Mcp,
     object Release,
-    object LiveSync,
+    WebLiveSyncStatus LiveSync,
     object Settings,
     object History,
     object Workflow,

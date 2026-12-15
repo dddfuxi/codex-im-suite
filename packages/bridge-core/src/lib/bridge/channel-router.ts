@@ -7,7 +7,7 @@
 
 import type { ChannelAddress, ChannelBinding, ChannelType } from './types.js';
 import { getBridgeContext } from './context.js';
-import { isPathWithinAllowedRoots, splitWorkspacePathList } from './security/validators.js';
+import { permitsBoundWorkspace } from './workspace-registry-access.js';
 
 function getCurrentFingerprints(): { bridgeFingerprint: string; toolingFingerprint: string } {
   const { store } = getBridgeContext();
@@ -22,11 +22,6 @@ function getDefaultWorkingDirectory(): string {
   return store.getSetting('bridge_default_work_dir') || process.env.HOME || '';
 }
 
-function getAllowedWorkspaceRoots(): string[] {
-  const { store } = getBridgeContext();
-  return splitWorkspacePathList(store.getSetting('bridge_allowed_workspace_roots'));
-}
-
 function getSessionIdleFreshMs(): number {
   const fallback = 12 * 60 * 60 * 1000;
   return Math.max(5 * 60 * 1000, Number.parseInt(process.env.CTI_SESSION_IDLE_FRESH_MS || `${fallback}`, 10) || fallback);
@@ -36,6 +31,21 @@ function shouldRotateIdleBinding(existing: ChannelBinding): boolean {
   const updatedAtMs = Date.parse(existing.updatedAt || '');
   if (!Number.isFinite(updatedAtMs)) return false;
   return (Date.now() - updatedAtMs) > getSessionIdleFreshMs();
+}
+
+/** Identity only: an Owner can select a new project even when the old folder disappeared. */
+export function hasCurrentBindingSession(existing: ChannelBinding): boolean {
+  const { toolingFingerprint } = getCurrentFingerprints();
+  const session = getBridgeContext().store.getSession(existing.codepilotSessionId);
+  return !!session && existing.active && !shouldRotateIdleBinding(existing)
+    && (!toolingFingerprint || existing.toolingFingerprint === toolingFingerprint);
+}
+
+/** A callback may not resume work in a replacement session or fallback workspace. */
+export function canResumeBinding(existing: ChannelBinding): boolean {
+  const { store } = getBridgeContext();
+  const workingDirectory = existing.workingDirectory || store.getSession(existing.codepilotSessionId)?.working_directory;
+  return hasCurrentBindingSession(existing) && !!workingDirectory && permitsBoundWorkspace(store, workingDirectory);
 }
 
 function rebindToFreshSession(existing: ChannelBinding, workingDirectoryOverride?: string): ChannelBinding {
@@ -78,8 +88,7 @@ function rebindToFreshSession(existing: ChannelBinding, workingDirectoryOverride
 function enforceWorkspacePolicy(existing: ChannelBinding): ChannelBinding {
   const currentSession = getBridgeContext().store.getSession(existing.codepilotSessionId);
   const workingDirectory = existing.workingDirectory || currentSession?.working_directory || '';
-  const allowedRoots = getAllowedWorkspaceRoots();
-  if (!workingDirectory || isPathWithinAllowedRoots(workingDirectory, allowedRoots)) {
+  if (!workingDirectory || permitsBoundWorkspace(getBridgeContext().store, workingDirectory)) {
     return existing;
   }
   return rebindToFreshSession(existing, getDefaultWorkingDirectory());
@@ -114,11 +123,24 @@ export function resolve(address: ChannelAddress): ChannelBinding {
   const { store } = getBridgeContext();
   const existing = store.getChannelBinding(address.channelType, address.chatId);
   if (existing) {
-    if (shouldRotateIdleBinding(existing)) {
-      return rebindToFreshSession(existing);
-    }
     const session = store.getSession(existing.codepilotSessionId);
-    if (session) return refreshBindingForRuntimeChanges(enforceWorkspacePolicy(existing));
+    const keepProject = getBridgeContext().ownerDevelopment && existing.channelType === 'feishu' && existing.chatType === 'p2p' && existing.active;
+    if (keepProject) {
+      // A session can disappear independently of its binding. Only refresh the
+      // conversation identity, never substitute the default project. An invalid
+      // directory remains blocked by the manager but the picker needs a live ID.
+      if (!existing.workingDirectory) return existing;
+      if (!session) return rebindToFreshSession(existing, existing.workingDirectory);
+      if (!permitsBoundWorkspace(store, existing.workingDirectory)) {
+        return hasCurrentBindingSession(existing) ? existing : rebindToFreshSession(existing, existing.workingDirectory);
+      }
+    }
+    if (session) {
+      const checked = keepProject ? existing : enforceWorkspacePolicy(existing);
+      if (checked !== existing) return checked;
+      if (shouldRotateIdleBinding(existing)) return rebindToFreshSession(existing);
+      return refreshBindingForRuntimeChanges(existing);
+    }
     return createBinding(address);
   }
   return createBinding(address);

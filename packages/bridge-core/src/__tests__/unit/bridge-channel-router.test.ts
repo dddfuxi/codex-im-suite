@@ -12,7 +12,10 @@
 
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { initBridgeContext } from '../../lib/bridge/context';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { getBridgeContext, initBridgeContext } from '../../lib/bridge/context';
 import * as router from '../../lib/bridge/channel-router';
 import type { BridgeStore, LLMProvider, PermissionGateway, LifecycleHooks } from '../../lib/bridge/host';
 import type { ChannelBinding } from '../../lib/bridge/types';
@@ -50,12 +53,13 @@ function createMockStore(): BridgeStore & {
       const binding: ChannelBinding = {
         id: `binding-${nextId++}`,
         channelType: data.channelType,
+        chatType: data.chatType,
         chatId: data.chatId,
         codepilotSessionId: data.codepilotSessionId,
         sdkSessionId: '',
         workingDirectory: data.workingDirectory,
         model: data.model,
-        mode: 'code',
+        mode: data.mode === 'plan' || data.mode === 'ask' ? data.mode : 'code',
         active: true,
         bridgeFingerprint: data.bridgeFingerprint,
         toolingFingerprint: data.toolingFingerprint,
@@ -162,6 +166,37 @@ describe('channel-router', () => {
     assert.equal(store.bindings.size, 1);
   });
 
+  it('recovers a missing Feishu session in its original project and mode, even if only the default is available', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-bound-project-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const project = path.join(root, 'chosen');
+    store.settings.set('bridge_default_work_dir', root);
+    store.settings.set('bridge_allowed_workspace_roots', root);
+    store.settings.set('bridge_project_registry_json', JSON.stringify({ schema: 'codex-im-suite/project-registry/v1',
+      projects: [{ id: 'chosen', displayName: 'Chosen', type: 'generic', workspaceRoot: project, enabled: true, accessMode: 'read_write' }] }));
+    getBridgeContext().ownerDevelopment = {
+      inspect: () => assert.fail(), pull: async () => assert.fail(), classifyPull: async () => assert.fail(),
+    };
+    const address = { channelType: 'feishu', chatType: 'p2p', chatId: 'owner-private' } as const;
+    const first = router.createBinding(address, project);
+    store.updateChannelBinding(first.id, { mode: 'plan' });
+    store.sessions.clear();
+    const missing = router.resolve(address);
+    assert.notEqual(missing.codepilotSessionId, first.codepilotSessionId);
+    assert.equal(missing.workingDirectory, project);
+    assert.equal(missing.mode, 'plan');
+    assert.equal(router.canResumeBinding(missing), false);
+    assert.equal(router.hasCurrentBindingSession(missing), true);
+    assert.equal(fs.existsSync(project), false);
+    fs.mkdirSync(project);
+    store.sessions.clear();
+    const restored = router.resolve(address);
+    assert.equal(restored.workingDirectory, project);
+    assert.equal(store.getSession(restored.codepilotSessionId)?.working_directory, project);
+    assert.equal(restored.mode, 'plan');
+    assert.equal(router.canResumeBinding(restored), true);
+  });
+
   it('clears only sdkSessionId when bridge fingerprint changes', () => {
     const first = router.resolve({ channelType: 'telegram', chatId: 'profile-chat' });
     store.bindings.set('telegram:profile-chat', {
@@ -204,6 +239,35 @@ describe('channel-router', () => {
     const second = router.resolve({ channelType: 'telegram', chatId: '123' });
     assert.notEqual(first.codepilotSessionId, second.codepilotSessionId);
     assert.equal(second.workingDirectory, '/tmp/test');
+  });
+
+  it('retains an enabled structured project outside legacy roots without admitting its siblings or disabled roots', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-router-registry-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const project = path.join(root, 'registered');
+    const sibling = path.join(root, 'sibling');
+    fs.mkdirSync(project);
+    fs.mkdirSync(sibling);
+    const address = { channelType: 'feishu', chatId: 'structured' };
+    const registration = { id: 'registered', displayName: 'Registered', type: 'generic', workspaceRoot: project,
+      accessMode: 'read_only', enabled: true };
+    const setEnabled = (enabled: boolean) => store.settings.set('bridge_project_registry_json', JSON.stringify({
+      schema: 'codex-im-suite/project-registry/v1', projects: [{ ...registration, enabled }],
+    }));
+    setEnabled(true);
+    const first = router.createBinding(address, project);
+    assert.equal(router.canResumeBinding(first), true);
+    assert.equal(router.resolve(address).codepilotSessionId, first.codepilotSessionId);
+    assert.equal(router.canResumeBinding({ ...first, workingDirectory: sibling }), false);
+    setEnabled(false);
+    assert.equal(router.canResumeBinding(first), false);
+    assert.equal(router.resolve(address).workingDirectory, '/tmp/test');
+    setEnabled(true);
+    store.settings.set('bridge_project_denied_roots', root);
+    assert.equal(router.canResumeBinding(first), false);
+    store.settings.delete('bridge_project_denied_roots');
+    store.settings.set('bridge_project_registry_json', '{invalid');
+    assert.equal(router.canResumeBinding(first), false);
   });
 
   it('resolve() rebinds to a fresh session after the binding has been idle too long', () => {

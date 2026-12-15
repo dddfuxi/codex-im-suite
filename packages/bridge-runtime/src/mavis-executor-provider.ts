@@ -3,15 +3,15 @@
  *
  * Implements the `LLMProvider.streamChat` contract by delegating the
  * work to a remote mavis session:
- *   1. `preDispatch(params)` runs the pre-dispatch phase:
+ *   1. `preDispatch(params, onSubmitting)` prepares and submits the prompt:
  *      - assert workingDirectory is inside `allowedWorkspaceRoots`
  *      - look up binding for `params.sessionId`
  *      - if binding is fresh (< 24h) and mavis session still exists →
  *        `client.communicationSend({ to, command: 'prompt', content })`
  *      - else → `client.createSession({ agent, from: 'root', prompt, title, workspace })`
  *        and write a new binding.
- *      - any failure here is **recoverable** — caller may fall back to
- *        the Codex main chain.
+ *      - onSubmitting runs immediately before the CLI call. From that
+ *        point even a missing receipt cannot authorize a second dispatch.
  *
  *   2. `streamUntilFinish(params, binding, controller)` runs the
  *      post-dispatch phase:
@@ -30,8 +30,7 @@
  *      caller (`HubLlmProvider`) is expected to have decided to use us
  *      (via `ExecutorProviderRegistry.resolveForRequest`) and is OK
  *      with the two-phase model. We expose `preDispatch` so the
- *      caller can drive the pre-dispatch phase and decide on fallback
- *      between phases.
+ *      caller can distinguish preparation failures from uncertain submission.
  */
 
 import crypto from 'node:crypto';
@@ -62,6 +61,7 @@ import type {
 } from './mavis-cli-client.js';
 
 export interface MavisExecutorOptions {
+  validateManagedOwner?: (params: StreamChatParams, directory: string) => boolean;
   client: MavisClient;
   config: Config;
   agentName: string;             // default 'mavis'
@@ -590,18 +590,39 @@ export class MavisExecutorProvider implements LLMProvider {
   }
 
   /**
-   * Pre-dispatch phase — recoverable. Caller may fall back to default
-   * Codex chain on any thrown error.
+   * Only preparation errors can precede onSubmitting. The binding returned
+   * here belongs to this turn, unlike the compatibility field on the provider.
    *
    * Two paths:
    * - Resume path: existing binding within 24h window → `communication send`
    * - New path: no binding (or expired / GC'd) → `session new`
    */
-  async preDispatch(params: StreamChatParams): Promise<void> {
+  async preDispatch(params: StreamChatParams, onSubmitting?: () => void): Promise<MavisSessionBinding> {
+    params.abortController?.signal.throwIfAborted();
     // 1) workspace gate
     const providerWorkspace = resolveProviderWorkspace(params);
     const workingDirectory = providerWorkspace.workingDirectory || this.opts.config.defaultWorkDir;
     assertWorkspaceAllowed(workingDirectory, this.allowedRoots);
+    if (this.opts.config.pinnedHarness) {
+      const plan = params.workspacePlan;
+      if (params.sourceChannelType !== 'feishu' || !params.sourceChatId || !params.sourceUserId
+          || !this.opts.config.feishuOwnerUsers?.includes(params.sourceUserId)
+          || !this.opts.validateManagedOwner?.(params, workingDirectory)
+          || !plan || plan.primaryWorkspace.accessMode !== 'read_write' || plan.temporaryMounts.length
+          || params.permissionMode === 'plan' || this.opts.config.mavisReadOnly || !providerWorkspace.workingDirectory
+          || !fs.statSync(workingDirectory).isDirectory() || path.relative(workingDirectory, fs.realpathSync.native(workingDirectory)) !== '') {
+        throw new MavisSafetyError('workspace_denied', 'managed_bot_mavis_workspace_denied');
+      }
+      if (!(await this.probe()).ok) throw new Error('managed_bot_mavis_unavailable');
+      params.abortController?.signal.throwIfAborted();
+      const submit = onSubmitting;
+      onSubmitting = () => {
+        if (!this.opts.validateManagedOwner?.(params, workingDirectory)) {
+          throw new MavisSafetyError('workspace_denied', 'managed_bot_mavis_owner_changed');
+        }
+        submit?.();
+      };
+    }
 
     // 2) readOnly gate — v3.5 + v3.6 P1 fix: capability allow-list + permissionMode.
     //
@@ -638,7 +659,9 @@ export class MavisExecutorProvider implements LLMProvider {
 
     // 3) resume or new
     let existing = this.readBinding(params.sessionId);
-    if (!existing) {
+    if (this.opts.config.pinnedHarness) {
+      if (existing?.managedScope !== this.managedScope(params, workingDirectory)) existing = undefined;
+    } else if (!existing) {
       existing = findBindingBySource(getSourceIdentity(params), this.opts.config);
     }
     if (existing && isFresh(existing)) {
@@ -647,18 +670,21 @@ export class MavisExecutorProvider implements LLMProvider {
       try {
         info = await this.opts.client.info(existing.mvsSessionId);
       } catch (err) {
+        params.abortController?.signal.throwIfAborted();
         // info failed (likely 404 / GC'd) → drop binding and fall through to new path
         removeBinding(existing.bridgeSessionId, this.opts.config);
-        return this.preDispatchNew(params, workingDirectory);
+        return this.preDispatchNew(params, workingDirectory, onSubmitting);
       }
+      params.abortController?.signal.throwIfAborted();
       if (!info.session) {
         removeBinding(existing.bridgeSessionId, this.opts.config);
-        return this.preDispatchNew(params, workingDirectory);
+        return this.preDispatchNew(params, workingDirectory, onSubmitting);
       }
       const bridgeSender = await this.resolveBridgeSenderForResume();
+      params.abortController?.signal.throwIfAborted();
       if (!bridgeSender.ok) {
         removeBinding(existing.bridgeSessionId, this.opts.config);
-        return this.preDispatchNew(params, workingDirectory);
+        return this.preDispatchNew(params, workingDirectory, onSubmitting);
       }
       let resumeCursor: ReturnType<typeof getLastMavisMessageCursor> | undefined;
       try {
@@ -667,40 +693,53 @@ export class MavisExecutorProvider implements LLMProvider {
       } catch {
         // Cursor seeding is best-effort. Existing binding cursor still applies.
       }
+      params.abortController?.signal.throwIfAborted();
+      const content = buildTurnPromptWithInputFiles(params, materializeMavisInputFiles(params, this.turnStorage));
+      params.abortController?.signal.throwIfAborted();
+      onSubmitting?.();
+      params.abortController?.signal.throwIfAborted();
       const sendResult = await this.opts.client.communicationSend({
         from: bridgeSender.from,
         to: existing.mvsSessionId,
         command: 'prompt',
-        content: buildTurnPromptWithInputFiles(
-          params,
-          materializeMavisInputFiles(params, this.turnStorage),
-        ),
+        content,
         // Use a configured Mavis sender when the bridge process does not
         // inherit $__MAVIS_PARENT_SESSION_ID; never pass the bridge sessionId.
       });
       if (!sendResult.ok) {
         throw new MavisSafetyError(
           'send_failed',
-          `mavis 端续聊入队失败：${sendResult.error || 'unknown'}`,
+          '未确认 Mavis 续聊请求是否入队。',
         );
       }
-      this.binding = upsertBindingForResume(existing, this.opts.config, params, resumeCursor);
-      return;
+      const binding = upsertBindingForResume(existing, this.opts.config, params, resumeCursor);
+      this.binding = binding;
+      return binding;
     }
 
     if (existing) {
       // Expired binding — drop and create new
       removeBinding(existing.bridgeSessionId, this.opts.config);
     }
-    return this.preDispatchNew(params, workingDirectory);
+    return this.preDispatchNew(params, workingDirectory, onSubmitting);
   }
 
-  private async preDispatchNew(params: StreamChatParams, workingDirectory: string): Promise<void> {
+  private managedScope(params: StreamChatParams, workingDirectory: string): string {
+    return crypto.createHash('sha256').update(JSON.stringify([
+      this.opts.config.managedBotId, this.opts.config.feishuAppId, this.opts.agentName, params.sessionId,
+      params.sourceUserId, params.sourceChatId, params.sourceThreadId, path.resolve(workingDirectory),
+    ])).digest('hex');
+  }
+
+  private async preDispatchNew(params: StreamChatParams, workingDirectory: string, onSubmitting?: () => void): Promise<MavisSessionBinding> {
     const title = buildMavisSessionTitle(params);
     const turnPrompt = buildTurnPromptWithInputFiles(
       params,
       materializeMavisInputFiles(params, this.turnStorage),
     );
+    params.abortController?.signal.throwIfAborted();
+    onSubmitting?.();
+    params.abortController?.signal.throwIfAborted();
     const created = await this.opts.client.createSession({
       agent: this.opts.agentName,
       from: 'root',
@@ -708,25 +747,18 @@ export class MavisExecutorProvider implements LLMProvider {
       title,
       workspace: workingDirectory,
     });
-    // v3.5 P1 fix: validate the sessionId the CLI returned. The previous
-    // implementation wrote a binding with whatever `created.session.sessionId`
-    // was — including the empty string fallback in `MavisClient.createSession`.
-    // That made `mavisSessionId: ''` indistinguishable from a successful
-    // dispatch, so a downstream `client.info('')` failure would land in
-    // post-dispatch (non-recoverable) instead of pre-dispatch (recoverable),
-    // risking double-execution if the caller falls back to Codex.
-    //
-    // Reject malformed sessionId here so the caller can fall back.
+    // An unusable receipt is not proof that Mavis rejected the prompt.
     if (!isValidMvsSessionId(created.session?.sessionId)) {
       throw new MavisSafetyError(
         'dispatch_failed',
-        `mavis CLI session new 未返回合法 sessionId：${JSON.stringify(created.session?.sessionId)}`,
+        '未收到可核验的 Mavis 会话编号。',
       );
     }
     const model = created.session?.model || { provider_id: this.opts.agentName, model_id: 'unknown' };
     const now = nowIso();
     const next: MavisSessionBinding = applySourceIdentity({
       bridgeSessionId: params.sessionId,
+      ...(this.opts.config.pinnedHarness ? { managedScope: this.managedScope(params, workingDirectory) } : {}),
       mvsSessionId: created.session.sessionId,
       agentName: this.opts.agentName,
       createdAt: now,
@@ -740,6 +772,7 @@ export class MavisExecutorProvider implements LLMProvider {
     }, params);
     upsertBinding(next, this.opts.config);
     this.binding = next;
+    return next;
   }
 
   /**
@@ -1090,21 +1123,19 @@ export class MavisExecutorProvider implements LLMProvider {
   streamChat(params: StreamChatParams): ReadableStream<string> {
     return new ReadableStream<string>({
       start: async (controller) => {
+        let submitting = false;
         try {
-          await this.preDispatch(params);
-          if (!this.binding) {
-            controller.enqueue(sse('error', {
-              code: 'unknown',
-              short: 'pre-dispatch 未产生 binding',
-            } satisfies { code: MavisSseErrorCode; short: string }));
-            controller.close();
-            return;
-          }
-          await this.streamUntilFinish(params, this.binding, controller);
+          const binding = await this.preDispatch(params, () => {
+            submitting = true;
+            controller.enqueue(sse('status', { replayBlocked: true }));
+          });
+          params.abortController?.signal.throwIfAborted();
+          await this.streamUntilFinish(params, binding, controller);
           controller.close();
         } catch (err) {
           const code: MavisSseErrorCode = err instanceof MavisSafetyError ? err.code : 'unknown';
-          const short = err instanceof MavisSafetyError
+          const short = submitting ? 'Mavis 请求已尝试提交，未确认结果，请先核对远端任务。'
+            : err instanceof MavisSafetyError
             ? err.message
             : summarizeMavisFailureMessage(err instanceof Error ? err.message : String(err));
           controller.enqueue(sse('error', { code, short }));

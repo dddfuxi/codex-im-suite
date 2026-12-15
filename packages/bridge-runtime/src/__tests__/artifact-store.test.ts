@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,25 @@ async function loadArtifactStore() {
 }
 
 describe('turn artifact store', () => {
+  it('discards the whole registration when a checked output changes before import', async t => {
+    const module = await loadArtifactStore();
+    assert.ok(module);
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-artifact-checked-import-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const store = new module.ArtifactStore({ artifactRoot: path.join(root, 'artifacts'), scratchRoot: path.join(root, 'scratch'), registeredProjects: [] });
+    const scope = { sessionId: 'session', turnId: 'turn' };
+    const output = (name: string, checked: string, actual: string) => {
+      const filePath = path.join(root, name); fs.writeFileSync(filePath, actual);
+      return { filePath, expected: { sha256: createHash('sha256').update(checked).digest('hex'), sizeBytes: Buffer.byteLength(checked) } };
+    };
+    const files = [output('first.txt', 'first', 'first'), output('second.txt', 'before', 'mutate')];
+    assert.throws(() => store.registerArtifacts({ ...scope, files, source: { kind: 'tool_result' } }), /artifact_source_changed/u);
+    const directory = store.getArtifactDirectory(scope);
+    assert.deepEqual(fs.readdirSync(directory).sort(), ['回合元数据.json', '回合元数据.md']);
+    assert.throws(() => store.registerArtifacts({ ...scope, files: [{ filePath: path.join(directory, '回合元数据.json') }],
+      source: { kind: 'tool_result' } }), /artifact_source_invalid/u);
+  });
+
   it('imports generated files into the turn store and writes a hashed manifest', async () => {
     const module = await loadArtifactStore();
     assert.ok(module, 'artifact store should exist');

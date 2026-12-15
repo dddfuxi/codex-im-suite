@@ -1,4 +1,7 @@
 import * as esbuild from 'esbuild';
+import { copyFileSync } from 'node:fs';
+await import('./build-windows-isolation.mjs');
+await import('./build-isolated-mcp.mjs');
 
 const sharedExternals = [
   // SDKs must stay external because they resolve their own CLI/runtime files.
@@ -19,6 +22,19 @@ await esbuild.build({
   format: 'esm',
   target: 'node20',
   outfile: 'dist/daemon.mjs',
+  external: sharedExternals,
+  banner: sharedBanner,
+});
+copyFileSync(new URL('../../../scripts/export-glb-asset-package.py', import.meta.url),
+  new URL('../dist/export-glb-asset-package.py', import.meta.url));
+
+await esbuild.build({
+  entryPoints: ['src/local-isolation-check-cli.ts'],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node20',
+  outfile: 'dist/local-isolation-check-cli.mjs',
   external: sharedExternals,
   banner: sharedBanner,
 });
@@ -111,4 +127,44 @@ await esbuild.build({
   banner: sharedBanner,
 });
 
-console.log('Built daemon, memory optimizer, memory item, sticker semantic, memory layout migration, workspace cleanup, skill lifecycle, scheduled task, and Codex model catalog CLI bundles');
+await esbuild.build({
+  entryPoints: ['src/workflow-control-cli.ts'],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node20',
+  outfile: 'dist/workflow-control-cli.mjs',
+  external: sharedExternals,
+  banner: sharedBanner,
+});
+
+await esbuild.build({
+  entryPoints: ['src/speech/speech-control-cli.ts'], bundle: true, platform: 'node', format: 'esm',
+  target: 'node20', outfile: 'dist/speech-control-cli.mjs', external: sharedExternals, banner: sharedBanner,
+});
+copyFileSync(new URL('../src/speech/managed-dependencies.json', import.meta.url),
+  new URL('../dist/speech-managed-dependencies.json', import.meta.url));
+
+await esbuild.build({
+  entryPoints: ['src/mcp-credential-status-cli.ts'], bundle: true, platform: 'node', format: 'esm',
+  target: 'node20', outfile: 'dist/mcp-credential-status-cli.mjs', external: sharedExternals, banner: sharedBanner,
+});
+
+await esbuild.build({
+  entryPoints: ['src/usage-control-cli.ts'], bundle: true, platform: 'node', format: 'esm',
+  target: 'node20', outfile: 'dist/usage-control.mjs', external: sharedExternals, banner: sharedBanner,
+});
+
+await esbuild.build({
+  entryPoints: ['src/model-api-control-cli.ts'], bundle: true, platform: 'node', format: 'esm',
+  target: 'node20', outfile: 'dist/model-api-control-cli.mjs', external: sharedExternals, banner: sharedBanner,
+});
+await esbuild.build({
+  entryPoints: ['src/workspace-review-panel-cli.ts'], bundle: true, platform: 'node', format: 'esm',
+  target: 'node20', outfile: 'dist/workspace-review-panel-cli.mjs', external: sharedExternals, banner: sharedBanner,
+});
+await esbuild.build({
+  entryPoints: ['src/mcp-credential-set-cli.ts'], bundle: true, platform: 'node', format: 'esm',
+  target: 'node20', outfile: 'dist/mcp-credential-set-cli.mjs', external: sharedExternals, banner: sharedBanner,
+});
+console.log('Built daemon and Runtime control CLI bundles');

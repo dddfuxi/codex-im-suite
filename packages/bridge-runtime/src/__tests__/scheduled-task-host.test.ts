@@ -132,6 +132,34 @@ describe('scheduled task runtime host', () => {
     assert.equal(result.messageId, 'om_notify');
   });
 
+  it('distinguishes both transport retries and recovered deliveries from an initial send while the run is pending', async () => {
+    const attempts: boolean[] = [];
+    let sends = 0;
+    const execute = createScheduledTaskRunExecutor({
+      resolveWorkspacePlan: async () => assert.fail('notify must not resolve a workspace'),
+      runAgentTurn: async () => assert.fail('notify must not start an agent'),
+      deliver: async ({ redelivery }) => {
+        attempts.push(redelivery);
+        if (redelivery) return { ok: false, errorKind: 'permission', error: '禁止补交' };
+        sends++;
+        return { ok: false, errorKind: 'network', error: 'connection reset' };
+      },
+      tools: new Map(),
+      sleep: async () => {},
+    });
+    const task = makeScheduledTask({ action: { kind: 'notify', text: '通知' } });
+    const run = makeScheduledRun({ deliveryStatus: 'pending' });
+    const first = await execute({ task, run, mode: 'full' });
+    assert.equal(first.executionStatus, 'ok');
+    assert.equal(first.deliveryStatus, 'failed');
+    assert.equal(first.errorKind, 'permission');
+    const previousRun = { ...run, deliveryPayload: first.deliveryPayload };
+    const recovered = await execute({ task, run, previousRun, mode: 'delivery_only' });
+    assert.equal(recovered.errorKind, 'permission');
+    assert.deepEqual(attempts, [false, true, true]);
+    assert.equal(sends, 1);
+  });
+
   it('rejects an unregistered controlled tool without executing arbitrary input', async () => {
     const execute = createScheduledTaskRunExecutor({
       resolveWorkspacePlan: async () => assert.fail('tool must not resolve a workspace'),
@@ -246,7 +274,10 @@ describe('scheduled task runtime host', () => {
         now: () => '2026-07-18T08:00:00.000Z',
         execute: async () => ({ executionStatus: 'ok', deliveryStatus: 'not_requested' }),
       });
-      const host = createScheduledTaskHost({ store, service });
+      const host = createScheduledTaskHost({ store, service, tools: new Map([['tool.approved', {
+        name: 'tool.approved', idempotent: true, requiredRole: 'owner',
+        execute: async () => assert.fail('creating a task must not invoke it'),
+      }]]) });
       const controlled = makeTaskCreate({
         action: {
           kind: 'controlled_tool',
@@ -325,6 +356,9 @@ describe('scheduled task runtime host', () => {
         tick: async () => { calls.push('tick'); return 0; },
         ensureTaskState: async () => assert.fail('not used'),
         runNow: async () => assert.fail('not used'),
+        startManualRun: async () => assert.fail('not used'),
+        cancelRun: async () => assert.fail('not used'),
+        stopActiveRuns: () => assert.fail('not used'),
       },
       pollMs: 5000,
       setInterval: (handler: () => void) => {
@@ -344,6 +378,34 @@ describe('scheduled task runtime host', () => {
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(cleared, true);
     assert.deepEqual(calls, ['recover', 'tick', 'tick']);
+  });
+
+  it('makes the scheduler ready after recovery without waiting for the first background run', async () => {
+    const calls: string[] = [];
+    let resolveTick!: (count: number) => void;
+    const tick = new Promise<number>((resolve) => { resolveTick = resolve; });
+    const scheduler = createScheduledTaskScheduler({
+      service: {
+        recover: async () => { calls.push('recover'); return 0; },
+        tick: () => { calls.push('tick'); return tick; },
+        ensureTaskState: async () => assert.fail('not used'),
+        runNow: async () => assert.fail('not used'),
+        startManualRun: async () => assert.fail('not used'),
+        cancelRun: async () => assert.fail('not used'),
+        stopActiveRuns: () => assert.fail('not used'),
+      },
+      pollMs: 5000,
+      backgroundFirstTick: true,
+      setInterval: () => { calls.push('timer'); return 1 as unknown as NodeJS.Timeout; },
+      clearInterval: () => {},
+    });
+    try {
+      await scheduler.start();
+      assert.deepEqual(calls, ['recover', 'timer', 'tick']);
+    } finally {
+      scheduler.stop();
+      resolveTick(0);
+    }
   });
 
   it('builds Feishu task and failure cards from redacted summaries only', () => {

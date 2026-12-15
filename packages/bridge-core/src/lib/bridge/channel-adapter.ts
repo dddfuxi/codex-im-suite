@@ -143,6 +143,11 @@ export abstract class BaseChannelAdapter {
     return { ok: false, error: 'Local file sending is not supported by this adapter' };
   }
 
+  async sendLocalAudio(_chatId: string, _filePath: string, _replyToMessageId?: string,
+    _options?: { expectedSha256?: string }): Promise<SendResult> {
+    return { ok: false, error: 'Local audio sending is not supported by this adapter' };
+  }
+
   /**
    * Upload a local file to a platform-native cloud space and return a share link.
    * Used when the channel cannot deliver the file directly due to size limits.
@@ -274,7 +279,7 @@ export abstract class BaseChannelAdapter {
   sendConversationMessage?(_request: ConversationMessageRequest): Promise<ConversationMessageSendResult>;
 
   /** Called when message processing starts (e.g., typing indicator). */
-  onMessageStart?(_chatId: string): void;
+  onMessageStart?(_chatId: string, _turnContext?: import('./types.js').StreamingCardTurnContext): void;
 
   /** Called when message processing ends. */
   onMessageEnd?(_chatId: string): void;

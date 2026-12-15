@@ -50,18 +50,33 @@ export function normalizeWorkProfileKey(value: string): string {
     .slice(0, 80) || 'general';
 }
 
-function parseEntries(existing: string): Map<string, WorkProfileEntry> {
-  const entries = new Map<string, WorkProfileEntry>();
+function* entryBlocks(existing: string) {
   for (const match of existing.matchAll(ENTRY_RE)) {
     const body = match[4].replace(/^### .*?\n\n/u, '').trim();
-    entries.set(match[1], {
+    const entry: WorkProfileEntry = {
       key: match[1],
       content: body,
       contentHash: match[2],
       updatedAt: match[3],
-    });
+    };
+    const start = match.index! + match[0].indexOf('\n') + 1;
+    yield { entry, start, end: start + match[4].length };
   }
-  return entries;
+}
+
+/** Offsets in the freshly read source, excluding change logs and pre-v2 history. */
+export function currentWorkProfileRanges(source: string): Array<{ start: number; end: number }> | undefined {
+  if (!source.includes(PROFILE_MARKER)) return undefined;
+  const header = /^## 当前有效状态[ \t]*$/mu.exec(source);
+  if (!header) return [];
+  const start = header.index + header[0].length;
+  const end = source.slice(start).search(/^## (?:最近变更|历史兼容记录)[ \t]*$/mu);
+  const current = source.slice(start, end < 0 ? undefined : start + end);
+  const entries = new Map<string, { start: number; end: number }>();
+  for (const block of entryBlocks(current)) {
+    if (block.entry.content) entries.set(block.entry.key, { start: start + block.start, end: start + block.end });
+  }
+  return [...entries.values()];
 }
 
 function parseRecentChanges(existing: string): string[] {
@@ -117,7 +132,8 @@ export function upsertWorkProfileEntry(filePath: string, input: WorkProfileEntry
   const key = normalizeWorkProfileKey(input.key);
   const normalizedContent = input.content.trim();
   const nextHash = contentHash(normalizedContent);
-  const entries = parseEntries(existing);
+  const entries = new Map<string, WorkProfileEntry>();
+  for (const { entry } of entryBlocks(existing)) entries.set(entry.key, entry);
   const current = entries.get(key);
   if (current?.contentHash === nextHash) {
     return { changed: false, key, contentHash: nextHash };

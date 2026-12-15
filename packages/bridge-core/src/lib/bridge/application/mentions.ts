@@ -209,7 +209,13 @@ function isFeishuDirectMentionExecutionClause(clause: string, options: FeishuMen
     || /^(?:请|帮我|帮忙|麻烦|劳驾|你|机器人|bot).{0,16}(?:另一个人|另个人|别人|其他人|其他成员|群里的人|某个人|随便一个人|一个(?:成员|群成员|机器人|参与者|玩家|用户|人)|一位(?:成员|群成员|机器人|参与者|玩家|用户|人)|某个(?:成员|群成员|机器人|参与者|玩家|用户|人))/iu.test(directCompact);
 }
 
-function extractFeishuOrchestratedStarterTargets(userText: string): string[] {
+export function hasFeishuCounterpartyMentionHandoff(userText: string): boolean {
+  const compact = (userText || '').normalize('NFKC').replace(/\s+/gu, '');
+  return /(?:每次|每轮|每回合|发言完|说完|回复完|观点后|结束前).{0,48}(?:艾特|@|＠|\bat\b|mention|点名|通知).{0,24}(?:对方|另一方|另一个|下一位|下一个|彼此|互相)/iu.test(compact)
+    || /(?:必须|需要|要|务必|记得|都得|都要|应当|应该).{0,24}(?:艾特|@|＠|\bat\b|mention|点名|通知).{0,24}(?:对方|另一方|另一个|下一位|下一个|彼此|互相)/iu.test(compact);
+}
+
+export function extractFeishuOrchestratedStarterTargets(userText: string): string[] {
   const normalized = (userText || '').normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   if (!normalized) return [];
   const compact = normalized.replace(/\s+/g, '');
@@ -223,9 +229,7 @@ function extractFeishuOrchestratedStarterTargets(userText: string): string[] {
   const immediatelyStartsSession = directlyStartsInteraction
     || /(?:来|开|开始|启动|发起)(?:一|这)?(?:局|轮|场|次|个)/u.test(compact)
     || /(?:现在|立即|马上)(?:开始|开局|启动|发起|进行)/u.test(compact);
-  const repeatedMentionHandoff = /(?:每次|每轮|每回合|发言完|说完|回复完|观点后|结束前).{0,48}(?:艾特|@|＠|\bat\b|mention|点名|通知).{0,24}(?:对方|另一方|另一个|下一位|下一个|彼此|互相)/iu.test(compact);
-  const mandatoryMentionHandoff = /(?:必须|需要|要|务必|记得|都得|都要|应当|应该).{0,24}(?:艾特|@|＠|\bat\b|mention|点名|通知).{0,24}(?:对方|另一方|另一个|下一位|下一个|彼此|互相)/iu.test(compact);
-  const requiresMentionHandoff = repeatedMentionHandoff || mandatoryMentionHandoff;
+  const requiresMentionHandoff = hasFeishuCounterpartyMentionHandoff(compact);
 
   const targets = new Map<string, string>();
   if (directlyStartsInteraction && requiresMentionHandoff) {
@@ -267,8 +271,15 @@ function isFeishuTaskSchedulingContext(userText: string): boolean {
 
 export function isFeishuMentionExecutionRequest(userText: string, options: FeishuMentionIntentOptions = {}): boolean {
   if (isFeishuTaskSchedulingContext(userText) || isFeishuMentionHowToOrDiagnosticRequest(userText)) return false;
-  return extractFeishuOrchestratedStarterTargets(userText).length > 0
+  return isCurrentFeishuSenderMentionRequest(userText, options)
+    || extractFeishuOrchestratedStarterTargets(userText).length > 0
     || splitFeishuMentionIntentClauses(userText).some((clause) => isFeishuDirectMentionExecutionClause(clause, options));
+}
+
+/** 只接受整句当前动作；不从否定、转述或多目标请求中截取“艾特我”。 */
+export function isCurrentFeishuSenderMentionRequest(userText: string, options: FeishuMentionIntentOptions = {}): boolean {
+  const compact = stripLeadingFeishuMentionInvocation(userText, options);
+  return /^(?:(?:测试|试)(?:一)?下[,。:、]?|(?:现在|立即|马上)[,:、]?)?(?:请|麻烦|劳驾)?你?(?:帮我|帮忙)?(?:艾特|@|at|mention)(?:一下|下)?我(?:一下|下)?[吧呀呢啊哈哦]?[。.!！~]*$/iu.test(compact);
 }
 
 function isFeishuAmbiguousPronounTarget(target: string): boolean {

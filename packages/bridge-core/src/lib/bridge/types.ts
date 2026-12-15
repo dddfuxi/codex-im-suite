@@ -18,6 +18,12 @@ export type { FileAttachment } from './host.js';
  */
 export type ChannelType = string;
 
+/** Image identity supplied by a successful channel upload, never by the model. */
+export interface FeishuCardHeroImage {
+  imageKey: string;
+  alt: string;
+}
+
 /** Unique address of a user within a channel */
 export interface ChannelAddress {
   channelType: ChannelType;
@@ -62,6 +68,10 @@ export interface InboundMessage {
   text: string;
   /** Structured adapter event kind for non-text messages that still need agent handling. */
   messageKind?: string;
+  /** Only stamped by the authenticated live Feishu text event path; history polling cannot set it. */
+  feishuLivePrivateUserText?: true;
+  /** Authenticated live user event, including group and file messages. Never set by polling or resume. */
+  feishuLiveTurnUser?: true;
   /** Timestamp of the message (ISO string or unix epoch ms) */
   timestamp: number;
   /** If this is a callback query (inline button press), the callback data */
@@ -132,6 +142,12 @@ export interface OutboundMessage {
   mentions?: OutboundMention[];
   /** Feishu-specific interactive card payload. Non-Feishu adapters ignore it. */
   feishuCardJson?: string;
+  /** Host-only: plain fallback cannot stand in for a delivered authorization button. */
+  feishuRequireInteractive?: true;
+  /** Ephemeral fallback for a failed delivery notice. Never enters a prepared plan. */
+  feishuRedeliveryAction?: import('./application/feishu-turn-actions.js').FeishuTurnAction;
+  /** Ephemeral, trusted display data for a non-streaming reply or CardKit fallback. */
+  feishuRun?: { summary: RunSummary; elapsedMs: number; failed: boolean; sourceText?: string };
   /** Bridge-owned proof for an otherwise gated native-media delivery. */
   verifiedMediaAction?: VerifiedMediaAction;
 }
@@ -285,13 +301,20 @@ export interface RunSummary {
 
 /**
  * 流式卡片收尾时由 bridge-manager 交给 adapter 的本轮关联信息。
- * adapter 只将其用于按实际出站消息 ID 回填后续原生回复的上下文，
- * 不能据此直接执行请求或改变权限判断。
+ * adapter 用它按实际出站消息 ID 回填后续原生回复上下文；原消息 ID
+ * 匹配时另可按受控通用词合成教程标题，不直显原文、不执行请求或改变权限。
  */
 export interface StreamingCardTurnContext {
+  /** Trusted in-process capability, never part of an outbound envelope or journal. */
+  mobileAction?: import('./application/feishu-turn-actions.js').FeishuTurnAction;
   codepilotSessionId?: string;
   sourceMessageId?: string;
   sourceText?: string;
+  /** Presentation only; never creates a successful execution or delivery receipt. */
+  pendingOutcome?: '部分完成' | '等待授权' | '投递失败';
+  /** Never interpret a trusted status notice or partial draft as a media request. */
+  noticeOnly?: boolean;
+  startedAt?: number;
 }
 
 // ── Config ─────────────────────────────────────────────────────

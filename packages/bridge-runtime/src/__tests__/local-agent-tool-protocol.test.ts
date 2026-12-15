@@ -12,16 +12,19 @@ import {
   buildDeterministicToolAnswer,
   buildJsonToolFinalResponsePrompt,
   buildVisibleToolOutcomeFallback,
+  collectJsonToolArtifacts,
   normalizeGeneratedToolFinalText,
   buildToolResultPrompt,
   buildFallbackJsonToolRequest,
   executeJsonToolRequest,
+  executeJsonToolRequestAsync,
   injectMcpArtifactRoot,
   isJsonToolProtocolEligible,
   parseJsonToolRequest,
   planConfiguredJsonToolRequest,
   planDeterministicJsonToolRequest,
   validateJsonToolRequest,
+  type JsonToolRequest,
 } from '../local-agent-tool-protocol.js';
 
 describe('local agent JSON tool protocol', () => {
@@ -120,7 +123,7 @@ describe('local agent JSON tool protocol', () => {
       { workingDirectory: 'C:\\unity\\ST3', allowedRoots: ['C:\\unity\\ST3'] },
     );
     assert.match(artifactPrompt, /shell_artifact/);
-    assert.match(artifactPrompt, /artifact-producing/);
+    assert.match(artifactPrompt, /Declare the files in artifactPaths; the runtime verifies the actual bytes/);
 
     const mcpPrompt = buildJsonToolProtocolPrompt(
       { kind: 'tool_required', reason: 'switch Unity scene', requiredToolFamilies: ['unity-mcp', 'mcp'] },
@@ -245,6 +248,53 @@ describe('local agent JSON tool protocol', () => {
     assert.equal(request?.args.kind, 'folders');
   });
 
+  it('plans only one literal filename and preserves Windows path punctuation', () => {
+    const plan = (prompt: string) => planDeterministicJsonToolRequest(prompt, { requirementKind: 'local_read_required' });
+    for (const [prompt, expected] of [
+      ['读取 input.txt 的正文', 'input.txt'],
+      ['查看 input.txt', 'input.txt'],
+      ['读取：C:\\Repo\\Game\\target.txt。', 'C:\\Repo\\Game\\target.txt'],
+      ['读取:C:/Repo/Game/target.txt', 'C:/Repo/Game/target.txt'],
+      ['读取“中国资料/版本 2.txt” 的正文', '中国资料/版本 2.txt'],
+      ['读取 "C:\\My Repo\\report (v2).txt"', 'C:\\My Repo\\report (v2).txt'],
+      ['打开 docs\\input.txt 并解释', 'docs\\input.txt'],
+      ['读取 "LICENSE"', 'LICENSE'],
+      ['读取 report.txt（目标是 report.txt）', 'report.txt'],
+      ['读取 https://example.test/a.md 旁边给出的 local.txt', 'local.txt'],
+    ]) {
+      assert.deepEqual(plan(prompt)?.request, { action: 'tool_request', tool: 'read_file', args: { path: expected } }, prompt);
+    }
+    for (const prompt of ['读取文件正文', '读取文件夹里的一份文件', '读取 a.txt 或 b.txt', '读取 “a.txt” 或 b.txt', '读取 https://example.test/a.md']) {
+      assert.equal(plan(prompt), null, prompt);
+    }
+    assert.equal(plan('列出 docs/v1.2 的目录')?.request.tool, 'list_dir');
+  });
+
+  it('keeps read targets literal and omits internal paths from filesystem failures', (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-literal-file-target-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, 'nested'));
+    fs.writeFileSync(path.join(root, 'nested', 'report.txt'), 'different file', 'utf8');
+    const access = { workingDirectory: root, allowedRoots: [root] };
+    const read = (value: string): JsonToolRequest => ({ action: 'tool_request', tool: 'read_file', args: { path: value } });
+    assert.equal(validateJsonToolRequest(read('report.txt'), access).ok, false);
+    for (const value of ['C:relative.txt', 'report.txt:$DATA', '\\\\host\\share\\report.txt']) {
+      assert.deepEqual(validateJsonToolRequest(read(value), access), { ok: false, error: 'path is not allowed' });
+    }
+    assert.deepEqual(validateJsonToolRequest(read('../outside.txt'), access), { ok: false, error: 'path is outside allowed roots' });
+    assert.deepEqual(executeJsonToolRequest(read('nested'), access), { tool: 'read_file', ok: false, error: 'target is not a file' });
+    // Missing file without a scope reproduces the original raw Node errno path.
+    assert.deepEqual(executeJsonToolRequest(read(path.join(root, 'report.txt'))), {
+      tool: 'read_file', ok: false, error: 'path is unavailable',
+    });
+    const directoryRead = t.mock.method(fs, 'readdirSync', () => { throw new Error(`cannot enumerate ${root}`); });
+    try {
+      assert.deepEqual(validateJsonToolRequest({ action: 'tool_request', tool: 'list_dir', args: { path: 'Assets' } }, access), {
+        ok: false, error: 'workspace directory could not be inspected',
+      });
+    } finally { directoryRead.mock.restore(); }
+  });
+
   it('resolves common project folders under a unique child directory when the working directory is the parent', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-json-tool-unity-'));
     try {
@@ -326,7 +376,7 @@ describe('local agent JSON tool protocol', () => {
     }
   });
 
-  it('builds and executes a shell request inside allowed roots', () => {
+  it('builds and executes a shell request inside allowed roots', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-json-tool-shell-'));
     try {
       const request = parseJsonToolRequest(JSON.stringify({
@@ -340,7 +390,7 @@ describe('local agent JSON tool protocol', () => {
         allowedRoots: [root],
       });
       assert.equal(validation.ok, true);
-      const result = executeJsonToolRequest(validation.request!);
+      const result = await executeJsonToolRequestAsync(validation.request!);
       assert.equal(result.ok, true);
       assert.equal((result.data as { exitCode: number }).exitCode, 0);
       assert.match((result.data as { stdout: string }).stdout, /shell-ok/);
@@ -488,7 +538,7 @@ describe('local agent JSON tool protocol', () => {
     assert.equal(plan?.request.args.tool, 'manage_camera');
   });
 
-  it('executes a configured artifact request and returns image artifacts', () => {
+  it('executes a configured artifact request and returns image artifacts', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-json-tool-artifact-'));
     try {
       const imagePath = path.join(root, 'desktop.png');
@@ -511,7 +561,7 @@ describe('local agent JSON tool protocol', () => {
       });
       assert.equal(validation.ok, true);
 
-      const result = executeJsonToolRequest(validation.request!);
+      const result = await executeJsonToolRequestAsync(validation.request!);
       assert.equal(result.ok, true);
       assert.equal(result.tool, 'shell_artifact');
 
@@ -524,7 +574,7 @@ describe('local agent JSON tool protocol', () => {
     }
   });
 
-  it('returns a failed shell result for non-zero exit codes', () => {
+  it('returns a failed shell result for non-zero exit codes', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-json-tool-shell-fail-'));
     try {
       const request = parseJsonToolRequest(JSON.stringify({
@@ -538,12 +588,34 @@ describe('local agent JSON tool protocol', () => {
         allowedRoots: [root],
       });
       assert.equal(validation.ok, true);
-      const result = executeJsonToolRequest(validation.request!);
+      const result = await executeJsonToolRequestAsync(validation.request!);
       assert.equal(result.ok, false);
       assert.equal((result.data as { exitCode: number }).exitCode, 2);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('resolves declared Shell artifacts in the command cwd and rejects old or partly missing output', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-json-tool-artifact-cwd-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const folder = path.join(root, 'sub'); fs.mkdirSync(folder);
+    const existing = path.join(folder, 'old.txt'); fs.writeFileSync(existing, 'old');
+    const execute = (command: string, artifactPaths: string[]) => executeJsonToolRequestAsync({
+      action: 'tool_request', tool: 'shell_artifact', args: { command, cwd: 'sub', artifactPaths },
+    }, { workingDirectory: root, allowedRoots: [root] });
+    const noop = `"${process.execPath}" -e "process.exit(0)"`;
+    const stale = await execute(noop, [existing]);
+    assert.equal(stale.ok, false);
+    assert.equal(stale.replayBlocked, true);
+    assert.deepEqual(collectJsonToolArtifacts(stale), { images: [], files: [] });
+    const make = (name: string) => `"${process.execPath}" -e "require('fs').writeFileSync('${name}','new')"`;
+    assert.equal((await execute(make('must-not-run.txt'), ['产物清单.json'])).ok, false);
+    assert.equal(fs.existsSync(path.join(folder, 'must-not-run.txt')), false);
+    assert.equal((await execute(make('first.txt'), ['first.txt', 'missing.txt'])).ok, false);
+    const fresh = await execute(make('final.txt'), ['final.txt']);
+    assert.equal(fresh.ok, true, JSON.stringify(fresh));
+    assert.deepEqual(collectJsonToolArtifacts(fresh).files, [path.join(folder, 'final.txt')]);
   });
 
   it('routes configured Unity MCP aliases to execute_code instead of shell', () => {
@@ -643,22 +715,25 @@ describe('local agent JSON tool protocol', () => {
     assert.match(answer || '', /Assets\/Screenshots\/test\.png/);
   });
 
-  it('builds cti-final image attachments from existing tool artifact paths', () => {
+  it('builds cti-final from admitted MCP image paths, not the peer result', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-json-tool-artifact-'));
     try {
       const imagePath = path.join(root, 'screenshot.png');
+      const unadmitted = path.join(root, 'reference.jpg');
       fs.writeFileSync(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      fs.writeFileSync(unadmitted, 'fixture reference');
       const answer = buildCtiFinalToolAnswer({
         tool: 'mcp_call',
         ok: true,
         data: {
           server: 'unityMCP',
           tool: 'manage_camera',
+          artifacts: [imagePath],
           result: JSON.stringify({
             success: true,
             data: {
               path: 'Assets/Screenshots/screenshot.png',
-              fullPath: imagePath,
+              fullPath: unadmitted,
             },
           }),
           durationMs: 10,
@@ -673,6 +748,11 @@ describe('local agent JSON tool protocol', () => {
       const payload = JSON.parse(payloadText) as { images: string[]; files: string[] };
       assert.deepEqual(payload.images, [path.resolve(imagePath)]);
       assert.deepEqual(payload.files, []);
+      // A command result can mention that very same existing file without
+      // producing an attachment or authorizing delivery.
+      assert.equal(buildCtiFinalToolAnswer({
+        tool: 'shell', ok: true, data: { stdout: imagePath, cwd: root },
+      }), null);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -691,6 +771,7 @@ describe('local agent JSON tool protocol', () => {
         data: {
           server: 'unityMCP',
           tool: 'manage_camera',
+          artifacts: [imagePath],
           result: JSON.stringify({
             success: true,
             data: {

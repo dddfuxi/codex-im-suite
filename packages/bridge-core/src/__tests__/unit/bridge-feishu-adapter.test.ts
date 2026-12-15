@@ -202,6 +202,43 @@ describe('FeishuAdapter deferred agent preparation', () => {
     ));
   });
 
+  it('stamps only live Feishu private text from a user with a native open ID', async () => {
+    const adapter = new FeishuAdapter() as any;
+    const queued: Array<{ messageId: string; feishuLivePrivateUserText?: true }> = [];
+    adapter.enqueue = (message: typeof queued[number]) => queued.push(message);
+    const build = (id: string) => {
+      const event = createFeishuTextEvent(`om_${id}`, '/changes preview');
+      event.message.chat_type = 'p2p';
+      return event;
+    };
+    await adapter.handleIncomingEvent(build('live_user'), true);
+    await adapter.handleIncomingEvent(build('history_user'));
+    const group = build('group_user'); group.message.chat_type = 'group';
+    await adapter.handleIncomingEvent(group, true);
+    const unknownTime = build('unknown_time'); unknownTime.message.create_time = '';
+    await adapter.handleIncomingEvent(unknownTime, true);
+    assert.equal(queued.find(item => item.messageId === 'om_live_user')?.feishuLivePrivateUserText, true);
+    assert.equal(queued.find(item => item.messageId === 'om_history_user')?.feishuLivePrivateUserText, undefined);
+    assert.equal(queued.filter(item => item.feishuLivePrivateUserText).length, 1);
+  });
+
+  it('audits a malformed maintenance command without copying its tail', async () => {
+    const auditLogs: Array<{ summary?: string; messageId?: string }> = [];
+    const store = createMockStore({ bridge_feishu_require_mention: 'false' }) as any;
+    store.insertAuditLog = (entry: { summary?: string; messageId?: string }) => auditLogs.push(entry);
+    initBridgeContext({ store, llm: { streamChat: () => new ReadableStream() },
+      permissions: { resolvePendingPermission: () => false }, lifecycle: {} });
+    const adapter = new FeishuAdapter() as any;
+    const queued: unknown[] = [];
+    adapter.enqueue = (message: unknown) => queued.push(message);
+    const event = createFeishuTextEvent('om_bad_credential_command', '/mcp-credential rotate TAPD fixture-secret-suffix');
+    event.message.chat_type = 'p2p';
+    await adapter.handleIncomingEvent(event, true);
+    assert.equal(queued.length, 1);
+    assert.ok(auditLogs.some(entry => entry.messageId === 'om_bad_credential_command' && entry.summary === 'MCP 凭证维护请求'));
+    assert.doesNotMatch(JSON.stringify(auditLogs), /fixture-secret-suffix/u);
+  });
+
   it('turns a Feishu recall event into lifecycle control and removes the still-queued original message', async () => {
     const adapter = new FeishuAdapter() as any;
 
@@ -768,7 +805,8 @@ describe('FeishuAdapter bot name wake classification', () => {
     await adapter.processIncomingEvent(event);
 
     assert.equal(queued.length, 1);
-    assert.equal((queued[0] as any).text, '跟乔治说句话，尽量发普通文本，别发卡片。 已完成 · 3.4s');
+    assert.equal((queued[0] as any).text, '跟乔治说句话，尽量发普通文本，别发卡片。');
+    assert.match((queued[0] as any).raw?.feishuInteractiveCard?.rawText, /已完成 · 3\.4s/u);
     assert.equal((queued[0] as any).raw?.feishuSender?.senderType, 'app');
     assert.equal((queued[0] as any).raw?.feishuBotToBot?.senderType, 'app');
   });
@@ -2609,6 +2647,19 @@ describe('FeishuAdapter outbound mentions', () => {
     }
   });
 
+  it('does not turn a missing authorization card receipt into misleading success via plain fallback', async () => {
+    const adapter = new FeishuAdapter() as any;
+    const types: string[] = [];
+    adapter.restClient = { im: { message: { create: async (payload: any) => {
+      types.push(payload.data.msg_type);
+      return payload.data.msg_type === 'text' ? { data: { message_id: 'om_missing_button' } } : { code: 1 };
+    } } } };
+    const result = await adapter.send({ address: { channelType: 'feishu', chatId: 'oc_private' },
+      text: '点击下方按钮', parseMode: 'plain', feishuRequireInteractive: true, feishuCardJson: '{"body":{}}' });
+    assert.equal(result.ok, false);
+    assert.deepEqual(types, ['interactive']);
+  });
+
   it('does not rewrap purpose-built interactive cards', async () => {
     const adapter = new FeishuAdapter() as any;
     const sent: any[] = [];
@@ -3151,6 +3202,81 @@ describe('FeishuAdapter light conversation context', () => {
     assert.match(context.prompt, /本地已发送内容摘要/);
     assert.match(context.prompt, /A2_Lobby/);
   });
+});
+
+it('recognizes a PDF by bytes when Feishu serves the exact file as octet-stream', async () => {
+  const pdf = Buffer.from('%PDF-1.4\nfixture body\n%%EOF\n');
+  const fake = Buffer.from('pretends to be a PDF');
+  const requests: Array<{ message_id: string; file_key: string }> = [];
+  const adapter = new FeishuAdapter() as any;
+  adapter.restClient = { im: { messageResource: { get: async (request: any) => {
+    requests.push(request.path);
+    assert.equal(request.params.type, 'file');
+    return { headers: { 'content-type': 'application/octet-stream' },
+      getReadableStream: () => Readable.from([request.path.file_key === 'real' ? pdf : fake]) };
+  } } } };
+  const real = await adapter.downloadResource('source-message', 'real', 'file');
+  const unknown = await adapter.downloadResource('source-message', 'fake.pdf', 'file');
+  assert.deepEqual(requests, [
+    { message_id: 'source-message', file_key: 'real' }, { message_id: 'source-message', file_key: 'fake.pdf' },
+  ]);
+  assert.equal(real?.type, 'application/pdf');
+  assert.equal(real?.name, 'real.pdf');
+  assert.deepEqual(Buffer.from(real.data, 'base64'), pdf);
+  assert.equal(unknown?.type, 'application/octet-stream');
+});
+
+it('preserves text resource MIME and distinguishes SDK JSON attachments from platform envelopes', async () => {
+  const adapter = new FeishuAdapter() as any;
+  const body = Buffer.from('{"name":"样品","quantity":7}');
+  const error = Buffer.from('{"code":230001,"msg":"no access"}');
+  const resources: Record<string, { headers: Record<string, string>; bytes: Buffer }> = {
+    csv: { headers: { 'Content-Type': 'text/csv; charset=utf-8' }, bytes: Buffer.from('sample,7\n') },
+    config: { headers: { 'content-type': 'application/json', 'content-disposition': 'attachment; filename="config.json"' }, bytes: body },
+    envelope: { headers: { 'content-type': 'application/json' }, bytes: error },
+    'fake.csv': { headers: { 'content-type': 'application/octet-stream' }, bytes: body },
+  };
+  adapter.restClient = { im: { messageResource: { get: async ({ path: resource, params }: any) => {
+    assert.equal(resource.message_id, 'om_text_resource');
+    assert.equal(params.type, 'file');
+    const row = resources[resource.file_key];
+    return { headers: row.headers, getReadableStream: () => Readable.from([row.bytes]) };
+  } } } };
+  const csv = await adapter.downloadResource('om_text_resource', 'csv', 'file');
+  assert.equal(csv?.type, 'text/csv');
+  assert.equal(csv?.name, 'csv.csv');
+  const config = await adapter.downloadResource('om_text_resource', 'config', 'file');
+  assert.equal(config?.type, 'application/json');
+  assert.deepEqual(Buffer.from(config.data, 'base64'), body);
+  assert.equal(await adapter.downloadResource('om_text_resource', 'envelope', 'file'), null);
+  assert.equal((await adapter.downloadResource('om_text_resource', 'fake.csv', 'file'))?.type, 'application/octet-stream');
+});
+
+it('accepts JSON from the bound HTTP file only when the response marks it as an attachment', async t => {
+  const adapter = new FeishuAdapter() as any;
+  const url = new URL('https://open.feishu.cn/open-apis/im/v1/messages/om_text/resources/json-key?type=file');
+  const body = '{"value":"样品"}';
+  let response: Response;
+  t.mock.method(globalThis, 'fetch', async (actual: URL) => {
+    assert.equal(actual.href, url.href);
+    return response;
+  });
+  const request = () => adapter.fetchFeishuBinaryResource(url, 'fixture-token', 'file', 'json-key', 'message_resource_http');
+  const headers = { 'content-type': 'application/json; charset=utf-8', 'content-disposition': 'attachment; filename="original.json"' };
+  response = new Response(body, { status: 200, headers });
+  const downloaded = await request();
+  assert.equal(downloaded.attachment?.type, 'application/json');
+  assert.equal(downloaded.attachment?.name, 'json-key.json');
+  assert.equal(Buffer.from(downloaded.attachment.data, 'base64').toString(), body);
+
+  response = new Response('{"code":230001,"msg":"no access"}', { status: 200, headers: { 'content-type': 'application/json' } });
+  const denied = await request();
+  assert.equal(denied.attachment, null);
+  assert.equal(denied.failure?.code, 230001);
+  response = new Response('{"code":230001,"msg":"no access"}', { status: 403, headers });
+  assert.equal((await request()).attachment, null);
+  response = new Response(body, { status: 206, headers });
+  assert.equal((await request()).attachment, null);
 });
 
 describe('FeishuAdapter replied sticker attachments', () => {
@@ -3752,6 +3878,84 @@ describe('FeishuAdapter CardKit compatibility', () => {
   beforeEach(() => {
     useTempCtiHome();
     setupContext({ bridge_feishu_streaming_card_enabled: 'true' });
+  });
+
+  it('titles a private tutorial from its own original question through the final CardKit update', async () => {
+    const adapter = new FeishuAdapter() as any;
+    const updates: string[] = [];
+    adapter.restClient = {
+      cardkit: { v2: { card: {
+        create: async () => ({ data: { card_id: 'card_tutorial' } }),
+        streamContent: async () => ({}),
+        update: async (payload: { data: { data: string } }) => { updates.push(payload.data.data); },
+      } } },
+      im: { message: { reply: async () => ({ data: { message_id: 'om_tutorial' } }) } },
+    };
+    const sourceText = '只讲怎么创建一个文本文件，不要实际创建。';
+    const answer = '在 Windows 上，打开想存放文件的文件夹，在空白处右键，选择「新建」→「文本文档」，输入文件名后回车。双击打开就能编辑，写完按 Ctrl+S 保存。';
+    for (const sourceMessageId of ['om_question', 'om_other', undefined]) {
+      assert.equal(await adapter._doCreateStreamingCard('oc_tutorial', 'om_question'), true);
+      assert.equal(await adapter.onStreamEnd('oc_tutorial', 'completed', answer, undefined, [], undefined,
+        { sourceMessageId, sourceText }), true);
+      const card = JSON.parse(updates.at(-1)!);
+      assert.equal(card.header.title.content, sourceMessageId === 'om_question' ? '如何创建文本文件' : '新建文本文档');
+      assert.equal(card.body.elements[0].content, answer);
+      assert.doesNotMatch(updates.at(-1)!, /只讲|不要实际|om_question|om_other/u);
+    }
+    assert.equal(updates.length, 3);
+  });
+
+  it('hides local IPv4 and IPv6 addresses in both Feishu progress and final card payloads', async (t) => {
+    t.mock.method(os, 'networkInterfaces', () => ({
+      fixture: [
+        { address: '10.123.45.67', internal: false },
+        { address: 'fd12:abcd::42', internal: false },
+      ],
+    }));
+    const adapter = new FeishuAdapter() as any;
+    const progress: unknown[] = [];
+    const cards: unknown[] = [];
+    adapter.restClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async () => ({ data: { card_id: 'card_ip' } }),
+            settings: async () => ({ data: {} }),
+            update: async (payload: unknown) => { cards.push(payload); return { data: {} }; },
+          },
+          cardElement: {
+            content: async (payload: unknown) => { progress.push(payload); return { data: {} }; },
+          },
+        },
+      },
+      im: { message: { create: async (payload: unknown) => {
+        cards.push(payload);
+        return { data: { message_id: 'om_ip' } };
+      } } },
+    };
+
+    assert.equal(await adapter._doCreateStreamingCard('oc_ip'), true);
+    adapter.onStreamText('oc_ip', '### 处理进度\n- 正在整理 10.123.45.67');
+    assert.match(adapter.streamingCards.get('oc_ip').pendingText, /宿主地址已隐藏/u);
+    assert.doesNotMatch(adapter.streamingCards.get('oc_ip').pendingText, /10\.123/u);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(await adapter.finalizeCard('oc_ip', 'completed', [
+      '### 网卡 10.123.45.67',
+      '本机 10.123.45.67，IPv6 [fd12:abcd:0:0:0:0:0:42]:8080。项目示例 10.123.45.68。',
+    ].join('\n')), true);
+    assert.equal((await adapter.send({
+      address: { channelType: 'feishu', chatId: 'oc_ip' },
+      text: '查看 ::ffff:10.123.45.67。',
+      parseMode: 'Markdown',
+    })).ok, true);
+
+    assert.ok(progress.length > 0);
+    assert.equal(cards.length, 3);
+    for (const payload of [...progress, ...cards]) {
+      assert.doesNotMatch(JSON.stringify(payload), /10\.123\.45\.67|fd12:abcd/iu);
+    }
+    assert.match(JSON.stringify(cards[1]), /宿主地址已隐藏.*10\.123\.45\.68/u);
+    assert.match(JSON.stringify(cards[2]), /宿主地址已隐藏/u);
   });
 
   it('uses CardKit v1 endpoints when the SDK does not expose v2', async () => {

@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 
@@ -188,30 +186,8 @@ internal sealed class StickerSemanticGateway
 
     private static async Task<StickerSemanticCliExecutionResult> ExecuteProcessAsync(StickerSemanticCliInvocation invocation)
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = invocation.FileName,
-            WorkingDirectory = invocation.WorkingDirectory,
-            UseShellExecute = invocation.UseShellExecute,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-        foreach (var argument in invocation.Arguments) startInfo.ArgumentList.Add(argument);
-        foreach (var pair in invocation.Environment) startInfo.Environment[pair.Key] = pair.Value;
-        using var process = new Process { StartInfo = startInfo };
-        if (!process.Start()) throw new InvalidOperationException("无法启动表情包语义 CLI。");
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(invocation.TimeoutMs);
-        try { await process.WaitForExitAsync(timeout.Token); }
-        catch (OperationCanceledException)
-        {
-            try { process.Kill(entireProcessTree: true); } catch { }
-            throw new TimeoutException($"表情包语义 CLI 超时（{invocation.TimeoutMs}ms）。");
-        }
-        return new StickerSemanticCliExecutionResult(process.ExitCode, await stdoutTask, await stderrTask);
+        var result = await RuntimeCliProcess.ExecuteAsync(new RuntimeCliInvocation(invocation.FileName, invocation.Arguments,
+            invocation.WorkingDirectory, invocation.Environment, invocation.TimeoutMs, invocation.UseShellExecute));
+        return new(result.ExitCode, result.Stdout, result.Stderr);
     }
 }

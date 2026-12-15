@@ -14,6 +14,10 @@
       "types": "./src/control-api.ts",
       "import": "./dist/control-api.js"
     },
+    "./group-permissions": {
+      "types": "./src/group-permissions.ts",
+      "import": "./dist/group-permissions.js"
+    },
     "./panel-settings": {
       "types": "./src/panel-settings.ts",
       "import": "./dist/panel-settings.js"
@@ -25,6 +29,34 @@
     "./workflow": {
       "types": "./src/workflow.ts",
       "import": "./dist/workflow.js"
+    },
+    "./agent-collaboration": {
+      "types": "./src/agent-collaboration.ts",
+      "import": "./dist/agent-collaboration.js"
+    },
+    "./decision": {
+      "types": "./src/decision.ts",
+      "import": "./dist/decision.js"
+    },
+    "./speech": {
+      "types": "./src/speech.ts",
+      "import": "./dist/speech.js"
+    },
+    "./model-api": {
+      "types": "./src/model-api.ts",
+      "import": "./dist/model-api.js"
+    },
+    "./windows-isolation": {
+      "types": "./src/windows-isolation.ts",
+      "import": "./dist/windows-isolation.js"
+    },
+    "./mcp-isolation": {
+      "types": "./src/mcp-isolation.ts",
+      "import": "./dist/mcp-isolation.js"
+    },
+    "./tool-runtimes": {
+      "types": "./src/tool-runtimes.ts",
+      "import": "./dist/tool-runtimes.js"
     },
     "./usage": {
       "types": "./src/usage.ts",

@@ -55,6 +55,7 @@ import {
 } from './memory-source-policy.js';
 import { repairLikelyMojibakeText } from './mojibake.js';
 import { createPromptSnapshotStore } from './prompt-snapshot-store.js';
+import { JsonFileRepository } from './json-file-repository.js';
 import {
   decideMemoryReply as decideMemoryReplyFromHits,
   inferStructuredMemories,
@@ -94,31 +95,12 @@ function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function atomicWrite(filePath: string, data: string): void {
-  const tmp = filePath + '.tmp';
-  fs.writeFileSync(tmp, data, 'utf-8');
-  fs.renameSync(tmp, filePath);
-}
-
-function readJson<T>(filePath: string, fallback: T): T {
-  try {
-    const raw = fs.readFileSync(filePath, 'utf-8');
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function writeJson(filePath: string, data: unknown): void {
-  atomicWrite(filePath, JSON.stringify(data, null, 2));
-}
-
-function readPermissionLinks(): Record<string, PermissionLinkRecord> {
-  const current = readJson<Record<string, PermissionLinkRecord> | null>(PERMISSION_LINKS_PATH, null);
+function readPermissionLinks(files: JsonFileRepository): Record<string, PermissionLinkRecord> {
+  const current = files.read<Record<string, PermissionLinkRecord> | null>(PERMISSION_LINKS_PATH, null);
   if (current) return current;
 
   const legacyPath = path.join(DATA_DIR, 'permissions.json');
-  const legacy = readJson<unknown>(legacyPath, null);
+  const legacy = files.read<unknown>(legacyPath, null);
   if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) return {};
   if ((legacy as { protocol?: unknown; Protocol?: unknown }).protocol === 'cti-permissions/v1'
     || (legacy as { protocol?: unknown; Protocol?: unknown }).Protocol === 'cti-permissions/v1'
@@ -291,6 +273,19 @@ interface FeishuChatIndexRecord {
 interface FeishuHistoryIndexRecord extends FeishuHistorySyncStatus {}
 interface FeishuP2pUserAliasIndexRecord extends FeishuP2pUserAliasRecord {}
 
+interface PrivateSessionOrigin {
+  scopeSha256: string;
+  mode: ChannelBinding['mode'];
+  at: string;
+}
+type StoredBinding = ChannelBinding & { feishuPrivateSessions?: Record<string, PrivateSessionOrigin> };
+
+function privateSessionScope(chatId: string, userId: string, session: BridgeSession): string {
+  return crypto.createHash('sha256').update(JSON.stringify(
+    ['feishu', 'p2p', chatId, userId, session.id, session.working_directory],
+  )).digest('hex');
+}
+
 type MemoryProfileScope = 'user' | 'chat' | 'global';
 
 interface MemoryProfileRecord {
@@ -351,9 +346,12 @@ interface MemoryWriteResult {
 // Store
 
 export class JsonFileStore implements BridgeStore {
+  private readonly jsonFiles = new JsonFileRepository();
   private settings: Map<string, string>;
   private sessions = new Map<string, BridgeSession>();
-  private bindings = new Map<string, ChannelBinding>();
+  private bindings = new Map<string, StoredBinding>();
+  private freshSession?: BridgeSession;
+  private freshBinding?: ChannelBinding;
   private messages = new Map<string, BridgeMessage[]>();
   private permissionLinks = new Map<string, PermissionLinkRecord>();
   private offsets = new Map<string, string>();
@@ -379,7 +377,7 @@ export class JsonFileStore implements BridgeStore {
 
   private loadAll(): void {
     // Sessions
-    const sessions = readJson<Record<string, BridgeSession>>(
+    const sessions = this.jsonFiles.read<Record<string, BridgeSession>>(
       path.join(DATA_DIR, 'sessions.json'),
       {},
     );
@@ -388,7 +386,7 @@ export class JsonFileStore implements BridgeStore {
     }
 
     // Bindings
-    const bindings = readJson<Record<string, ChannelBinding>>(
+    const bindings = this.jsonFiles.read<Record<string, ChannelBinding>>(
       path.join(DATA_DIR, 'bindings.json'),
       {},
     );
@@ -397,13 +395,13 @@ export class JsonFileStore implements BridgeStore {
     }
 
     // Permission links
-    const perms = readPermissionLinks();
+    const perms = readPermissionLinks(this.jsonFiles);
     for (const [id, p] of Object.entries(perms)) {
       this.permissionLinks.set(id, p);
     }
 
     // Offsets
-    const offsets = readJson<Record<string, string>>(
+    const offsets = this.jsonFiles.read<Record<string, string>>(
       path.join(DATA_DIR, 'offsets.json'),
       {},
     );
@@ -412,7 +410,7 @@ export class JsonFileStore implements BridgeStore {
     }
 
     // Dedup
-    const dedup = readJson<Record<string, number>>(
+    const dedup = this.jsonFiles.read<Record<string, number>>(
       path.join(DATA_DIR, 'dedup.json'),
       {},
     );
@@ -420,7 +418,7 @@ export class JsonFileStore implements BridgeStore {
       this.dedupKeys.set(k, v);
     }
 
-    const memoryProfiles = readJson<Record<string, MemoryProfileRecord>>(
+    const memoryProfiles = this.jsonFiles.read<Record<string, MemoryProfileRecord>>(
       MEMORY_PROFILES_PATH,
       {},
     );
@@ -448,7 +446,7 @@ export class JsonFileStore implements BridgeStore {
       }
     }
 
-    const feishuChatIndex = readJson<Record<string, FeishuChatIndexRecord>>(
+    const feishuChatIndex = this.jsonFiles.read<Record<string, FeishuChatIndexRecord>>(
       FEISHU_CHAT_INDEX_PATH,
       {},
     );
@@ -456,7 +454,7 @@ export class JsonFileStore implements BridgeStore {
       this.feishuChatIndex.set(key, value);
     }
 
-    const feishuP2pUserIndex = readJson<Record<string, FeishuP2pUserAliasIndexRecord>>(
+    const feishuP2pUserIndex = this.jsonFiles.read<Record<string, FeishuP2pUserAliasIndexRecord>>(
       FEISHU_P2P_USER_INDEX_PATH,
       {},
     );
@@ -464,7 +462,7 @@ export class JsonFileStore implements BridgeStore {
       this.feishuP2pUserIndex.set(key, value);
     }
 
-    const feishuHistoryIndex = readJson<Record<string, FeishuHistoryIndexRecord>>(
+    const feishuHistoryIndex = this.jsonFiles.read<Record<string, FeishuHistoryIndexRecord>>(
       FEISHU_HISTORY_INDEX_PATH,
       {},
     );
@@ -472,7 +470,7 @@ export class JsonFileStore implements BridgeStore {
       this.feishuHistoryIndex.set(key, value);
     }
 
-    const outboundRefs = readJson<Record<string, OutboundRefRecord>>(OUTBOUND_REFS_PATH, {});
+    const outboundRefs = this.jsonFiles.read<Record<string, OutboundRefRecord>>(OUTBOUND_REFS_PATH, {});
     for (const [key, value] of Object.entries(outboundRefs)) {
       if (value?.channelType && value?.chatId && value?.platformMessageId) {
         this.outboundRefs.set(key, value);
@@ -480,67 +478,67 @@ export class JsonFileStore implements BridgeStore {
     }
 
     // Audit
-    this.auditLog = readJson(path.join(DATA_DIR, 'audit.json'), []);
+    this.auditLog = this.jsonFiles.read(path.join(DATA_DIR, 'audit.json'), []);
   }
 
   private persistSessions(): void {
-    writeJson(
+    this.jsonFiles.write(
       path.join(DATA_DIR, 'sessions.json'),
       Object.fromEntries(this.sessions),
     );
   }
 
   private persistBindings(): void {
-    writeJson(
+    this.jsonFiles.write(
       path.join(DATA_DIR, 'bindings.json'),
       Object.fromEntries(this.bindings),
     );
   }
 
   private persistPermissions(): void {
-    writeJson(
+    this.jsonFiles.write(
       PERMISSION_LINKS_PATH,
       Object.fromEntries(this.permissionLinks),
     );
   }
 
   private persistOffsets(): void {
-    writeJson(
+    this.jsonFiles.write(
       path.join(DATA_DIR, 'offsets.json'),
       Object.fromEntries(this.offsets),
     );
   }
 
   private persistDedup(): void {
-    writeJson(
+    this.jsonFiles.write(
       path.join(DATA_DIR, 'dedup.json'),
       Object.fromEntries(this.dedupKeys),
     );
   }
 
   private persistFeishuChatIndex(): void {
-    writeJson(
+    this.jsonFiles.write(
       FEISHU_CHAT_INDEX_PATH,
       Object.fromEntries(this.feishuChatIndex),
     );
   }
 
   private persistFeishuP2pUserIndex(): void {
-    writeJson(
+    this.jsonFiles.write(
       FEISHU_P2P_USER_INDEX_PATH,
       Object.fromEntries(this.feishuP2pUserIndex),
     );
   }
 
   private persistFeishuHistoryIndex(): void {
-    writeJson(
+    this.jsonFiles.write(
       FEISHU_HISTORY_INDEX_PATH,
       Object.fromEntries(this.feishuHistoryIndex),
     );
   }
 
   private persistOutboundRefs(): void {
-    writeJson(OUTBOUND_REFS_PATH, Object.fromEntries(this.outboundRefs));
+    this.jsonFiles.write(OUTBOUND_REFS_PATH, Object.fromEntries(this.outboundRefs));
   }
 
   private outboundRefKey(channelType: string, chatId: string, platformMessageId: string): string {
@@ -552,33 +550,33 @@ export class JsonFileStore implements BridgeStore {
   }
 
   private loadFeishuHistoryMessages(chatId: string): FeishuHistoryIndexedMessage[] {
-    return readJson<FeishuHistoryIndexedMessage[]>(this.getFeishuHistoryPath(chatId), []);
+    return this.jsonFiles.read<FeishuHistoryIndexedMessage[]>(this.getFeishuHistoryPath(chatId), []);
   }
 
   private persistFeishuHistoryMessages(chatId: string, messages: FeishuHistoryIndexedMessage[]): void {
-    writeJson(this.getFeishuHistoryPath(chatId), messages);
+    this.jsonFiles.write(this.getFeishuHistoryPath(chatId), messages);
   }
 
   private persistAudit(): void {
-    writeJson(path.join(DATA_DIR, 'audit.json'), this.auditLog);
+    this.jsonFiles.write(path.join(DATA_DIR, 'audit.json'), this.auditLog);
   }
 
   private persistMessages(sessionId: string): void {
     const msgs = this.messages.get(sessionId) || [];
-    writeJson(path.join(MESSAGES_DIR, `${sessionId}.json`), msgs);
+    this.jsonFiles.write(path.join(MESSAGES_DIR, `${sessionId}.json`), msgs);
   }
 
   private persistMemoryProfiles(): void {
     const boundedProfiles = [...this.memoryProfiles].filter(([, profile]) => profile.scope !== 'global');
     this.memoryProfiles = new Map(boundedProfiles);
-    writeJson(MEMORY_PROFILES_PATH, Object.fromEntries(boundedProfiles));
+    this.jsonFiles.write(MEMORY_PROFILES_PATH, Object.fromEntries(boundedProfiles));
   }
 
   private loadMessages(sessionId: string): BridgeMessage[] {
     if (this.messages.has(sessionId)) {
       return this.messages.get(sessionId)!;
     }
-    const msgs = readJson<BridgeMessage[]>(
+    const msgs = this.jsonFiles.read<BridgeMessage[]>(
       path.join(MESSAGES_DIR, `${sessionId}.json`),
       [],
     );
@@ -598,7 +596,7 @@ export class JsonFileStore implements BridgeStore {
     if (removed.length === 0) return;
     const archiveDir = path.join(MESSAGE_ARCHIVES_DIR, sessionId);
     ensureDir(archiveDir);
-    writeJson(path.join(archiveDir, `${Date.now()}.json`), removed);
+    this.jsonFiles.write(path.join(archiveDir, `${Date.now()}.json`), removed);
   }
 
   private loadArchivedMessagesForMemory(sessionId: string): BridgeMessage[] {
@@ -612,7 +610,7 @@ export class JsonFileStore implements BridgeStore {
 
     const collected: BridgeMessage[] = [];
     for (const name of files) {
-      const archived = readJson<BridgeMessage[]>(path.join(archiveDir, name), []);
+      const archived = this.jsonFiles.read<BridgeMessage[]>(path.join(archiveDir, name), []);
       collected.unshift(...archived);
     }
     return collected;
@@ -1480,8 +1478,69 @@ export class JsonFileStore implements BridgeStore {
     return this.bindings.get(`${channelType}:${chatId}`) ?? null;
   }
 
+  /** Provenance lives on the original private binding. Never infer it from a shared project/model/name. */
+  privateSessionOrigins(chatId: string, userId: string) {
+    const binding = this.bindings.get('feishu:' + chatId);
+    const origins = binding?.feishuPrivateSessions ?? {};
+    if (!origins || typeof origins !== 'object' || Array.isArray(origins)) throw new Error('invalid_private_session_index');
+    const result = Object.entries(origins).map(([id, entry]) => {
+      const session = this.sessions.get(id);
+      const owned = !!session && session.id === id && entry?.scopeSha256 === privateSessionScope(chatId, userId, session)
+        && ['code', 'plan', 'ask'].includes(entry.mode) && Number.isFinite(Date.parse(entry.at));
+      return { id, owned, mode: entry?.mode, at: entry?.at };
+    });
+    for (const other of this.bindings.values()) {
+      if (other === binding) continue;
+      for (const id of Object.keys(other.feishuPrivateSessions ?? {})) result.push({ id, owned: false, mode: 'plan', at: '' });
+    }
+    return result;
+  }
+
+  /** Only the immediately preceding workspace creation is eligible, never an arbitrary legacy /bind. */
+  recordPrivateSessionOrigin(bindingId: string, sessionId: string, chatId: string, userId: string): void {
+    const binding = this.bindings.get('feishu:' + chatId);
+    const session = this.sessions.get(sessionId);
+    if (!userId || !chatId || !binding?.active || binding.chatType !== 'p2p' || binding.channelType !== 'feishu'
+      || binding.id !== bindingId || binding.chatId !== chatId || binding.codepilotSessionId !== sessionId
+      || !session || binding !== this.freshBinding || session.working_directory !== binding.workingDirectory
+      || this.listChannelBindings().some(b => b !== binding && b.codepilotSessionId === sessionId)) return;
+    this.freshBinding = undefined;
+    this.selectPrivateSession(binding, userId, session, binding.mode, false);
+  }
+
+  /** The panel has verified both endpoints and holds the session locks. Persist before publishing to live readers. */
+  selectPrivateSession(current: ChannelBinding, userId: string, target: BridgeSession, mode: ChannelBinding['mode'], rememberCurrent: boolean): void {
+    const key = 'feishu:' + current.chatId;
+    const before = this.bindings.get(key);
+    if (!userId || !before || before !== current || !before.active || before.chatType !== 'p2p' || before.channelType !== 'feishu'
+      || target !== this.sessions.get(target.id) || !target.working_directory) throw new Error('private_session_changed');
+    const origins = { ...before.feishuPrivateSessions };
+    const at = now();
+    const remember = (session: BridgeSession, savedMode: ChannelBinding['mode']) => {
+      const scopeSha256 = privateSessionScope(current.chatId, userId, session);
+      if (Object.hasOwn(origins, session.id) && origins[session.id]?.scopeSha256 !== scopeSha256) throw new Error('private_session_conflict');
+      origins[session.id] = { scopeSha256, mode: savedMode, at };
+    };
+    if (rememberCurrent) remember(this.sessions.get(current.codepilotSessionId)!, current.mode);
+    remember(target, mode);
+    const next: StoredBinding = {
+      ...before, codepilotSessionId: target.id, sdkSessionId: '', workingDirectory: target.working_directory,
+      model: target.model, mode, updatedAt: at, feishuPrivateSessions: origins,
+      bridgeFingerprint: this.getSetting('bridge_runtime_fingerprint') || '',
+      toolingFingerprint: this.getSetting('bridge_tooling_fingerprint') || '',
+    };
+    const updated = new Map(this.bindings).set(key, next);
+    this.jsonFiles.write(path.join(DATA_DIR, 'bindings.json'), Object.fromEntries(updated));
+    this.bindings = updated;
+    this.freshSession = undefined;
+    this.freshBinding = undefined;
+  }
+
   upsertChannelBinding(data: UpsertChannelBindingInput): ChannelBinding {
     const key = `${data.channelType}:${data.chatId}`;
+    const isNew = !!this.freshSession && this.freshSession.id === data.codepilotSessionId;
+    this.freshSession = undefined;
+    this.freshBinding = undefined;
     const existing = this.bindings.get(key);
     const nextMode = (data.mode as ChannelBinding['mode'] | undefined)
       ?? existing?.mode
@@ -1503,6 +1562,7 @@ export class JsonFileStore implements BridgeStore {
       };
       this.bindings.set(key, updated);
       this.persistBindings();
+      if (isNew) this.freshBinding = updated;
       return updated;
     }
     const binding: ChannelBinding = {
@@ -1524,13 +1584,20 @@ export class JsonFileStore implements BridgeStore {
     };
     this.bindings.set(key, binding);
     this.persistBindings();
+    if (isNew) this.freshBinding = binding;
     return binding;
   }
 
   updateChannelBinding(id: string, updates: Partial<ChannelBinding>): void {
     for (const [key, b] of this.bindings) {
       if (b.id === id) {
-        this.bindings.set(key, { ...b, ...updates, updatedAt: now() });
+        const next = { ...b, ...updates, updatedAt: now() };
+        const origin = b.feishuPrivateSessions?.[b.codepilotSessionId];
+        if (origin && updates.mode && next.codepilotSessionId === b.codepilotSessionId) {
+          next.feishuPrivateSessions = { ...b.feishuPrivateSessions,
+            [b.codepilotSessionId]: { ...origin, mode: updates.mode, at: next.updatedAt } };
+        }
+        this.bindings.set(key, next);
         this.persistBindings();
         break;
       }
@@ -1739,7 +1806,10 @@ export class JsonFileStore implements BridgeStore {
       system_prompt: systemPrompt,
     };
     this.sessions.set(session.id, session);
-    this.persistSessions();
+    try { this.persistSessions(); }
+    catch (error) { this.sessions.delete(session.id); throw error; }
+    this.freshSession = session;
+    this.freshBinding = undefined;
     return session;
   }
 
@@ -2057,7 +2127,7 @@ export class JsonFileStore implements BridgeStore {
 
   private appendAnswerReviewAudit(input: AnswerReviewInput, decision: AnswerReviewDecision): void {
     if (decision.verdict === 'pass' && decision.reasonCodes.length === 0) return;
-    const existing = readJson<AnswerReviewAuditRecord[]>(ANSWER_REVIEW_AUDIT_PATH, []);
+    const existing = this.jsonFiles.read<AnswerReviewAuditRecord[]>(ANSWER_REVIEW_AUDIT_PATH, []);
     const record: AnswerReviewAuditRecord = {
       ...decision,
       id: uuid(),
@@ -2069,7 +2139,7 @@ export class JsonFileStore implements BridgeStore {
       source: input.source,
       executionEvidence: input.executionEvidence,
     };
-    writeJson(ANSWER_REVIEW_AUDIT_PATH, [...existing, record].slice(-500));
+    this.jsonFiles.write(ANSWER_REVIEW_AUDIT_PATH, [...existing, record].slice(-500));
   }
 
   // Session Locking

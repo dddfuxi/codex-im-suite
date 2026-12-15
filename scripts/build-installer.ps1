@@ -10,6 +10,8 @@ $portableDir = Join-Path $suiteRoot 'release\portable'
 $installerDir = Join-Path $suiteRoot 'release\installer'
 $project = Join-Path $suiteRoot 'apps\installer\CodexImSuite.Installer.csproj'
 
+Assert-SuiteRuntimeDistribution -RuntimeRoot (Join-Path $portableDir 'packages\bridge-runtime') -Target 'portable input for installer'
+Assert-SuitePackagedMcpResources -PackageRoot $portableDir -Target 'portable input for installer'
 Clear-RunningProcessInPathForUpdate -Roots @($installerDir) -Purpose 'build installer' -NoForceUpdate:$NoForceUpdate
 if (Test-Path -LiteralPath $installerDir) {
     Remove-PathForUpdate -Path $installerDir -Purpose 'build installer cleanup'
@@ -18,6 +20,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $installerDir 'payload') | 
 Copy-Item -Path (Join-Path $portableDir '*') -Destination (Join-Path $installerDir 'payload') -Recurse -Force
 
 $payloadDir = Join-Path $installerDir 'payload'
+Assert-SuiteRuntimeDistribution -RuntimeRoot (Join-Path $payloadDir 'packages\bridge-runtime') -Target 'installer payload'
+Assert-SuitePackagedMcpResources -PackageRoot $payloadDir -Target 'installer payload'
 $content = Get-SuiteReleaseActualContentMap -SuiteRoot $suiteRoot -TargetRoot $payloadDir -Layout 'InstallerPayload'
 $fingerprint = New-SuiteReleaseFingerprint `
     -SuiteRoot $suiteRoot `

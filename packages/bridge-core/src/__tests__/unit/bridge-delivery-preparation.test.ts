@@ -168,6 +168,15 @@ describe('bridge delivery preparation', () => {
     assert.doesNotMatch(result.payload.text, /cti-final|reply_mode/u);
   });
 
+  it('never revives a malformed or truncated file envelope when no prose remains', () => {
+    for (const tail of ['', '\n\x60\x60\x60']) {
+      const result = prepareDeliveryCandidate('\x60\x60\x60cti-final\n{"kind":"file","files":["C:/private/data.txt"]}' + tail, 'C:/workspace');
+      assert.match(result.payload.text, /未完成/u);
+      assert.doesNotMatch(result.payload.text, /cti-final|private|data.txt/u);
+      assert.deepEqual(result.payload.files, []);
+    }
+  });
+
   it('strips malformed protocol fences even when they follow text on the same line', () => {
     const result = prepareDeliveryCandidate(
       '仍可见的结果。```cti-final {"kind":"text","reply_mode":"plain"```',

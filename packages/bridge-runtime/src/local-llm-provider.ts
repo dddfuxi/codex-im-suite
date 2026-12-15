@@ -11,17 +11,8 @@ import {
   type LocalTaskKind,
 } from './local-llm-router.js';
 import type { LocalRouterMode } from './local-llm-status.js';
-
-interface ChatCompletionChoice {
-  message?: {
-    content?: unknown;
-  };
-}
-
-interface ChatCompletionResponse {
-  choices?: ChatCompletionChoice[];
-  usage?: Record<string, unknown>;
-}
+import { ModelApiTransport } from './model-api-transport.js';
+export { LocalModelRequestError } from './model-api-transport.js';
 
 export interface LocalModelMessage {
   role: 'system' | 'user' | 'assistant';
@@ -52,19 +43,6 @@ function truncateText(text: string, maxChars: number): string {
   const normalized = trimText(text);
   if (!normalized) return '';
   return normalized.length <= maxChars ? normalized : `${normalized.slice(0, Math.max(0, maxChars - 3))}...`;
-}
-
-function extractContent(response: ChatCompletionResponse): string {
-  const raw = response.choices?.[0]?.message?.content;
-  if (typeof raw === 'string') return trimText(raw);
-  if (Array.isArray(raw)) {
-    return trimText(
-      raw
-        .map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text?: unknown }).text || '') : ''))
-        .join(''),
-    );
-  }
-  return '';
 }
 
 function looksUnsafe(text: string): string | null {
@@ -133,46 +111,12 @@ export class OllamaProvider {
 
   async complete(
     messages: LocalModelMessage[],
-    options?: { temperature?: number; maxTokens?: number; timeoutMs?: number },
+    options?: { temperature?: number; maxTokens?: number; timeoutMs?: number; signal?: AbortSignal },
   ): Promise<{ text: string; usage?: Record<string, unknown> }> {
-    const baseUrl = (this.config.localAiBaseUrl || this.config.ollamaBaseUrl || this.config.localLlmBaseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '');
-    const endpoint = `${baseUrl}/v1/chat/completions`;
-    const timeoutMs = options?.timeoutMs !== undefined
-      ? Math.max(250, Math.floor(options.timeoutMs))
-      : Math.max(5000, this.config.localAiTimeoutMs || this.config.ollamaTimeoutMs || this.config.localLlmTimeoutMs || 45000);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (this.config.localAiApiKey) {
-      headers.Authorization = `Bearer ${this.config.localAiApiKey}`;
-    }
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model: this.config.localAiModel || this.config.ollamaModel || this.config.localLlmModel || 'qwen2.5-coder:7b',
-          messages,
-          stream: false,
-          temperature: options?.temperature ?? 0.1,
-          max_tokens: Math.max(128, options?.maxTokens || this.config.localLlmMaxOutputTokens || 768),
-        }),
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
-      const json = await response.json() as ChatCompletionResponse;
-      const text = extractContent(json);
-      const unsafeReason = looksUnsafe(text);
-      if (unsafeReason) throw new Error(unsafeReason);
-      return { text, usage: json.usage };
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') {
-        throw new Error(`本地模型超时(${timeoutMs}ms)`);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
-    }
+    const result = await new ModelApiTransport(this.config).complete(messages, options);
+    const unsafeReason = looksUnsafe(result.text);
+    if (unsafeReason) throw new Error(unsafeReason);
+    return result;
   }
 
   async route(params: StreamChatParams): Promise<{ route: LocalRouteProtocolResult; usage?: Record<string, unknown>; rawText: string }> {
@@ -187,6 +131,7 @@ export class OllamaProvider {
         temperature: 0,
         maxTokens: 256,
         timeoutMs: Math.max(4000, this.config.localLlmRouterTimeoutMs || 12000),
+        signal: params.abortController?.signal,
       },
     );
     const route = parseLocalRoutePayload(result.text, params, this.config);
@@ -206,7 +151,7 @@ export class OllamaProvider {
     },
   ): Promise<{ text: string; usage?: Record<string, unknown> }> {
     const messages = buildAnswerMessages(params, this.config, options);
-    return this.complete(messages, { temperature: 0.15 });
+    return this.complete(messages, { temperature: 0.15, signal: params.abortController?.signal });
   }
 
   buildLocalOnlyMessage(taskKind: string, reason: string, commandDraftOnly = false): string {

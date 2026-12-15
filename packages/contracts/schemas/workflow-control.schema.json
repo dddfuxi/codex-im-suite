@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codex-im-suite.local/schemas/workflow-control.schema.json",
+  "title": "WorkflowControlRequest",
+  "type": "object",
+  "required": ["protocol", "requestId", "action", "runId", "requestedAt"],
+  "properties": {
+    "protocol": { "const": "cti-workflow-control/v2" },
+    "requestId": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,80}$" },
+    "action": { "enum": ["retry_execution", "retry_delivery", "deliver_partial"] },
+    "runId": { "type": "string", "pattern": "^[a-zA-Z0-9._:-]{1,180}$" },
+    "requestedAt": { "type": "string", "format": "date-time" },
+    "resultHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "deliveryStatus": { "enum": ["pending", "sending", "succeeded", "failed", "unknown"] }
+  },
+  "if": { "properties": { "action": { "const": "retry_execution" } } },
+  "then": { "not": { "anyOf": [{ "required": ["resultHash"] }, { "required": ["deliveryStatus"] }] } },
+  "else": { "required": ["resultHash", "deliveryStatus"] },
+  "additionalProperties": false
+}

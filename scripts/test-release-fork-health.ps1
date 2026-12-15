@@ -96,6 +96,13 @@ function Add-TargetChecks {
         return
     }
 
+    if ($Layout -ne 'LiveCore') {
+        $runtimeRoot = if ($Layout -eq 'LiveRuntime') { $TargetRoot } else { Join-Path $TargetRoot 'packages\bridge-runtime' }
+        foreach ($issue in (Get-SuiteRuntimeDistributionIssues -RuntimeRoot $runtimeRoot)) {
+            $AllResults.Add((New-CheckResult -Target $TargetName -Component "runtime/$($issue.Path)" -Status $issue.Status -Expected 'nonempty package file or directory' -Actual $issue.Status)) | Out-Null
+        }
+    }
+
     $expected = Get-SuiteReleaseExpectedContentMap -SuiteRoot $suiteRoot -Layout $Layout
     $actual = Get-SuiteReleaseActualContentMap -SuiteRoot $suiteRoot -TargetRoot $TargetRoot -Layout $Layout
     Compare-ContentMap -TargetName $TargetName -Expected $expected -Actual $actual | ForEach-Object { $AllResults.Add($_) | Out-Null }
@@ -125,6 +132,9 @@ Write-Host "Control panel: exists=$($sourcePanel.Exists) | hash=$($sourcePanel.H
 Write-Host ''
 
 $results = New-Object System.Collections.Generic.List[object]
+foreach ($issue in (Get-SuiteRuntimeDistributionIssues -RuntimeRoot (Join-Path $suiteRoot 'packages\bridge-runtime'))) {
+    $results.Add((New-CheckResult -Target 'build output' -Component "runtime/$($issue.Path)" -Status $issue.Status -Expected 'nonempty package file or directory' -Actual $issue.Status)) | Out-Null
+}
 
 if ($Mode -eq 'BackupPublish') {
     Add-TargetChecks -AllResults $results -TargetName 'live runtime skill' -TargetRoot (Join-Path $userHome '.codex\skills\claude-to-im') -Layout 'LiveRuntime'

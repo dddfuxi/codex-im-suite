@@ -1,4 +1,5 @@
 import type { LLMProvider } from 'claude-to-im/host';
+import { resolveProviderWorkspace } from './provider-workspace.js';
 import {
   planConfiguredJsonToolRequest,
   type McpToolCallDefinition,
@@ -27,11 +28,10 @@ export interface ManifestCodexSlimResult {
 }
 
 function buildManifestContext(params: StreamChatParams, options: ManifestCodexSlimOptions): string {
+  const workspace = resolveProviderWorkspace({ ...params, workingDirectory: params.workingDirectory || options.workingDirectory });
   return [
-    `workingDirectory=${params.workingDirectory || options.workingDirectory || ''}`,
-    `defaultWorkDir=${options.defaultWorkDir || ''}`,
-    `unityProjectPath=${options.unityProjectPath || ''}`,
-    `allowedWorkspaceRoots=${(options.allowedWorkspaceRoots || []).join(';')}`,
+    `workingDirectory=${workspace.workingDirectory || ''}`,
+    `turnMountedRoots=${workspace.allowedRoots.join(';')}`,
     'mode=codex-main-manifest-slim',
   ].filter((line) => !line.endsWith('=')).join('\n');
 }
@@ -100,7 +100,7 @@ export function buildManifestCodexSlimParams(
   // Structured user input is already the evidence source. Manifest keyword
   // matches must not turn read-only image/audio/file analysis into a new
   // screenshot, generation, or artifact-producing action.
-  if (params.executionRequirement?.kind === 'input_evidence_required') {
+  if (params.files?.length || params.executionRequirement?.kind === 'input_evidence_required') {
     return {
       params,
       plan: null,
@@ -110,7 +110,7 @@ export function buildManifestCodexSlimParams(
   }
   const contextText = buildManifestContext(params, options);
   const plan = planConfiguredJsonToolRequest(params.prompt, {
-    workingDirectory: params.workingDirectory || options.workingDirectory,
+    workingDirectory: resolveProviderWorkspace({ ...params, workingDirectory: params.workingDirectory || options.workingDirectory }).workingDirectory,
     contextText,
     mcpToolCallDefinitions: options.mcpToolCallDefinitions || [],
     unityMcpExecuteCodeDefinitions: options.unityMcpExecuteCodeDefinitions || [],
@@ -133,6 +133,7 @@ export function buildManifestCodexSlimParams(
       conversationHistory: [],
       sdkSessionId: undefined,
       forceFreshThread: true,
+      interactionMode: 'response_only',
       executionRequirement: buildManifestExecutionRequirement(plan),
     },
     plan,

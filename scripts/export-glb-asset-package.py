@@ -5,6 +5,7 @@ import re
 import shutil
 import sys
 import traceback
+import zipfile
 from datetime import datetime, timezone
 
 
@@ -27,17 +28,18 @@ def unique_path(path):
     return candidate
 
 
-def copy_or_save_image(image, target_dir, prefix):
+def copy_or_save_image(image, target_dir, prefix, force_png=False):
     name = safe_name(image.name)
     source_ext = os.path.splitext(bpy.path.abspath(image.filepath or ""))[1].lower()
     ext = source_ext if source_ext in [".png", ".jpg", ".jpeg", ".webp", ".tga", ".bmp"] else ".png"
     target = unique_path(os.path.join(target_dir, f"{safe_name(prefix)}_{name}{ext}"))
 
     source = bpy.path.abspath(image.filepath or "")
-    if source and os.path.exists(source) and not image.packed_file:
+    if not force_png and source and os.path.exists(source) and not image.packed_file:
         shutil.copy2(source, target)
         return target
 
+    target = unique_path(os.path.join(target_dir, f"{safe_name(prefix)}_{name}.png"))
     old_filepath = image.filepath_raw
     old_format = image.file_format
     try:
@@ -46,12 +48,11 @@ def copy_or_save_image(image, target_dir, prefix):
         image.save()
         return target
     except Exception:
-        try:
-            image.save_render(target)
-            return target
-        finally:
-            image.filepath_raw = old_filepath
-            image.file_format = old_format
+        image.save_render(target)
+        return target
+    finally:
+        image.filepath_raw = old_filepath
+        image.file_format = old_format
 
 
 def linked_socket_name(image_node):
@@ -64,10 +65,34 @@ def linked_socket_name(image_node):
     return ",".join(sorted(set(names)))
 
 
+def export_fbx(out_fbx, saved_images, isolated):
+    options = dict(filepath=out_fbx, path_mode="RELATIVE" if isolated else "COPY",
+                   embed_textures=False, use_selection=False, add_leaf_bones=False, bake_space_transform=False)
+    if not isolated:
+        return bpy.ops.export_scene.fbx(**options)
+
+    # The built-in exporter writes a resolved absolute Filename as well as RelativeFilename,
+    # even in RELATIVE mode. Both fields must reference the same packaged texture.
+    from io_scene_fbx import export_fbx_bin
+    original = export_fbx_bin._gen_vid_path
+    def packaged_texture(image, _scene_data):
+        saved = saved_images.get(image.name)
+        if not saved:
+            raise RuntimeError("FBX references an image not present in the export")
+        relative = os.path.relpath(saved, os.path.dirname(out_fbx)).replace("\\", "/")
+        return relative, relative
+    try:
+        export_fbx_bin._gen_vid_path = packaged_texture
+        return bpy.ops.export_scene.fbx(**options)
+    finally:
+        export_fbx_bin._gen_vid_path = original
+
+
 def main():
     if "--" not in sys.argv:
         raise RuntimeError("missing -- args")
-    source, output_root, model_name = sys.argv[sys.argv.index("--") + 1: sys.argv.index("--") + 4]
+    source, output_root, model_name, *options = sys.argv[sys.argv.index("--") + 1:]
+    isolated = "--cti-isolated" in options
 
     glb_dir = os.path.join(output_root, "glb")
     model_dir = os.path.join(output_root, "unity", "Model")
@@ -99,7 +124,7 @@ def main():
 
     material_records = []
     texture_paths = []
-    seen_images = set()
+    saved_images = {}
     for mat in bpy.data.materials:
         record = {"name": mat.name, "textures": []}
         if mat.use_nodes and mat.node_tree:
@@ -108,15 +133,13 @@ def main():
                     continue
                 image = node.image
                 key = image.name
-                if key not in seen_images:
-                    saved = copy_or_save_image(image, textures_dir, mat.name)
+                if key not in saved_images:
+                    saved = copy_or_save_image(image, textures_dir, mat.name, force_png=isolated)
                     texture_paths.append(saved)
-                    seen_images.add(key)
-                else:
-                    saved = next((p for p in texture_paths if safe_name(image.name) in os.path.basename(p)), "")
+                    saved_images[key] = saved
                 record["textures"].append({
                     "image": image.name,
-                    "file": os.path.relpath(saved, output_root).replace("\\", "/") if saved else "",
+                    "file": os.path.relpath(saved_images[key], output_root).replace("\\", "/"),
                     "usage": linked_socket_name(node),
                 })
         material_records.append(record)
@@ -125,17 +148,17 @@ def main():
         raise RuntimeError("未能从 GLB 中提取到贴图")
 
     out_glb = os.path.join(glb_dir, f"{model_name}.glb")
-    shutil.copy2(source, out_glb)
+    if not isolated:
+        shutil.copy2(source, out_glb)
 
     out_fbx = os.path.join(model_dir, f"{model_name}.fbx")
-    bpy.ops.export_scene.fbx(
-        filepath=out_fbx,
-        path_mode="COPY",
-        embed_textures=False,
-        use_selection=False,
-        add_leaf_bones=False,
-        bake_space_transform=False,
-    )
+    if "FINISHED" not in export_fbx(out_fbx, saved_images, isolated):
+        raise RuntimeError("FBX export did not finish")
+
+    if isolated and "--cti-zip" in options:
+        with zipfile.ZipFile(os.path.join(output_root, "asset.zip"), "x", zipfile.ZIP_DEFLATED) as archive:
+            for exported in [out_fbx] + texture_paths:
+                archive.write(exported, os.path.relpath(exported, output_root).replace("\\", "/"))
 
     mat_json = os.path.join(materials_dir, f"{model_name}.mat.json")
     with open(mat_json, "w", encoding="utf-8") as handle:
@@ -145,13 +168,13 @@ def main():
         "sourceFile": source,
         "modelName": model_name,
         "exportedAt": datetime.now(timezone.utc).isoformat(),
-        "glbPath": os.path.relpath(out_glb, output_root).replace("\\", "/"),
+        "glbPath": None if isolated else os.path.relpath(out_glb, output_root).replace("\\", "/"),
         "unityModelPath": os.path.relpath(out_fbx, output_root).replace("\\", "/"),
         "unityImportRoot": f"Assets/External/AI_Generated/{model_name}",
         "textureCount": len(texture_paths),
         "objectCount": len(meshes),
         "materialCount": len(bpy.data.materials),
-        "files": [os.path.relpath(p, output_root).replace("\\", "/") for p in [out_glb, out_fbx, mat_json] + texture_paths],
+        "files": [os.path.relpath(p, output_root).replace("\\", "/") for p in ([] if isolated else [out_glb]) + [out_fbx, mat_json] + texture_paths],
     }
     manifest_path = os.path.join(output_root, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as handle:

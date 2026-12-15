@@ -1,6 +1,6 @@
 namespace ClaudeToImControlPanel;
 
-internal sealed record BridgePanelStatusSnapshot(string Text, string ChangeKey);
+internal sealed record BridgePanelStatusSnapshot(string Text, string ChangeKey, string? Connection = null);
 
 internal static class BridgePanelStatus
 {
@@ -42,6 +42,13 @@ internal static class BridgePanelStatus
         // 心跳时间与 polling/idle 每几秒变化，不应触发整页 Git/历史重建。
         var key = string.Join("|", running, status?.Pid, status?.RunId, channels,
             auditCurrent, audit?.LastStage, audit?.FeishuWs?.State, audit?.LastExitReason);
-        return new(string.Join(Environment.NewLine, lines), key);
+        var connection = auditCurrent ? audit?.FeishuWs?.State switch
+        {
+            "connected" => "connected",
+            "connecting" or "reconnecting" => "connecting",
+            "closed" or "disconnected" or "error" => "disconnected",
+            _ => null
+        } : null;
+        return new(string.Join(Environment.NewLine, lines), key, connection);
     }
 }

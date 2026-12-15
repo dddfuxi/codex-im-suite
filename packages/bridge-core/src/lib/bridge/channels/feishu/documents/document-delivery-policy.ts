@@ -1,5 +1,5 @@
 import type { FeishuDocumentMemoryInput } from '../../../feishu-document-memory.js';
-import { isGenericFeishuDocumentTitle } from './document-request-policy.js';
+import { containsFeishuCloudDocumentLink, isGenericFeishuDocumentTitle } from './document-request-policy.js';
 
 export interface FeishuCreatedDocument {
   documentId?: string;
@@ -124,4 +124,30 @@ export function buildFeishuDocumentFailureMessage(error: unknown): string {
     .slice(0, 500)
     .trim();
   return `飞书文档创建失败：${detail || '未知错误'}`;
+}
+
+export function buildFeishuDocumentIndexFailureMessage(document: Pick<FeishuCreatedDocument, 'title' | 'url'>): string {
+  return `${buildFeishuDocumentSuccessMessage(document)}\n\n文档索引更新失败，导览尚未确认更新。请先核验上方已有文档，避免重复创建。`;
+}
+
+/** Recovered platform receipts must identify one exact cloud document, not arbitrary text. */
+export function isFeishuCreatedDocumentReceipt(value: unknown): value is FeishuCreatedDocument {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const document = value as FeishuCreatedDocument;
+  if (typeof document.title !== 'string' || !document.title.trim() || document.title.length > 500
+    || /[\r\n\u0000-\u001f]/u.test(document.title) || typeof document.url !== 'string'
+    || document.url.length > 2048 || /\s/u.test(document.url)
+    || (document.documentId !== undefined && (typeof document.documentId !== 'string' || !/^[A-Za-z0-9_-]+$/u.test(document.documentId)))) return false;
+  try {
+    const url = new URL(document.url);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash
+      && /^\/(?:docx|docs)\/[A-Za-z0-9_-]+\/?$/u.test(url.pathname) && containsFeishuCloudDocumentLink(url.href);
+  } catch { return false; }
+}
+
+export function buildFeishuDocumentRecoveryMessage(document: FeishuCreatedDocument, guide?: FeishuCreatedDocument | null): string {
+  if (!isFeishuCreatedDocumentReceipt(document) || (guide && !isFeishuCreatedDocumentReceipt(guide))) {
+    throw new Error('document_recovery_receipt_invalid');
+  }
+  return `${buildFeishuDocumentSuccessMessage(document, guide)}\n\n已根据持久回执恢复交付，未重复创建。文档索引状态尚未重新核验${guide ? '。' : '，导览状态尚未确认。'}`;
 }

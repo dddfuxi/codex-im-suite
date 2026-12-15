@@ -1,0 +1,531 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cti-windows-isolation-host/v2",
+  "description": "Private trusted Runtime owner transport. Not a model action or project authorization.",
+  "$defs": {
+    "protocol": {
+      "const": "cti-windows-isolation-host/v2"
+    },
+    "requestId": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$"
+    },
+    "maxActiveProcesses": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+    },
+    "maxCommittedBytes": {
+      "type": "integer",
+      "minimum": 67108864,
+      "maximum": 4294967296
+    },
+    "WindowsProjectionMount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceDirectory",
+        "readOnly"
+      ],
+      "properties": {
+        "sourceDirectory": {
+          "type": "string",
+          "minLength": 3
+        },
+        "readOnly": {
+          "type": "boolean"
+        }
+      }
+    },
+    "WindowsProjectionToolFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourcePath",
+        "relativePath",
+        "expectedSha256"
+      ],
+      "properties": {
+        "sourcePath": {
+          "type": "string",
+          "minLength": 3
+        },
+        "relativePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "expectedSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
+    "WindowsProjectionLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxEntries",
+        "maxBytes",
+        "maxFileBytes",
+        "maxDepth"
+      ],
+      "properties": {
+        "maxEntries": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8589934592
+        },
+        "maxFileBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8589934592
+        },
+        "maxDepth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        }
+      }
+    },
+    "WindowsIsolationProject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "type",
+        "requestId",
+        "mounts",
+        "deniedRoots",
+        "toolFiles",
+        "toolDirectories",
+        "limits"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "type": {
+          "const": "project"
+        },
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "mounts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 17,
+          "items": {
+            "$ref": "#/$defs/WindowsProjectionMount"
+          }
+        },
+        "deniedRoots": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "string"
+          }
+        },
+        "toolFiles": {
+          "type": "array",
+          "maxItems": 16384,
+          "items": {
+            "$ref": "#/$defs/WindowsProjectionToolFile"
+          }
+        },
+        "limits": {
+          "$ref": "#/$defs/WindowsProjectionLimits"
+        },
+        "toolDirectories": {
+          "type": "array",
+          "maxItems": 16384,
+          "items": {
+            "$ref": "#/$defs/WindowsProjectionToolDirectory"
+          }
+        }
+      }
+    },
+    "WindowsProjectionMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceDirectory",
+        "projectionDirectory",
+        "readOnly"
+      ],
+      "properties": {
+        "sourceDirectory": {
+          "type": "string",
+          "minLength": 3
+        },
+        "projectionDirectory": {
+          "type": "string",
+          "minLength": 3
+        },
+        "readOnly": {
+          "type": "boolean"
+        }
+      }
+    },
+    "WindowsProjectionFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "relativePath",
+        "bytes",
+        "sha256",
+        "sourceIdentity",
+        "projectionIdentity"
+      ],
+      "properties": {
+        "relativePath": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8589934592
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "sourceIdentity": {
+          "type": "string",
+          "pattern": "^[A-F0-9]{8}:[A-F0-9]{16}$"
+        },
+        "projectionIdentity": {
+          "type": "string",
+          "pattern": "^[A-F0-9]{8}:[A-F0-9]{16}$"
+        }
+      }
+    },
+    "WindowsProjectionSnapshot": {
+      "description": "Digest: SHA-256 of ASCII LF-delimited cti-workspace-projection/v2, mount count, each mount UTF-8/base64 source and destination and 1/0 readonly flag, directory count and each ordinal-path-sorted UTF-8/base64 directory path, file count, each ordinal-path-sorted file UTF-8/base64 path, decimal bytes, hash and identities, then decimal total bytes. No trailing LF. Tool directories bind cti-tool-directory/v1, immediate entry count and ordinal-name-sorted UTF-8/base64 entry names and file/directory types; entries are revalidated before commit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "projectionDirectory",
+        "mounts",
+        "directories",
+        "files",
+        "totalBytes",
+        "sha256"
+      ],
+      "properties": {
+        "projectionDirectory": {
+          "type": "string",
+          "minLength": 3
+        },
+        "mounts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 17,
+          "items": {
+            "$ref": "#/$defs/WindowsProjectionMapping"
+          }
+        },
+        "files": {
+          "type": "array",
+          "maxItems": 100000,
+          "items": {
+            "$ref": "#/$defs/WindowsProjectionFile"
+          }
+        },
+        "totalBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8589934592
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "directories": {
+          "type": "array",
+          "maxItems": 100000,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "WindowsIsolationProjected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "type",
+        "requestId",
+        "snapshot"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "type": {
+          "const": "projected"
+        },
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "snapshot": {
+          "$ref": "#/$defs/WindowsProjectionSnapshot"
+        }
+      }
+    },
+    "WindowsIsolationOpen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "type",
+        "requestId",
+        "leaseDirectory",
+        "maxActiveProcesses",
+        "maxCommittedBytes"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "type": {
+          "const": "open"
+        },
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "leaseDirectory": {
+          "type": "string",
+          "minLength": 3
+        },
+        "maxActiveProcesses": {
+          "$ref": "#/$defs/maxActiveProcesses"
+        },
+        "maxCommittedBytes": {
+          "$ref": "#/$defs/maxCommittedBytes"
+        }
+      }
+    },
+    "WindowsIsolationRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "type",
+        "requestId",
+        "executable",
+        "arguments",
+        "workingDirectory",
+        "environment",
+        "timeoutMs",
+        "maxOutputBytes"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "type": {
+          "const": "run"
+        },
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "executable": {
+          "type": "string",
+          "minLength": 3
+        },
+        "arguments": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "string"
+          }
+        },
+        "workingDirectory": {
+          "type": "string",
+          "minLength": 3
+        },
+        "environment": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 900000
+        },
+        "maxOutputBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777216
+        }
+      }
+    },
+    "WindowsIsolationCancel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "type",
+        "requestId"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "type": {
+          "const": "cancel"
+        },
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        }
+      }
+    },
+    "WindowsIsolationReady": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "type",
+        "requestId",
+        "packageSid",
+        "projectionDirectory",
+        "maxActiveProcesses",
+        "maxCommittedBytes"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "type": {
+          "const": "ready"
+        },
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "packageSid": {
+          "type": "string",
+          "pattern": "^S-1-15-2-([0-9]+-){6}[0-9]+$"
+        },
+        "projectionDirectory": {
+          "type": "string",
+          "minLength": 3
+        },
+        "maxActiveProcesses": {
+          "$ref": "#/$defs/maxActiveProcesses"
+        },
+        "maxCommittedBytes": {
+          "$ref": "#/$defs/maxCommittedBytes"
+        }
+      }
+    },
+    "WindowsIsolationResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "type",
+        "requestId",
+        "exitCode",
+        "stdout",
+        "stderr",
+        "failureCode",
+        "cleanupConfirmed",
+        "nativeErrorCode",
+        "profileCreated",
+        "profileDeleted"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "type": {
+          "const": "result"
+        },
+        "requestId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/requestId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "stdout": {
+          "type": "string"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "failureCode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "cleanupConfirmed": {
+          "type": "boolean"
+        },
+        "nativeErrorCode": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "profileCreated": {
+          "type": "boolean"
+        },
+        "profileDeleted": {
+          "type": "boolean"
+        }
+      }
+    },
+    "WindowsProjectionToolDirectory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourcePath",
+        "relativePath",
+        "expectedEntriesSha256"
+      ],
+      "properties": {
+        "sourcePath": {
+          "type": "string",
+          "minLength": 3
+        },
+        "relativePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "expectedEntriesSha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    }
+  }
+}

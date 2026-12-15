@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { CTI_HOME, type Config } from './config.js';
+import { publicModelApiOrigin } from './model-api-endpoints.js';
 
 export type LocalRouterMode = 'hybrid' | 'local_only' | 'codex_only';
 
@@ -122,7 +123,7 @@ export function makeDefaultLocalLlmStatus(config: Config): LocalLlmRuntimeStatus
     routerEnabled: config.localLlmRouterEnabled !== false,
     routerMode: getLocalRouterMode(config),
     forceHub: config.localLlmForceHub !== false,
-    baseUrl: config.localAiBaseUrl || config.ollamaBaseUrl || config.localLlmBaseUrl || DEFAULT_OLLAMA_BASE_URL,
+    baseUrl: publicModelApiOrigin(config.localAiBaseUrl || config.ollamaBaseUrl || config.localLlmBaseUrl || DEFAULT_OLLAMA_BASE_URL) || '',
     model: config.localAiModel || config.ollamaModel || config.localLlmModel || DEFAULT_OLLAMA_MODEL,
     routeHits: 0,
     routeMisses: 0,
@@ -201,6 +202,10 @@ function normalizeRuntimeSource(
   };
 }
 
+function publicRuntimeStatus(status: LocalLlmRuntimeStatus): LocalLlmRuntimeStatus {
+  return { ...status, baseUrl: publicModelApiOrigin(status.baseUrl) || '', toolCallingBaseUrl: publicModelApiOrigin(status.toolCallingBaseUrl) };
+}
+
 export function readLocalLlmStatus(config?: Config): LocalLlmRuntimeStatus {
   const fallback = makeDefaultLocalLlmStatus(config || {
     runtime: 'codex',
@@ -212,7 +217,7 @@ export function readLocalLlmStatus(config?: Config): LocalLlmRuntimeStatus {
     if (!fs.existsSync(STATUS_PATH)) return fallback;
     const raw = fs.readFileSync(STATUS_PATH, 'utf-8').trim();
     if (!raw) return fallback;
-    return normalizeRuntimeSource({ ...fallback, ...JSON.parse(raw) as Partial<LocalLlmRuntimeStatus> }, config);
+    return publicRuntimeStatus(normalizeRuntimeSource({ ...fallback, ...JSON.parse(raw) as Partial<LocalLlmRuntimeStatus> }, config));
   } catch {
     return fallback;
   }
@@ -221,13 +226,13 @@ export function readLocalLlmStatus(config?: Config): LocalLlmRuntimeStatus {
 export function writeLocalLlmStatus(next: LocalLlmRuntimeStatus): void {
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
   const tmp = `${STATUS_PATH}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ ...next, updatedAt: nowIso() }, null, 2), 'utf-8');
+  fs.writeFileSync(tmp, JSON.stringify({ ...publicRuntimeStatus(next), updatedAt: nowIso() }, null, 2), 'utf-8');
   fs.renameSync(tmp, STATUS_PATH);
 }
 
 export function updateLocalLlmStatus(config: Config, patch: Partial<LocalLlmRuntimeStatus>): LocalLlmRuntimeStatus {
   const current = readLocalLlmStatus(config);
-  const next: LocalLlmRuntimeStatus = {
+  const next = publicRuntimeStatus({
     ...current,
     enabled: (config.ollamaEnabled ?? config.localLlmEnabled) === true,
     autoRoute: config.localLlmAutoRoute !== false,
@@ -237,7 +242,7 @@ export function updateLocalLlmStatus(config: Config, patch: Partial<LocalLlmRunt
     baseUrl: config.localAiBaseUrl || config.ollamaBaseUrl || config.localLlmBaseUrl || current.baseUrl,
     model: config.localAiModel || config.ollamaModel || config.localLlmModel || current.model,
     ...patch,
-  };
+  });
   writeLocalLlmStatus(next);
   return next;
 }

@@ -8,6 +8,7 @@ import type {
   ModelUsagePriceContract,
   ModelUsageRecordContract,
   ModelUsageSummaryContract,
+  ModelUsageSnapshotContract,
   UsageCostSource,
   UsageStatus,
 } from '@codex-im-suite/contracts';
@@ -109,6 +110,7 @@ function isUsageRecord(value: unknown): value is ModelUsageRecordContract {
   return item.protocol === 'cti-model-usage/v1'
     && typeof item.callId === 'string'
     && typeof item.timestamp === 'string'
+    && Number.isFinite(Date.parse(item.timestamp))
     && typeof item.operation === 'string'
     && typeof item.provider === 'string'
     && typeof item.model === 'string'
@@ -125,7 +127,9 @@ function isUsageRecord(value: unknown): value is ModelUsageRecordContract {
 }
 
 function effectiveTokens(record: ModelUsageRecordContract): number {
-  return record.totalTokens ?? 0;
+  // Summary totals are measured subtotals; separate unknown-* counters mark
+  // partial calls. A partial call itself never has a fabricated total.
+  return record.totalTokens ?? record.inputTokens ?? record.outputTokens ?? 0;
 }
 
 /**
@@ -140,6 +144,7 @@ export class UsageMeter {
   private readonly now: () => Date;
   private records: ModelUsageRecordContract[];
   private lastPersistenceError: unknown = null;
+  private readBlocked = false;
 
   constructor(options: UsageMeterOptions = {}) {
     const ctiHome = path.resolve(options.ctiHome || process.env.CTI_HOME?.trim() || CTI_HOME);
@@ -162,8 +167,8 @@ export class UsageMeter {
     const cacheCreationInputTokens = finiteNonNegative(input.cacheCreationInputTokens);
     // Cache counters are sub-components of input tokens, so they are kept as
     // separate dimensions and must not be added to totalTokens a second time.
-    const totalTokens = inputTokens !== null || outputTokens !== null
-      ? (inputTokens ?? 0) + (outputTokens ?? 0)
+    const totalTokens = inputTokens !== null && outputTokens !== null
+      ? inputTokens + outputTokens
       : null;
     const reportedCostUsd = finiteNonNegative(input.reportedCostUsd);
     const calculatedCostUsd = this.calculateCost({
@@ -203,6 +208,9 @@ export class UsageMeter {
       fallbackReason: boundedText(input.fallbackReason, null),
     };
     this.records = [...this.records, record].slice(-this.maxRecords);
+    // Observations may continue in memory, but a failed read must never turn
+    // the next observation into a replacement of the damaged source ledger.
+    if (this.readBlocked) return record;
     try {
       this.persist();
       this.lastPersistenceError = null;
@@ -222,6 +230,23 @@ export class UsageMeter {
     return this.lastPersistenceError;
   }
 
+  snapshot(): ModelUsageSnapshotContract {
+    const sorted = this.getRecords().sort((left, right) => right.timestamp.localeCompare(left.timestamp));
+    const unavailable = this.lastPersistenceError !== null;
+    return {
+      protocol: 'cti-model-usage-snapshot/v1', generatedAt: this.now().toISOString(),
+      ...(unavailable ? { status: 'unavailable' as const, error: 'usage_unavailable' } : {}),
+      records: unavailable ? [] : sorted.slice(0, 200),
+      summary: unavailable ? null : this.summary(),
+      window: {
+        maxRetainedRecords: this.maxRecords, retainedRecords: unavailable ? 0 : sorted.length,
+        displayLimit: 200, recordsTruncated: !unavailable && sorted.length > 200,
+        oldestTimestamp: unavailable ? null : sorted.at(-1)?.timestamp ?? null,
+        newestTimestamp: unavailable ? null : sorted[0]?.timestamp ?? null, dateTimeZone: 'UTC',
+      },
+    };
+  }
+
   summary(range: UsageSummaryRange = {}): ModelUsageSummaryContract {
     const fromMs = parseDate(range.from);
     const toMs = parseDate(range.to);
@@ -233,6 +258,8 @@ export class UsageMeter {
       .map((record) => record.latencyMs)
       .filter((value): value is number => value !== null);
     const byProvider: ModelUsageSummaryContract['byProvider'] = {};
+    const byModel: ModelUsageSummaryContract['byProvider'] = {};
+    const byDate: ModelUsageSummaryContract['byProvider'] = {};
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalCacheReadInputTokens = 0;
@@ -250,11 +277,13 @@ export class UsageMeter {
       reportedCostUsd += record.reportedCostUsd ?? 0;
       calculatedCostUsd += record.calculatedCostUsd ?? 0;
       if (record.costSource !== 'unknown') knownCostCalls += 1;
-      const provider = byProvider[record.provider] || { calls: 0, totalTokens: 0, knownCostUsd: 0 };
-      provider.calls += 1;
-      provider.totalTokens += effectiveTokens(record);
-      provider.knownCostUsd += record.reportedCostUsd ?? record.calculatedCostUsd ?? 0;
-      byProvider[record.provider] = provider;
+      for (const [buckets, key] of [[byProvider, record.provider], [byModel, record.model], [byDate, record.timestamp.slice(0, 10)]] as const) {
+        const bucket = Object.hasOwn(buckets, key) ? buckets[key] : { calls: 0, totalTokens: 0, knownCostUsd: 0 };
+        bucket.calls += 1;
+        bucket.totalTokens += effectiveTokens(record);
+        bucket.knownCostUsd += record.reportedCostUsd ?? record.calculatedCostUsd ?? 0;
+        Object.defineProperty(buckets, key, { value: bucket, enumerable: true, writable: true, configurable: true });
+      }
     }
     return {
       protocol: 'cti-model-usage/v1',
@@ -273,9 +302,16 @@ export class UsageMeter {
       calculatedCostUsd,
       knownCostCalls,
       unknownCostCalls: filtered.length - knownCostCalls,
+      knownCostUsd: filtered.reduce((total, record) => total + (record.reportedCostUsd ?? record.calculatedCostUsd ?? 0), 0),
+      unknownInputTokenCalls: filtered.filter((record) => record.inputTokens === null).length,
+      unknownOutputTokenCalls: filtered.filter((record) => record.outputTokens === null).length,
+      unknownTotalTokenCalls: filtered.filter((record) => record.totalTokens === null).length,
+      failureRate: filtered.length ? filtered.filter((record) => record.status !== 'succeeded').length / filtered.length : null,
       p50LatencyMs: percentile(latency, 0.5),
       p95LatencyMs: percentile(latency, 0.95),
       byProvider,
+      byModel,
+      byDate,
     };
   }
 
@@ -293,7 +329,7 @@ export class UsageMeter {
     cacheReadInputTokens: number | null;
     cacheCreationInputTokens: number | null;
   }, price: ModelUsagePriceContract | null): number | null {
-    if (!price) return null;
+    if (!price || tokens.inputTokens === null || tokens.outputTokens === null) return null;
     let total = 0;
     let hasMeasuredComponent = false;
     const cacheReadRate = price.cacheReadInputRateUsdPer1M ?? price.inputRateUsdPer1M;
@@ -322,11 +358,14 @@ export class UsageMeter {
 
   private readLedger(): ModelUsageRecordContract[] {
     try {
-      if (!fs.existsSync(this.filePath)) return [];
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<ModelUsageLedgerContract>;
-      if (parsed.protocol !== 'cti-model-usage/v1' || parsed.version !== 1 || !Array.isArray(parsed.records)) return [];
-      return parsed.records.filter(isUsageRecord).slice(-this.maxRecords);
-    } catch {
+      if (parsed.protocol !== 'cti-model-usage/v1' || parsed.version !== 1 || !Array.isArray(parsed.records)
+        || !parsed.records.every(isUsageRecord)) throw new Error('invalid_model_usage_ledger');
+      return parsed.records.slice(-this.maxRecords);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      this.readBlocked = true;
+      this.lastPersistenceError = new Error('model_usage_ledger_unavailable');
       return [];
     }
   }

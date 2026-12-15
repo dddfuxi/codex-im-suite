@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { formatWorkspaceChangePreviewCommand, formatWorkspaceChangeQueryCommand, parseWorkspaceChangeDisplayIndices } from '../control-api.js';
 
 import type {
   ExtensionTrustPolicy,
@@ -14,9 +15,50 @@ import type {
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const schemaDir = path.join(packageRoot, 'schemas');
 
+test('workspace review drafts a preview for exact scope and sparse selections across pages', () => {
+  const selection = {
+    turnId: 'om_current',
+    requestId: 'a'.repeat(32),
+    reviewSha256: 'b'.repeat(64),
+    projectId: 'primary-project',
+    displayIndices: [2048, 33, 1],
+  };
+  const command = formatWorkspaceChangePreviewCommand(selection);
+  assert.equal(command, `/changes preview om_current ${selection.requestId} ${selection.reviewSha256} primary-project 1,33,2048`);
+  assert.deepEqual(parseWorkspaceChangeDisplayIndices(command!.split(' ').at(-1)!), [1, 33, 2048]);
+  for (const displayIndices of [[], [1, 1], [2049], [0], [1.5], Array.from({ length: 13 }, (_, index) => index + 1)]) {
+    assert.equal(formatWorkspaceChangePreviewCommand({ ...selection, displayIndices }), null);
+  }
+  assert.equal(formatWorkspaceChangePreviewCommand({ ...selection, projectId: 'project /changes apply' }), null);
+  assert.equal(formatWorkspaceChangePreviewCommand({ ...selection, turnId: 'om_current\n/changes' }), null);
+  assert.equal(formatWorkspaceChangePreviewCommand({ ...selection, reviewSha256: 'bad' }), null);
+  for (const value of ['01,2', '1,,2', '1,2,', '1, 2']) assert.equal(parseWorkspaceChangeDisplayIndices(value), null);
+});
+
 function readSchema(fileName: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(path.join(schemaDir, fileName), 'utf8')) as Record<string, unknown>;
 }
+
+test('desktop workspace query drafts are restricted to status and inspection of one review', () => {
+  const scope = { turnId: 'om_source', requestId: 'a'.repeat(32) };
+  assert.equal(formatWorkspaceChangeQueryCommand('status', scope), `/changes status om_source ${scope.requestId}`);
+  assert.equal(formatWorkspaceChangeQueryCommand('inspect', scope), `/changes inspect om_source ${scope.requestId}`);
+  for (const action of ['apply', 'approve', 'reconcile', 'close-restored', 'status\n/changes apply']) {
+    assert.equal(formatWorkspaceChangeQueryCommand(action as 'status', scope), null);
+  }
+  assert.equal(formatWorkspaceChangeQueryCommand('status', { ...scope, turnId: 'om_source /changes apply' }), null);
+  assert.equal(formatWorkspaceChangeQueryCommand('inspect', { ...scope, requestId: scope.requestId + ' ' }), null);
+});
+
+test('workflow delivery summary schema exposes the artifact-only kind without paths', () => {
+  const schema = readSchema('workflow-panel-state.schema.json') as any;
+  const properties = schema.properties.runs.items.properties;
+  assert.deepEqual(Object.keys(properties.delivery.properties).sort(), ['attempts', 'kind', 'resultHash', 'sentParts', 'status', 'totalParts']);
+  assert.equal(properties.delivery.properties.kind.const, 'partial_artifacts');
+  assert.equal(properties.delivery.required.includes('kind'), false);
+  assert.equal(properties.delivery.additionalProperties, false);
+  assert.deepEqual(properties.retry.properties.mode.enum, ['execution', 'delivery']);
+});
 
 test('node heartbeat contract keeps stable schema id', () => {
   const schema = readSchema('node-agent-heartbeat.schema.json');

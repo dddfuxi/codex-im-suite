@@ -30,7 +30,7 @@ function Test-ArchitectureRelevantChange {
 
     $patterns = @(
         'packages[\\/]+bridge-core[\\/]+src',
-        'packages[\\/]+bridge-runtime[\\/]+src',
+        'packages[\\/]+bridge-runtime[\\/]+(src|native)',
         'apps[\\/]+control-panel',
         'config[\\/]+mcp\.d',
         'config[\\/]+skills\.d',

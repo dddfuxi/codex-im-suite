@@ -2,11 +2,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { RegisteredProject } from "@codex-im-suite/contracts";
-import { getLocalCodexProviderCapabilities } from "./local-codex-provider-registry.js";
+import { RUNTIME_BACKENDS, type RuntimeBackend } from "@codex-im-suite/contracts/panel-settings";
+import { resolveModelApiToolStepLimit } from "@codex-im-suite/contracts/model-api";
+import { getLocalCodexProviderAdapter, getLocalCodexProviderCapabilities } from "./local-codex-provider-registry.js";
 import { loadRegisteredProjectRegistry } from "./projects/project-registry.js";
+import { loadAgentFeatureConfig, agentFeatureConfigToEnvEntries, type AgentFeatureConfig } from './agent-feature-config.js';
+import { DEEPSEEK_SECRET, deepSeekCiphertext, deepSeekModel, isDeepSeekSecret, type DeepSeekModel } from './deepseek.js';
 
-export interface Config {
-  runtime: 'claude' | 'codex' | 'auto';
+export interface Config extends AgentFeatureConfig {
+  /** Bound to the selected bot-instances directory, never to a chat hint. */
+  managedBotId?: string;
+  pinnedHarness?: boolean;
+  deepseekModel?: DeepSeekModel;
+  deepseekApiKeyDpapi?: string;
+  runtime: RuntimeBackend;
   enabledChannels: string[];
   defaultWorkDir: string;
   bridgeProcessingTimeoutMs?: number;
@@ -41,7 +50,12 @@ export interface Config {
   localAiBaseUrl?: string;
   localAiModel?: string;
   localAiApiKey?: string;
+  localAiImageInput?: boolean;
+  localAiTextFileInput?: boolean;
+  localAiPdfInput?: boolean;
+  localAiStream?: boolean;
   localAiTimeoutMs?: number;
+  localAiToolStepLimit?: number;
   codexModelSource?: 'official' | 'local_api' | 'external_api';
   codexRoutingMode?: 'manual' | 'auto_failover';
   codexApiFallbackChain?: Array<'local_api' | 'external_api' | 'official'>;
@@ -52,6 +66,12 @@ export interface Config {
   codexPassModel?: boolean;
   codexReasoningEffort?: 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
   codexInheritGlobalMcp?: boolean;
+  codexSandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  toolIsolationMode?: 'windows_appcontainer';
+  toolIsolationHostDll?: string;
+  toolIsolationDotnetExecutable?: string;
+  toolRuntimeManifestPath?: string;
+  codexNetworkAccessEnabled?: boolean;
   memoryOptimizerEnabled?: boolean;
   memoryOptimizerIntervalDays?: number;
   memoryOptimizerModelSource?: 'codex_primary' | 'local_ai' | 'external_api';
@@ -209,8 +229,7 @@ export function normalizeExecutorId(value: string | undefined): string | undefin
   return /^[a-z0-9._-]+$/.test(normalized) ? normalized : undefined;
 }
 
-function parseEnvFile(content: string): Map<string, string> {
-  const entries = new Map<string, string>();
+export function* readEnvEntries(content: string): IterableIterator<[string, string]> {
   for (const line of content.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
@@ -225,9 +244,12 @@ function parseEnvFile(content: string): Map<string, string> {
     ) {
       value = value.slice(1, -1);
     }
-    entries.set(key, value);
+    yield [key, value];
   }
-  return entries;
+}
+
+function parseEnvFile(content: string): Map<string, string> {
+  return new Map(readEnvEntries(content));
 }
 
 /**
@@ -236,16 +258,104 @@ function parseEnvFile(content: string): Map<string, string> {
  * Windows supervisor 不会像 Unix daemon 那样 source config.env；如果不在
  * Runtime 启动时显式覆盖，控制面板进程继承的旧 CTI_* 值会继续传给 Codex
  * SDK。这里只接受合法环境变量名，并按文件值覆盖继承值，使 config.env 在
- * 各平台都保持同一事实来源。
+ * 各平台都保持同一事实来源。CTI_HOME 是启动时选定的状态根，配置文件
+ * 最多重申同一个绝对路径。先检查全部声明，再应用任何设置。
  */
-export function hydrateProcessEnvironmentFromConfigFile(configPath = CONFIG_PATH): void {
-  let entries: Map<string, string>;
-  try {
-    entries = parseEnvFile(fs.readFileSync(configPath, "utf-8"));
-  } catch {
-    return;
+export function assertRuntimeConfigHome(contents: string, ctiHome = CTI_HOME): void {
+  const isHomeKey = (key: string) => (process.platform === 'win32' ? key.toUpperCase() : key) === 'CTI_HOME';
+  const selectedHome = path.resolve(ctiHome);
+  for (const [key, value] of readEnvEntries(contents)) {
+    if (!isHomeKey(key)) continue;
+    const isFullyQualified = path.isAbsolute(value) && (process.platform !== 'win32' || path.parse(value).root.length > 1);
+    if (!isFullyQualified || path.relative(selectedHome, value) !== '') {
+      throw new Error('runtime_home_conflict');
+    }
   }
+}
+
+/** Managed children must never inherit an absent setting from a sibling or the primary daemon. */
+function validateManagedBot(env: ReadonlyMap<string, string>, configPath: string, starting = false): string | undefined {
+  const fleet = path.dirname(path.resolve(CTI_HOME));
+  const inFleet = path.basename(fleet).toLowerCase() === 'bot-instances';
+  if (!inFleet && !env.has('CTI_MANAGED_BOT') && !env.has('CTI_BOT_ID')) return undefined;
+  const id = env.get('CTI_BOT_ID') ?? '';
+  const same = (value: string | undefined, expected: string) =>
+    !!value && path.isAbsolute(value) && path.relative(expected, value) === '';
+  const exact = (value: string) => {
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(value); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    if (stat.isSymbolicLink() || (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1))
+        || path.relative(value, fs.realpathSync.native(value)) !== '') throw new Error('managed_bot_path_redirected');
+  };
+  if (!inFleet || !path.isAbsolute(CTI_HOME) || !same(configPath, CONFIG_PATH)
+      || env.get('CTI_MANAGED_BOT') !== 'true' || !/^[a-f0-9]{32}$/.test(id) || path.basename(CTI_HOME) !== id
+      || Array.from(env.keys()).some(key => /^(?:cti_|larksuite_|codex_home$)/i.test(key) && key !== key.toUpperCase())) {
+    throw new Error('managed_bot_identity_invalid');
+  }
+  const parent = path.dirname(fleet);
+  const work = env.get('CTI_DEFAULT_WORKDIR');
+  if (!work || !path.isAbsolute(work) || isSameOrChildPath(work, parent) || isSameOrChildPath(parent, work)
+      || !same(env.get('CTI_MEMORY_REPO_DIR'), path.join(CTI_HOME, 'memory-repo'))
+      || !same(env.get('LARKSUITE_CLI_CONFIG_DIR'), path.join(CTI_HOME, 'runtime', 'lark-cli'))
+      || (env.has('CTI_PROJECT_REGISTRY_PATH') && !same(env.get('CTI_PROJECT_REGISTRY_PATH'), getDefaultProjectRegistryPath()))
+      || (env.has('CTI_UPLOAD_CACHE_DIR') && !same(env.get('CTI_UPLOAD_CACHE_DIR'), getDefaultUploadCacheDir()))
+      || ['CODEX_HOME', 'CTI_CODEX_HOME', 'CTI_CODEX_OFFICIAL_HOME', 'CTI_CODEX_EXTERNAL_HOME', 'CTI_CODEX_LOCAL_PRIMARY_HOME']
+        .some(key => env.has(key))) throw new Error('managed_bot_state_conflict');
+  for (const value of [fleet, CTI_HOME, configPath, work, ...['runtime', 'data', 'logs', 'memory-repo',
+    'project-registry.json', 'runtime/uploads', 'runtime/lark-cli', 'runtime/lark-cli/config.json',
+    'runtime/codex-home', 'runtime/codex-home-official', 'runtime/codex-home-external', 'runtime/codex-home-local-primary',
+  ].map(name => path.join(CTI_HOME, name))]) exact(value);
+  if (env.get('CTI_ENABLED_CHANNELS') !== 'feishu') throw new Error('managed_bot_backend_invalid');
+  const owners = splitCsv(env.get('CTI_FEISHU_OWNER_USERS'));
+  const allowed = splitCsv(env.get('CTI_FEISHU_ALLOWED_USERS'));
+  if (starting && (!fs.statSync(work).isDirectory() || !env.get('CTI_FEISHU_APP_ID')?.trim()
+      || !env.get('CTI_FEISHU_APP_SECRET')?.trim() || !owners?.length || !allowed?.length
+      || owners.some(owner => !allowed.includes(owner)))) {
+    throw new Error('managed_bot_not_configured');
+  }
+  return id;
+}
+
+function validatePinnedHarness(env: ReadonlyMap<string, string>, managedBotId?: string): boolean {
+  if (Array.from(env.keys()).some(key => isDeepSeekSecret(key) && key !== DEEPSEEK_SECRET)) {
+    throw new Error('请使用机器人管理设置 DeepSeek 密钥，不接受明文或其他来源。');
+  }
+  deepSeekCiphertext(env);
+  const backend = env.get('CTI_DEFAULT_EXECUTOR_ID');
+  if (!managedBotId && env.get('CTI_BOT_PINNED_HARNESS') !== 'true') {
+    if (backend?.trim().toLowerCase() === 'deepseek') throw new Error('managed_bot_backend_invalid');
+    return false;
+  }
+  if (!(env.get('CTI_RUNTIME') === 'codex' && (backend === 'codex' || backend === 'mavis-agent' || backend === 'deepseek')
+      || env.get('CTI_RUNTIME') === 'claude' && backend === 'claude-cli')) throw new Error('managed_bot_backend_invalid');
+  if (backend === 'deepseek') deepSeekModel(env.get('CTI_DEEPSEEK_MODEL'));
+  return true;
+}
+
+export function hydrateProcessEnvironmentFromConfigFile(configPath = CONFIG_PATH,
+  privateKeysForSuite: ReadonlySet<string> | ((configuredSuiteRoot?: string) => ReadonlySet<string>) = new Set(),
+  startingDaemon = false): void {
+  let contents = '';
+  try { contents = fs.readFileSync(configPath, 'utf-8'); } catch { /* No file projection. */ }
+  assertRuntimeConfigHome(contents);
+  const canonical = (key: string) => process.platform === 'win32' ? key.toUpperCase() : key;
+  const entries = parseEnvFile(contents);
+  const managed = validateManagedBot(entries, configPath, startingDaemon);
+  validatePinnedHarness(entries, managed);
+  if (managed) {
+    for (const key of Object.keys(process.env)) {
+      if (canonical(key) !== 'CTI_HOME' && /^(?:CTI_|LARKSUITE_|MAVIS_|__MAVIS_|FEISHU_|CODEX_HOME$)/i.test(key)) delete process.env[key];
+    }
+  }
+  let configuredSuiteRoot: string | undefined;
+  for (const [key, value] of entries) if (canonical(key) === 'CODEX_IM_SUITE_ROOT') configuredSuiteRoot = value;
+  const privateKeys = typeof privateKeysForSuite === 'function' ? privateKeysForSuite(configuredSuiteRoot) : privateKeysForSuite;
+  for (const key of Object.keys(process.env)) if (isDeepSeekSecret(key) || privateKeys.has(canonical(key))) delete process.env[key];
   for (const [key, value] of entries) {
+    if (canonical(key) === 'CTI_HOME' || isDeepSeekSecret(key) || privateKeys.has(canonical(key))) continue;
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
     process.env[key] = value;
   }
@@ -326,17 +436,48 @@ function resolveSafeUploadCacheDir(rawUploadCacheDir: string | undefined, defaul
   return isSameOrChildPath(normalized, defaultWorkDir) ? fallback : normalized;
 }
 
-export function loadConfig(): Config {
-  let env = new Map<string, string>();
+function readConfigEnvFile(configPath: string, requireExisting = false): Map<string, string> {
   try {
-    const content = fs.readFileSync(CONFIG_PATH, "utf-8");
-    env = parseEnvFile(content);
-  } catch {
-    // Config file doesn't exist yet — use defaults
+    return parseEnvFile(fs.readFileSync(configPath, 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || requireExisting) throw error;
+    return new Map();
   }
+}
+
+function readToolIsolationConfig(env: ReadonlyMap<string, string>): Pick<Config,
+  'toolIsolationMode' | 'toolIsolationHostDll' | 'toolIsolationDotnetExecutable' | 'toolRuntimeManifestPath'> {
+  const mode = env.get('CTI_TOOL_ISOLATION_MODE')?.trim() || 'windows_appcontainer';
+  if (mode !== 'windows_appcontainer') throw new Error('invalid_tool_isolation_mode');
+  return { toolIsolationMode: mode, toolIsolationHostDll: env.get('CTI_TOOL_ISOLATION_HOST_DLL')?.trim() || undefined,
+    toolIsolationDotnetExecutable: env.get('CTI_TOOL_ISOLATION_DOTNET')?.trim() || undefined,
+    toolRuntimeManifestPath: env.get('CTI_TOOL_RUNTIME_MANIFEST')?.trim() || undefined };
+}
+
+/** Only private panel diagnostics; no registry or legacy/fallback API defaults. */
+export function loadIsolationCheckConfig(configPath = CONFIG_PATH): Config {
+  const env = readConfigEnvFile(configPath);
+  const kind = env.get('CTI_LOCAL_AI_KIND')?.trim().toLowerCase();
+  return {
+    runtime: env.get('CTI_RUNTIME') === 'codex' ? 'codex' : 'claude', enabledChannels: [], defaultMode: 'ask', defaultWorkDir: '',
+    codexModelSource: env.get('CTI_CODEX_MODEL_SOURCE')?.trim().toLowerCase() === 'local_api' ? 'local_api' : undefined,
+    codexRoutingMode: ['manual', ''].includes(env.get('CTI_CODEX_ROUTING_MODE')?.trim().toLowerCase() ?? '') ? 'manual' : 'auto_failover',
+    localAiKind: kind === 'custom' || kind === 'openai-compatible' || kind === 'vllm' ? kind : undefined,
+    localAiBaseUrl: env.get('CTI_LOCAL_AI_BASE_URL')?.trim(), localAiModel: env.get('CTI_LOCAL_AI_MODEL')?.trim(),
+    localAiApiKey: env.get('CTI_LOCAL_AI_API_KEY') || undefined, localAiStream: env.get('CTI_LOCAL_AI_STREAM')?.trim().toLowerCase() === 'true',
+    localAiTimeoutMs: Number(env.get('CTI_LOCAL_AI_TIMEOUT_MS')) || undefined,
+    ...readToolIsolationConfig(env),
+  };
+}
+
+export function loadConfig(options: string | { configPath?: string; requireExisting?: boolean } = {}): Config {
+  const configPath = typeof options === 'string' ? options : options.configPath || CONFIG_PATH;
+  const env = readConfigEnvFile(configPath, typeof options !== 'string' && options.requireExisting);
+  const managedBotId = validateManagedBot(env, configPath);
+  const pinnedHarness = validatePinnedHarness(env, managedBotId);
 
   const rawRuntime = env.get("CTI_RUNTIME") || "claude";
-  const runtime = (["claude", "codex", "auto"].includes(rawRuntime) ? rawRuntime : "claude") as Config["runtime"];
+  const runtime = RUNTIME_BACKENDS.find((value) => value === rawRuntime) ?? "claude";
   const defaultWorkDir = env.get("CTI_DEFAULT_WORKDIR") || process.cwd();
   const codexAdditionalDirectories = splitPathList(env.get("CTI_CODEX_ADDITIONAL_DIRECTORIES"));
   const rawMemoryRepoDir = env.get("CTI_MEMORY_REPO_DIR") || undefined;
@@ -437,6 +578,9 @@ export function loadConfig(): Config {
   const uploadCacheDir = resolveSafeUploadCacheDir(rawUploadCacheDir, defaultWorkDir);
   const projectRegistryPath = path.resolve(env.get("CTI_PROJECT_REGISTRY_PATH") || getDefaultProjectRegistryPath());
   const projectDeniedRoots = splitPathList(env.get("CTI_PROJECT_DENIED_ROOTS")) || [];
+  if (managedBotId && !projectDeniedRoots.some(root => path.relative(root, path.dirname(path.dirname(CTI_HOME))) === '')) {
+    projectDeniedRoots.push(path.dirname(path.dirname(CTI_HOME)));
+  }
   const projectDeniedRootMap = new Map<string, string>();
   for (const item of [
     CTI_HOME,
@@ -463,7 +607,7 @@ export function loadConfig(): Config {
     : "ollama") as NonNullable<Config["localAiKind"]>;
   const localAiBaseUrl = env.get("CTI_LOCAL_AI_BASE_URL")
     || env.get("CTI_OLLAMA_BASE_URL")
-    || "http://127.0.0.1:11434";
+    || getLocalCodexProviderAdapter(localAiKind).normalizeBaseUrl();
   const localAiModel = env.get("CTI_LOCAL_AI_MODEL")
     || env.get("CTI_OLLAMA_MODEL")
     || "qwen2.5-coder:7b";
@@ -495,6 +639,13 @@ export function loadConfig(): Config {
     : "codex_primary") as NonNullable<Config["memoryOptimizerModelSource"]>;
 
   return {
+    ...loadAgentFeatureConfig(env),
+    ...(managedBotId ? { managedBotId } : {}),
+    ...(pinnedHarness ? { pinnedHarness } : {}),
+    ...(pinnedHarness && defaultExecutorId === 'deepseek' ? {
+      deepseekModel: deepSeekModel(env.get('CTI_DEEPSEEK_MODEL')),
+      deepseekApiKeyDpapi: deepSeekCiphertext(env),
+    } : {}),
     runtime,
     enabledChannels: splitCsv(env.get("CTI_ENABLED_CHANNELS")) ?? [],
     defaultWorkDir,
@@ -548,7 +699,12 @@ export function loadConfig(): Config {
     localAiBaseUrl,
     localAiModel,
     localAiApiKey: env.get("CTI_LOCAL_AI_API_KEY") || undefined,
+    localAiImageInput: env.get("CTI_LOCAL_AI_IMAGE_INPUT")?.trim().toLowerCase() === "true",
+    localAiTextFileInput: env.get("CTI_LOCAL_AI_TEXT_FILE_INPUT")?.trim().toLowerCase() === "true",
+    localAiPdfInput: env.get("CTI_LOCAL_AI_PDF_INPUT")?.trim().toLowerCase() === "true",
+    localAiStream: env.get("CTI_LOCAL_AI_STREAM")?.trim().toLowerCase() === "true",
     localAiTimeoutMs: effectiveLocalAiTimeoutMs,
+    localAiToolStepLimit: resolveModelApiToolStepLimit(env.get("CTI_LOCAL_AI_TOOL_STEP_LIMIT")),
     codexModelSource,
     codexRoutingMode,
     codexApiFallbackChain: codexApiFallbackChain.length > 0 ? codexApiFallbackChain : ["local_api", "external_api"],
@@ -561,6 +717,13 @@ export function loadConfig(): Config {
     codexPassModel: env.has("CTI_CODEX_PASS_MODEL") ? env.get("CTI_CODEX_PASS_MODEL") === "true" : undefined,
     codexReasoningEffort,
     codexInheritGlobalMcp: env.has("CTI_CODEX_INHERIT_GLOBAL_MCP") ? env.get("CTI_CODEX_INHERIT_GLOBAL_MCP") === "true" : false,
+    codexSandboxMode: (() => {
+      const mode = env.get('CTI_CODEX_SANDBOX_MODE')?.trim() || 'workspace-write';
+      if (mode !== 'read-only' && mode !== 'workspace-write' && mode !== 'danger-full-access') throw new Error('invalid_codex_sandbox_mode');
+      return mode;
+    })(),
+    codexNetworkAccessEnabled: env.get('CTI_CODEX_NETWORK_ACCESS_ENABLED') === 'true',
+    ...readToolIsolationConfig(env),
     memoryOptimizerEnabled: env.has("CTI_MEMORY_OPTIMIZER_ENABLED") ? env.get("CTI_MEMORY_OPTIMIZER_ENABLED") === "true" : false,
     memoryOptimizerIntervalDays: Number.isFinite(memoryOptimizerIntervalDays) ? Math.max(1, Math.floor(memoryOptimizerIntervalDays)) : 7,
     memoryOptimizerModelSource,
@@ -583,7 +746,8 @@ export function loadConfig(): Config {
     localLlmRouterEnabled: env.has("CTI_LOCAL_LLM_ROUTER_ENABLED")
       ? env.get("CTI_LOCAL_LLM_ROUTER_ENABLED") === "true"
       : true,
-    localLlmRouterMode: ((env.get("CTI_LOCAL_LLM_ROUTER_MODE") || "hybrid").trim().toLowerCase() as Config["localLlmRouterMode"]) || "hybrid",
+    localLlmRouterMode: (env.get("CTI_LOCAL_LLM_ROUTER_MODE")?.trim().toLowerCase() as Config["localLlmRouterMode"])
+      || (env.has("CTI_LOCAL_LLM_FALLBACK_TO_CODEX") && env.get("CTI_LOCAL_LLM_FALLBACK_TO_CODEX") !== "true" ? "local_only" : "hybrid"),
     localLlmForceHub: env.has("CTI_LOCAL_LLM_FORCE_HUB")
       ? env.get("CTI_LOCAL_LLM_FORCE_HUB") === "true"
       : true,
@@ -694,8 +858,29 @@ function formatEnvLine(key: string, value: string | undefined): string {
   return `${key}=${value}\n`;
 }
 
-export function saveConfig(config: Config): void {
+export function saveConfig(config: Config, configPath = CONFIG_PATH): void {
   let out = "";
+  const previous = readConfigEnvFile(configPath, !!config.managedBotId);
+  out += formatEnvLine("CTI_BOT_NAME", previous.get("CTI_BOT_NAME"));
+  // Only the native panel provisions a key. A Runtime save must never move an
+  // encrypted record from a different config object or discard a dormant one.
+  out += formatEnvLine(DEEPSEEK_SECRET, deepSeekCiphertext(previous));
+  out += formatEnvLine("CTI_DEEPSEEK_MODEL", previous.get("CTI_DEEPSEEK_MODEL") ?? config.deepseekModel);
+  if (config.pinnedHarness || previous.get("CTI_BOT_PINNED_HARNESS") === 'true') {
+    out += formatEnvLine("CTI_BOT_PINNED_HARNESS", "true");
+  }
+  if (config.managedBotId) {
+    if (path.relative(configPath, CONFIG_PATH) !== '' || path.basename(CTI_HOME) !== config.managedBotId) {
+      throw new Error('managed_bot_identity_invalid');
+    }
+    out += formatEnvLine("CTI_MANAGED_BOT", "true");
+    out += formatEnvLine("CTI_BOT_ID", config.managedBotId);
+    if (validateManagedBot(previous, configPath) !== config.managedBotId) throw new Error('managed_bot_identity_invalid');
+    out += formatEnvLine("CTI_CONTROL_API_ENABLED", "false");
+    out += formatEnvLine("CTI_FORCE_RESTART_WITH_ACTIVE_WORKFLOWS", "false");
+    out += formatEnvLine("LARKSUITE_CLI_CONFIG_DIR", path.join(CTI_HOME, 'runtime', 'lark-cli'));
+  }
+  for (const [key, value] of agentFeatureConfigToEnvEntries(config)) out += formatEnvLine(key, value);
   out += formatEnvLine("CTI_RUNTIME", config.runtime);
   out += formatEnvLine(
     "CTI_ENABLED_CHANNELS",
@@ -747,8 +932,18 @@ export function saveConfig(config: Config): void {
   out += formatEnvLine("CTI_LOCAL_AI_BASE_URL", config.localAiBaseUrl);
   out += formatEnvLine("CTI_LOCAL_AI_MODEL", config.localAiModel);
   out += formatEnvLine("CTI_LOCAL_AI_API_KEY", config.localAiApiKey);
+  if (config.localAiImageInput !== undefined)
+    out += formatEnvLine("CTI_LOCAL_AI_IMAGE_INPUT", String(config.localAiImageInput));
+  if (config.localAiTextFileInput !== undefined)
+    out += formatEnvLine("CTI_LOCAL_AI_TEXT_FILE_INPUT", String(config.localAiTextFileInput));
+  if (config.localAiPdfInput !== undefined)
+    out += formatEnvLine("CTI_LOCAL_AI_PDF_INPUT", String(config.localAiPdfInput));
+  if (config.localAiStream !== undefined)
+    out += formatEnvLine("CTI_LOCAL_AI_STREAM", String(config.localAiStream));
   if (config.localAiTimeoutMs !== undefined)
     out += formatEnvLine("CTI_LOCAL_AI_TIMEOUT_MS", String(config.localAiTimeoutMs));
+  if (config.localAiToolStepLimit !== undefined)
+    out += formatEnvLine("CTI_LOCAL_AI_TOOL_STEP_LIMIT", String(resolveModelApiToolStepLimit(config.localAiToolStepLimit)));
   out += formatEnvLine("CTI_CODEX_MODEL_SOURCE", config.codexModelSource);
   out += formatEnvLine("CTI_CODEX_ROUTING_MODE", config.codexRoutingMode);
   out += formatEnvLine("CTI_CODEX_API_FALLBACK_CHAIN", config.codexApiFallbackChain?.join(","));
@@ -762,6 +957,12 @@ export function saveConfig(config: Config): void {
   out += formatEnvLine("CTI_CODEX_REASONING_EFFORT", config.codexReasoningEffort);
   if (config.codexInheritGlobalMcp !== undefined)
     out += formatEnvLine("CTI_CODEX_INHERIT_GLOBAL_MCP", String(config.codexInheritGlobalMcp));
+  out += formatEnvLine('CTI_CODEX_SANDBOX_MODE', config.codexSandboxMode || 'workspace-write');
+  out += formatEnvLine('CTI_CODEX_NETWORK_ACCESS_ENABLED', String(config.codexNetworkAccessEnabled === true));
+  out += formatEnvLine('CTI_TOOL_ISOLATION_MODE', config.toolIsolationMode || 'windows_appcontainer');
+  out += formatEnvLine('CTI_TOOL_ISOLATION_HOST_DLL', config.toolIsolationHostDll);
+  out += formatEnvLine('CTI_TOOL_ISOLATION_DOTNET', config.toolIsolationDotnetExecutable);
+  out += formatEnvLine('CTI_TOOL_RUNTIME_MANIFEST', config.toolRuntimeManifestPath);
   if (config.memoryOptimizerEnabled !== undefined)
     out += formatEnvLine("CTI_MEMORY_OPTIMIZER_ENABLED", String(config.memoryOptimizerEnabled));
   if (config.memoryOptimizerIntervalDays !== undefined)
@@ -916,10 +1117,11 @@ export function saveConfig(config: Config): void {
   if (config.mavisDefaultExecutor !== undefined)
     out += formatEnvLine("CTI_MAVIS_DEFAULT_EXECUTOR", String(config.mavisDefaultExecutor));
 
-  fs.mkdirSync(CTI_HOME, { recursive: true });
-  const tmpPath = CONFIG_PATH + ".tmp";
+  validatePinnedHarness(parseEnvFile(out), config.managedBotId);
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  const tmpPath = configPath + ".tmp";
   fs.writeFileSync(tmpPath, out, { mode: 0o600 });
-  fs.renameSync(tmpPath, CONFIG_PATH);
+  fs.renameSync(tmpPath, configPath);
 }
 
 export function maskSecret(value: string): string {
@@ -1109,21 +1311,17 @@ export function configToSettings(config: Config): Map<string, string> {
     m.set("bridge_todo_push_window_ms", String(Math.max(0, Math.floor(config.todoPushWindowMs))));
   }
   m.set("bridge_todo_push_channels", (config.todoPushChannels && config.todoPushChannels.length > 0 ? config.todoPushChannels : ["feishu"]).join(","));
-  if (config.unityMcpEndpoints) {
-    m.set("bridge_unity_mcp_endpoint_list", config.unityMcpEndpoints);
-  }
-  if (config.unityMcpStartCommand) {
-    m.set("bridge_unity_mcp_start_command", config.unityMcpStartCommand);
-  }
   if (config.localAiKind) {
     m.set("bridge_local_ai_kind", config.localAiKind);
   }
-  const localProviderCapabilities = getLocalCodexProviderCapabilities(config.localAiKind);
+  const localProviderCapabilities = getLocalCodexProviderCapabilities(config.localAiKind, config.localAiBaseUrl || config.ollamaBaseUrl || config.localLlmBaseUrl);
   m.set("bridge_local_provider_supports_codex_agent", String(localProviderCapabilities.supportsCodexAgent));
+  m.set("bridge_local_provider_supports_runtime_agent", String(localProviderCapabilities.supportsRuntimeAgent));
+  m.set("bridge_local_provider_inference_transport", localProviderCapabilities.inferenceTransport);
   m.set("bridge_local_provider_codex_local_provider", localProviderCapabilities.codexLocalProvider || "");
   m.set("bridge_local_provider_capability_message", localProviderCapabilities.supportsCodexAgent
     ? `${localProviderCapabilities.displayName} 支持 Codex CLI OSS agent。`
-    : (localProviderCapabilities.unsupportedReason || `${localProviderCapabilities.displayName} 当前不能作为 Codex agent 执行器。`));
+    : `${localProviderCapabilities.displayName} 使用 ${localProviderCapabilities.inferenceTransport === 'responses' ? 'Responses' : 'Chat Completions'} API 和 Runtime 工具循环；原生 Codex OSS CLI 不支持该来源。${config.localAiImageInput ? '已允许向配置的端点发送图片，模型需支持图片输入。' : ''}${config.localAiTextFileInput ? '已允许向配置的端点发送本轮已接收的受支持 UTF-8 文本附件。' : ''}${config.localAiPdfInput ? '已配置 PDF；仅手动指定兼容 API 的回合允许发送。' : ''}${!config.localAiImageInput && !config.localAiTextFileInput && !config.localAiPdfInput ? '默认仅发送聊天文本。' : ''}`);
   if (config.localAiBaseUrl) {
     m.set("bridge_local_ai_base_url", config.localAiBaseUrl);
   }
@@ -1166,6 +1364,8 @@ export function configToSettings(config: Config): Map<string, string> {
     m.set("bridge_codex_reasoning_effort", config.codexReasoningEffort);
   }
   m.set("bridge_codex_inherit_global_mcp", String(config.codexInheritGlobalMcp === true));
+  m.set('bridge_codex_sandbox_mode', config.codexSandboxMode || 'workspace-write');
+  m.set('bridge_codex_network_access_enabled', String(config.codexNetworkAccessEnabled === true));
   m.set("bridge_memory_optimizer_enabled", String(config.memoryOptimizerEnabled === true));
   m.set("bridge_memory_optimizer_interval_days", String(config.memoryOptimizerIntervalDays ?? 7));
   m.set("bridge_memory_optimizer_model_source", config.memoryOptimizerModelSource || "codex_primary");

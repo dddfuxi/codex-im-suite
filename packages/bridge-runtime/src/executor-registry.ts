@@ -7,6 +7,9 @@ import { normalizeExecutorId, type Config } from './config.js';
 import { readLocalModelCapabilityProfile } from './local-model-capability.js';
 import { resolveClaudeCliPath, preflightCheck } from './llm-provider.js';
 import { readLocalLlmStatus } from './local-llm-status.js';
+import { publicModelApiOrigin } from './model-api-endpoints.js';
+import { isMcodePath } from './mcode-executor.js';
+import { deepSeekManifest } from './deepseek.js';
 import type {
   ExecutorCapability,
   ExecutorManifest,
@@ -57,9 +60,10 @@ export function buildToolSandboxPolicy(config: Config): ToolSandboxPolicy {
 }
 
 export function buildExecutorManifests(config: Config): ExecutorManifest[] {
+  if (config.pinnedHarness && config.defaultExecutorId === 'deepseek') return [deepSeekManifest(config)];
   const localStatus = readLocalLlmStatus(config);
   const localModel = config.localAiModel || config.ollamaModel || config.localLlmModel || localStatus.model || 'qwen2.5-coder:7b';
-  const localBaseUrl = config.localAiBaseUrl || config.ollamaBaseUrl || config.localLlmBaseUrl || localStatus.baseUrl || 'http://127.0.0.1:11434';
+  const localOrigin = publicModelApiOrigin(config.localAiBaseUrl || config.ollamaBaseUrl || config.localLlmBaseUrl || localStatus.baseUrl);
   const localCapabilities = readLocalModelCapabilityProfile(config);
   const codexModelSource = config.codexModelSource || ((config.codexBaseUrl || config.codexModel || config.codexApiKey) ? 'external_api' : 'official');
   const codexRoutingMode = config.codexRoutingMode || 'manual';
@@ -85,7 +89,7 @@ export function buildExecutorManifests(config: Config): ExecutorManifest[] {
       configSchema: {
         modelSource: codexModelSource,
         model: codexModelSource === 'local_api' ? localModel : config.codexModel,
-        baseUrl: codexModelSource === 'local_api' ? localBaseUrl : config.codexBaseUrl,
+        baseUrl: codexModelSource === 'local_api' ? localOrigin : publicModelApiOrigin(config.codexBaseUrl),
         routingMode: codexRoutingMode,
         fallbackChain: config.codexApiFallbackChain || ['local_api', 'external_api'],
         localToolCallingState: localCapabilities.toolCallingState,
@@ -114,11 +118,11 @@ export function buildExecutorManifests(config: Config): ExecutorManifest[] {
       enabled: isCodexOssOllamaEnabled(config),
       priority: 45,
       description: '实验性 Codex OSS Ollama 只读入口；主要模型切换应通过 Codex CLI 模型来源 local_api 完成。',
-      healthCheck: { kind: 'http', target: localBaseUrl },
+      healthCheck: localOrigin ? { kind: 'http', target: localOrigin } : { kind: 'runtime_status', target: 'codex-oss-ollama' },
       configSchema: {
         provider: 'ollama',
         model: localModel,
-        baseUrl: localBaseUrl,
+        baseUrl: localOrigin,
         command: 'codex exec --oss --local-provider ollama',
         readOnlyOnly: true,
       },
@@ -129,17 +133,17 @@ export function buildExecutorManifests(config: Config): ExecutorManifest[] {
     // manifest is the registry's discoverability source.
     {
       id: 'mavis-agent',
-      displayName: `Mavis Agent (${config.mavisAgentName || 'mavis'})`,
+      displayName: isMcodePath(config.mavisCliPath) ? 'MiniMax Code (轻量问答)' : `Mavis Agent (${config.mavisAgentName || 'mavis'})`,
       kind: 'agent',
-      capabilities: config.mavisReadOnly
+      capabilities: isMcodePath(config.mavisCliPath) ? ['chat'] : config.mavisReadOnly
         ? ['chat', 'repo_query', 'file_read', 'image_input']
         : ['chat', 'code', 'repo_query', 'file_read', 'file_write', 'mcp_ops', 'image_input', 'artifact_delivery'],
-      riskLevel: config.mavisReadOnly ? 'read_only' : 'workspace_write',
+      riskLevel: isMcodePath(config.mavisCliPath) || config.mavisReadOnly ? 'read_only' : 'workspace_write',
       enabled: isMavisEnabled(config),
       priority: config.mavisEnabled ? 50 : 0,
-      description: 'Mavis / MiniMax Code 独立 executor；通过 mavis CLI 派发任务、轮询结果。',
-      healthCheck: { kind: 'command', target: `${config.mavisCliPath || 'mavis'} status` },
-      configSchema: {
+      description: isMcodePath(config.mavisCliPath) ? 'MCode 无工具单轮纯文字问答。' : 'Mavis / MiniMax Code 独立 executor；通过 mavis CLI 派发任务、轮询结果。',
+      healthCheck: isMcodePath(config.mavisCliPath) ? { kind: 'none' } : { kind: 'command', target: `${config.mavisCliPath || 'mavis'} status` },
+      configSchema: isMcodePath(config.mavisCliPath) ? { protocol: 'mcode-exec/v1', readOnly: true, optIn: true } : {
         protocol: 'mavis-cli/v1',
         agent: config.mavisAgentName || 'mavis',
         port: config.mavisPort,
@@ -183,6 +187,7 @@ export function resolveRequestedExecutorId(
   prompt: string,
   sessionDefaultId?: string,
 ): string | undefined {
+  if (config.pinnedHarness) return getConfiguredDefaultExecutorId(config);
   const hintedExecutorId = inferRequestedExecutorId(prompt);
   return hintedExecutorId
     ?? getConfiguredDefaultExecutorId(config)
@@ -256,7 +261,8 @@ export function selectExecutor(
 ): ExecutorSelection {
   const manifests = buildExecutorManifests(config).filter((manifest) => manifest.enabled);
   const required = inferCapabilities(request.params, request.taskKind);
-  const explicitId = request.requestedExecutorId || inferRequestedExecutorId(request.prompt) || sessionDefaultId;
+  const explicitId = config.pinnedHarness ? getConfiguredDefaultExecutorId(config)
+    : request.requestedExecutorId || inferRequestedExecutorId(request.prompt) || sessionDefaultId;
   const preferredId = request.preferredExecutorId;
   const explicit = explicitId ? manifests.find((manifest) => manifest.id === explicitId) : undefined;
   if (explicit) {
@@ -343,6 +349,7 @@ export function applyMavisDefaultExecutor(
   config: Config,
   sessionId: string,
   sessionDefaults: Record<string, string>,
+  options: { persist?: boolean } = {},
 ): { sessionDefaultId: string | undefined; wrote: boolean } {
   const existing = sessionDefaults[sessionId];
   if (
@@ -351,6 +358,7 @@ export function applyMavisDefaultExecutor(
     && !!config.mavisCliPath
     && !existing
   ) {
+    if (options.persist === false) return { sessionDefaultId: 'mavis-agent', wrote: false };
     try {
       writeSessionExecutorDefault(sessionId, 'mavis-agent', config);
       return { sessionDefaultId: 'mavis-agent', wrote: true };

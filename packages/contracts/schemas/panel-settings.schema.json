@@ -33,11 +33,15 @@
     },
     "PanelSettingsStateContract": {
       "type": "object",
-      "required": ["defaultWorkDir", "allowedRoots", "memoryRepo", "additionalDirs", "replyStyleHint", "defaultExecutorId", "localAiKind", "localAiBaseUrl", "ollamaModelsDir", "localAiModel", "localAiApiKeyAction", "localAiApiKeyValue", "localAiApiKeyMasked", "localAiApiKeySet", "localAiTimeoutMs", "codexModelSource", "codexRoutingMode", "codexApiFallbackChain", "codexBaseUrl", "codexModel", "codexPassModel", "codexReasoningEffort", "memoryOptimizerEnabled", "memoryOptimizerIntervalDays", "memoryOptimizerModelSource", "codexApiKeyAction", "codexApiKeyValue", "codexApiKeyMasked", "codexApiKeySet", "safetyPolicyProfile"],
+      "required": ["defaultWorkDir", "allowedRoots", "memoryRepo", "additionalDirs", "replyStyleHint", "defaultExecutorId", "runtimeBackend", "localAiKind", "localAiBaseUrl", "ollamaModelsDir", "localAiModel", "localAiApiKeyAction", "localAiApiKeyValue", "localAiApiKeyMasked", "localAiApiKeySet", "localAiTimeoutMs", "bridgeProcessingTimeoutMs", "localAiToolStepLimit", "localAiImageInput", "localAiTextFileInput", "localAiPdfInput", "localAiStream", "codexModelSource", "codexRoutingMode", "codexApiFallbackChain", "codexBaseUrl", "codexModel", "codexPassModel", "codexReasoningEffort", "memoryOptimizerEnabled", "memoryOptimizerIntervalDays", "memoryOptimizerModelSource", "codexApiKeyAction", "codexApiKeyValue", "codexApiKeyMasked", "codexApiKeySet", "safetyPolicyProfile"],
       "properties": {
         "defaultWorkDir": { "type": "string" }, "allowedRoots": { "type": "string" }, "memoryRepo": { "type": "string" }, "additionalDirs": { "type": "string" }, "replyStyleHint": { "type": "string" }, "defaultExecutorId": { "type": "string" },
+        "runtimeBackend": { "type": "string", "enum": ["claude", "codex", "auto"] },
         "localAiKind": { "type": "string" }, "localAiBaseUrl": { "type": "string" }, "ollamaModelsDir": { "type": "string" }, "localAiModel": { "type": "string" },
         "localAiApiKeyAction": { "enum": ["keep", "set", "clear"] }, "localAiApiKeyValue": { "type": "string" }, "localAiApiKeyMasked": { "type": "string" }, "localAiApiKeySet": { "type": "boolean" }, "localAiTimeoutMs": { "type": "string" },
+        "localAiToolStepLimit": { "type": "integer", "minimum": 4, "maximum": 12, "default": 4 },
+        "bridgeProcessingTimeoutMs": { "type": ["integer", "null"], "minimum": 1, "maximum": 1800000 },
+        "localAiImageInput": { "type": "boolean" }, "localAiTextFileInput": { "type": "boolean" }, "localAiPdfInput": { "type": "boolean" }, "localAiStream": { "type": "boolean" },
         "codexModelSource": { "type": "string" }, "codexRoutingMode": { "type": "string" }, "codexApiFallbackChain": { "type": "string" }, "codexBaseUrl": { "type": "string" }, "codexModel": { "type": "string" }, "codexPassModel": { "type": "boolean" }, "codexReasoningEffort": { "type": "string" },
         "memoryOptimizerEnabled": { "type": "boolean" }, "memoryOptimizerIntervalDays": { "type": "string" }, "memoryOptimizerModelSource": { "type": "string" },
         "codexApiKeyAction": { "enum": ["keep", "set", "clear"] }, "codexApiKeyValue": { "type": "string" }, "codexApiKeyMasked": { "type": "string" }, "codexApiKeySet": { "type": "boolean" }, "safetyPolicyProfile": { "type": "string" }

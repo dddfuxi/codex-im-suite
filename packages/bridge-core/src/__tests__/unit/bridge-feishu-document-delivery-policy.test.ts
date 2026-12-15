@@ -110,4 +110,19 @@ describe('Feishu document delivery policy', () => {
     assert.match(text, /\[本地路径\]/u);
     assert.doesNotMatch(text, /secret-value|C:\\Users\\admin/u);
   });
+
+  it('recovers only exact platform document receipts with honest local-index status', async () => {
+    const { buildFeishuDocumentRecoveryMessage, isFeishuCreatedDocumentReceipt } = await loadPolicy();
+    const receipt = { title: '已创建结果', url: 'https://example.feishu.cn/docx/created' };
+    const text = buildFeishuDocumentRecoveryMessage(receipt);
+    assert.match(text, /docx\/created/u);
+    assert.match(text, /未重复创建.*索引状态尚未重新核验/u);
+    for (const url of ['https://feishu.cn.evil.example/docx/a', 'https://a.feishu.cn.evil/docx/a',
+      'https://token@a.feishu.cn/docx/a', 'http://a.feishu.cn/docx/a', 'https://a.feishu.cn/docx/a?token=secret',
+      'https://a.feishu.cn/docx/a#fragment', 'https://a.feishu.cn/settings', 'https://a.feishu.cn/docx/a extra']) {
+      assert.equal(isFeishuCreatedDocumentReceipt({ ...receipt, url }), false, url);
+      assert.throws(() => buildFeishuDocumentRecoveryMessage({ ...receipt, url }), /receipt_invalid/u);
+    }
+    assert.equal(isFeishuCreatedDocumentReceipt({ ...receipt, title: 'title\nforged status' }), false);
+  });
 });

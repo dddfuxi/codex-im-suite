@@ -37,6 +37,20 @@ function makePlan(primary: string, temporary: string[] = []) {
 }
 
 describe('provider workspace resolution', () => {
+  it('bounds native sandbox options by the narrowest current mount', async () => {
+    const module = await loadProviderWorkspaceModule();
+    assert.ok(module);
+    const plan = makePlan(process.cwd());
+    for (const configured of ['read-only', 'workspace-write', 'danger-full-access'] as const) {
+      assert.equal(module.resolveWorkspaceSandboxMode({ workspacePlan: plan }, configured), 'read-only');
+    }
+    const writable = { ...plan, primaryWorkspace: { ...plan.primaryWorkspace, accessMode: 'read_write' as const } };
+    assert.equal(module.resolveWorkspaceSandboxMode({ workspacePlan: writable }, 'danger-full-access'), 'workspace-write');
+    assert.equal(module.resolveWorkspaceSandboxMode({ workspacePlan: writable }, 'read-only'), 'read-only');
+    assert.equal(module.resolveWorkspaceSandboxMode({}, 'danger-full-access'), 'danger-full-access');
+    const mixed = { ...writable, temporaryMounts: [plan.primaryWorkspace] };
+    assert.equal(module.resolveWorkspaceSandboxMode({ workspacePlan: mixed }, 'workspace-write'), 'read-only');
+  });
   it('uses workspacePlan instead of legacy workingDirectory and additionalDirectories', async () => {
     const module = await loadProviderWorkspaceModule();
     assert.ok(module, 'provider workspace module should exist');

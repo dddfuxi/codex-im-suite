@@ -93,6 +93,14 @@ describe('project registry contract', () => {
       schema: 'codex-im-suite/project-registry/v1',
       projects: [{ ...base, id: 'memory', workspaceRoot: 'E:\\cli-md\\project' }],
     }, { deniedRoots: ['E:\\cli-md'] }), /project_root_denied/u);
+    for (const [workspaceRoot, deniedRoot] of [['e:\\workspace\\project', 'E:\\'], ['/workspace/project', '/']]) {
+      assert.throws(() => module.parseProjectRegistryDocument({
+        schema: 'codex-im-suite/project-registry/v1',
+        projects: [{ ...base, id: 'root-child', workspaceRoot }],
+      }, { deniedRoots: [deniedRoot] }), /project_root_denied/u);
+    }
+    assert.equal(module.isSameOrChildProjectPath('D:\\workspace', 'E:\\'), false);
+    assert.equal(module.isSameOrChildProjectPath('E:\\workspace-old', 'E:\\workspace'), false);
   });
 
   it('imports legacy allowed roots as stable generic project records', async () => {

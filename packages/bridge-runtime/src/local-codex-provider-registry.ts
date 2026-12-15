@@ -1,4 +1,6 @@
 import type { Config } from './config.js';
+import { resolveModelApiEndpoint, resolveModelApiInferenceTarget } from './model-api-endpoints.js';
+import { LocalModelRequestError, ModelApiHttpError, requestModelApiJson } from './model-api-transport.js';
 
 export type LocalCodexProviderId = 'ollama' | 'lmstudio' | 'openai-compatible' | 'vllm' | 'custom';
 
@@ -23,11 +25,14 @@ export interface LocalCodexProviderUsage {
 export interface LocalCodexProviderAdapter {
   id: LocalCodexProviderId;
   displayName: string;
+  /** Native Codex OSS CLI support, independent of Runtime JSON tool support. */
   supportsCodexAgent: boolean;
+  /** Default transport; an explicit Responses resource selects that HTTP protocol instead. */
+  inferenceTransport: 'codex_cli' | 'chat_completions';
   codexLocalProvider?: 'ollama' | 'lmstudio';
   unsupportedReason?: string;
   normalizeBaseUrl(baseUrl?: string): string;
-  healthCheck(config: Pick<Config, 'localAiBaseUrl' | 'localAiModel' | 'localAiApiKey' | 'localAiTimeoutMs'>): Promise<{ ok: boolean; message: string }>;
+  healthCheck(config: Pick<Config, 'localAiBaseUrl' | 'localAiModel' | 'localAiApiKey' | 'localAiTimeoutMs'>, options?: { signal?: AbortSignal }): Promise<{ ok: boolean; message: string }>;
   buildCommand(input: LocalCodexProviderCommandInput): LocalCodexProviderCommand;
   extractUsage(event: unknown): LocalCodexProviderUsage | undefined;
 }
@@ -78,25 +83,28 @@ async function checkOpenAiCompatibleChatEndpoint(
   model: string | undefined,
   apiKey: string | undefined,
   timeoutMs: number | undefined,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; message: string }> {
   const normalized = trimSlash(baseUrl);
   if (!normalized) return { ok: false, message: '本地 API 地址为空。' };
-  const endpoint = /\/v1$/i.test(normalized) ? `${normalized}/models` : `${normalized}/v1/models`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(3000, timeoutMs || 10000));
   try {
+    const endpoint = resolveModelApiEndpoint(normalized, 'models');
     const headers: Record<string, string> = {};
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    const response = await fetch(endpoint, { headers, signal: controller.signal });
-    if (!response.ok) return { ok: false, message: `本地 API 探测失败：HTTP ${response.status} ${response.statusText}` };
+    const json = await requestModelApiJson(endpoint, { headers, signal, timeoutMs: Math.max(1000, timeoutMs || 10000) });
+    const rows = json && typeof json === 'object' && !Array.isArray(json) ? (json as { data?: unknown }).data : undefined;
+    if (!Array.isArray(rows)) return { ok: false, message: '本地 API 模型目录格式无效。' };
+    if (model && !rows.some((row: unknown) => typeof row === 'string' ? row === model
+      : !!row && typeof row === 'object' && (row as { id?: unknown }).id === model)) {
+      return { ok: false, message: '本地 API 在线，但模型目录中没有当前配置的模型。' };
+    }
     return { ok: true, message: `本地 API 可访问${model ? `，模型配置为 ${model}` : ''}。` };
   } catch (error) {
-    const message = error instanceof Error && error.name === 'AbortError'
+    if (error instanceof LocalModelRequestError && error.code === 'cancelled') throw error;
+    const message = error instanceof LocalModelRequestError && error.code === 'timeout'
       ? `本地 API 探测超时：${timeoutMs || 10000}ms`
-      : `本地 API 探测失败：${error instanceof Error ? error.message : String(error)}`;
+      : error instanceof ModelApiHttpError ? `本地 API 探测失败：HTTP ${error.status}` : '本地 API 探测失败，请检查地址、凭据和响应格式。';
     return { ok: false, message };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -105,16 +113,18 @@ function createCliAdapter(id: 'ollama' | 'lmstudio', displayName: string, defaul
     id,
     displayName,
     supportsCodexAgent: true,
+    inferenceTransport: 'codex_cli',
     codexLocalProvider: id,
     normalizeBaseUrl(baseUrl?: string): string {
       return trimSlash(baseUrl || defaultBaseUrl);
     },
-    healthCheck(config) {
+    healthCheck(config, options) {
       return checkOpenAiCompatibleChatEndpoint(
-        this.normalizeBaseUrl(config.localAiBaseUrl),
+        config.localAiBaseUrl?.trim() || this.normalizeBaseUrl(),
         config.localAiModel,
         config.localAiApiKey,
         config.localAiTimeoutMs,
+        options?.signal,
       );
     },
     buildCommand(input) {
@@ -136,23 +146,24 @@ function createCliAdapter(id: 'ollama' | 'lmstudio', displayName: string, defaul
   };
 }
 
-function createUnsupportedAdapter(id: LocalCodexProviderId, displayName: string, defaultBaseUrl: string): LocalCodexProviderAdapter {
+function createCompatibleAdapter(id: LocalCodexProviderId, displayName: string, defaultBaseUrl: string): LocalCodexProviderAdapter {
   return {
     id,
     displayName,
     supportsCodexAgent: false,
-    unsupportedReason: `${displayName} 目前只能作为 Chat Completions / OpenAI-compatible API 使用，Codex CLI OSS agent 尚未支持该 local-provider。`,
+    inferenceTransport: 'chat_completions',
+    unsupportedReason: `${displayName} 使用兼容 HTTP API；Codex CLI OSS agent 不支持该 local-provider。`,
     normalizeBaseUrl(baseUrl?: string): string {
-      const trimmed = trimSlash(baseUrl || defaultBaseUrl);
-      if (!trimmed) return defaultBaseUrl;
-      return /\/v1$/i.test(trimmed) ? trimmed : `${trimmed}/v1`;
+      // All HTTP resource resolution belongs to model-api-endpoints.ts.
+      return trimSlash(baseUrl || defaultBaseUrl);
     },
-    healthCheck(config) {
+    healthCheck(config, options) {
       return checkOpenAiCompatibleChatEndpoint(
-        this.normalizeBaseUrl(config.localAiBaseUrl),
+        config.localAiBaseUrl?.trim() || this.normalizeBaseUrl(),
         config.localAiModel,
         config.localAiApiKey,
         config.localAiTimeoutMs,
+        options?.signal,
       );
     },
     buildCommand() {
@@ -165,9 +176,9 @@ function createUnsupportedAdapter(id: LocalCodexProviderId, displayName: string,
 const ADAPTERS: Record<LocalCodexProviderId, LocalCodexProviderAdapter> = {
   ollama: createCliAdapter('ollama', 'Ollama', 'http://127.0.0.1:11434'),
   lmstudio: createCliAdapter('lmstudio', 'LM Studio', 'http://127.0.0.1:1234'),
-  'openai-compatible': createUnsupportedAdapter('openai-compatible', 'OpenAI-compatible', 'http://127.0.0.1:8000/v1'),
-  vllm: createUnsupportedAdapter('vllm', 'vLLM', 'http://127.0.0.1:8000/v1'),
-  custom: createUnsupportedAdapter('custom', '自定义本地 API', 'http://127.0.0.1:8000/v1'),
+  'openai-compatible': createCompatibleAdapter('openai-compatible', 'OpenAI-compatible', 'http://127.0.0.1:8000/v1'),
+  vllm: createCompatibleAdapter('vllm', 'vLLM', 'http://127.0.0.1:8000/v1'),
+  custom: createCompatibleAdapter('custom', '自定义本地 API', 'http://127.0.0.1:8000/v1'),
 };
 
 export function getLocalCodexProviderAdapter(kind: string | undefined): LocalCodexProviderAdapter {
@@ -175,18 +186,26 @@ export function getLocalCodexProviderAdapter(kind: string | undefined): LocalCod
   return ADAPTERS[normalized] || ADAPTERS.ollama;
 }
 
-export function getLocalCodexProviderCapabilities(kind: string | undefined): {
+export function getLocalCodexProviderCapabilities(kind: string | undefined, baseUrl?: string): {
   provider: LocalCodexProviderId;
   displayName: string;
   supportsCodexAgent: boolean;
+  supportsRuntimeAgent: boolean;
+  inferenceTransport: LocalCodexProviderAdapter['inferenceTransport'] | 'responses';
   codexLocalProvider?: 'ollama' | 'lmstudio';
   unsupportedReason?: string;
 } {
   const adapter = getLocalCodexProviderAdapter(kind);
+  let inferenceTransport: ReturnType<typeof getLocalCodexProviderCapabilities>['inferenceTransport'] = adapter.inferenceTransport;
+  if (inferenceTransport === 'chat_completions' && baseUrl) {
+    try { inferenceTransport = resolveModelApiInferenceTarget(baseUrl).protocol; } catch { /* invalid draft is checked at request boundary */ }
+  }
   return {
     provider: adapter.id,
     displayName: adapter.displayName,
     supportsCodexAgent: adapter.supportsCodexAgent,
+    supportsRuntimeAgent: true,
+    inferenceTransport,
     codexLocalProvider: adapter.codexLocalProvider,
     unsupportedReason: adapter.unsupportedReason,
   };

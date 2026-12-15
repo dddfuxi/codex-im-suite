@@ -237,10 +237,13 @@ export function containsUnverifiedReminderCompletion(text: string): boolean {
   const completionClaim = /(已|已经|成功|实际|真的).{0,16}(创建|设好|设置|登记|安排).{0,32}(系统计划任务|计划任务|提醒|消息提醒|定时提醒)/i;
   const schedulerArtifact = /(CodexFeishuReminder_|Register-ScheduledTask|schtasks\s+\/Create)/i;
   if (schedulerArtifact.test(normalized)) return true;
-  if (!completionClaim.test(normalized)) return false;
   // 只拦截“已经创建”的伪完成；能力边界说明或明确否定不能被误判。
   const negatedClaim = /(?:不能|不可|不要|无法|没有|没能|未能|还没有|不能假装|不能硬说).{0,32}(?:已|已经|成功|实际|真的).{0,16}(?:创建|设好|设置|登记|安排)/iu;
-  return !negatedClaim.test(normalized);
+  return text.split(/[\r\n。！？!?；;]/u).some((clause) => {
+    const visible = clause.replace(/\s+/gu, ' ').trim();
+    if (/(?:[:：]\s*(?:无|暂无|未创建|没有|空)[。！!]?\s*)$/u.test(visible)) return false;
+    return completionClaim.test(visible) && !negatedClaim.test(visible);
+  });
 }
 
 export function hasRecurringReminderHint(text: string): boolean {

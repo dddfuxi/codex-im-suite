@@ -84,7 +84,9 @@ export function extractFeishuCliUserAuthorizationChallenge(
   if (input.toolResultIsError) return null;
   const command = readCommand(input.toolInput);
   if (!command) return null;
-  if (!/\blark-cli(?:\.cmd|\.exe)?\s+auth\s+login\b/i.test(command)) return null;
+  const login = command.trim().replace(/^\$env:LARKSUITE_CLI_NO_UPDATE_NOTIFIER=["']1["'];[ \t]*/iu, '');
+  // A successful compound shell command is not proof that login was the only dispatched step.
+  if (!/^lark-cli(?:\.cmd|\.exe)?[ \t]+auth[ \t]+login(?:[ \t]+(?:--no-wait|--json|--scope(?:=|[ \t]+)(?:"[\w.,: -]+"|'[\w.,: -]+'|[\w.,:-]+))){3}$/iu.test(login)) return null;
   if (!/(?:^|\s)--no-wait(?:\s|$)/i.test(command)) return null;
   if (!/(?:^|\s)--json(?:\s|$)/i.test(command)) return null;
 

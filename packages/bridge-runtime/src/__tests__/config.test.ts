@@ -366,6 +366,22 @@ describe('configToSettings', () => {
 
 describe('loadConfig/saveConfig round-trip', () => {
   let tmpDir: string;
+  it('preserves a primary bot name and its explicit harness without pinning existing primary installations', async () => {
+    const { loadConfig, saveConfig } = await import('../config.js');
+    const { resolveRequestedExecutorId } = await import('../executor-registry.js');
+    const file = path.join(tmpDir, 'config.env');
+    const base = 'CTI_RUNTIME=codex\nCTI_DEFAULT_EXECUTOR_ID=codex\nCTI_BOT_NAME=开发助手\n';
+    fs.writeFileSync(file, base);
+    assert.equal(resolveRequestedExecutorId(loadConfig(file), '@minimax check'), 'mavis-agent');
+    fs.writeFileSync(file, base + 'CTI_BOT_PINNED_HARNESS=true\n');
+    const pinned = loadConfig(file);
+    assert.equal(resolveRequestedExecutorId(pinned, '@minimax check'), 'codex');
+    saveConfig(pinned, file);
+    assert.match(fs.readFileSync(file, 'utf8'), /CTI_BOT_NAME=开发助手/);
+    assert.equal(loadConfig(file).pinnedHarness, true);
+    assert.throws(() => saveConfig({ ...pinned, runtime: 'claude' }, file), /managed_bot_backend_invalid/);
+    assert.equal(loadConfig(file).runtime, 'codex');
+  });
   let origHome: string;
 
   beforeEach(() => {
@@ -402,6 +418,7 @@ describe('loadConfig/saveConfig round-trip', () => {
       fs.writeFileSync(path.join(configDir, 'config.env'), [
         'CTI_RUNTIME=codex',
         'CTI_CODEX_REASONING_EFFORT=xhigh',
+        `${process.platform === 'win32' ? 'cti_home' : 'CTI_HOME'}="${configDir}${path.sep}."`,
       ].join('\n'), 'utf-8');
       process.env.CTI_HOME = configDir;
       process.env.CTI_CODEX_REASONING_EFFORT = 'low';
@@ -412,6 +429,18 @@ describe('loadConfig/saveConfig round-trip', () => {
 
       assert.equal(config.codexReasoningEffort, 'xhigh');
       assert.equal(process.env.CTI_CODEX_REASONING_EFFORT, 'xhigh');
+      assert.equal(process.env.CTI_HOME, configDir);
+
+      for (const invalidHome of ['', '.', path.join(configDir, 'other')]) {
+        fs.writeFileSync(path.join(configDir, 'config.env'), [
+          'CTI_CODEX_REASONING_EFFORT=low',
+          `${process.platform === 'win32' ? 'cti_home' : 'CTI_HOME'}="${invalidHome}"`,
+          `CTI_HOME="${configDir}"`,
+        ].join('\n'), 'utf-8');
+        assert.throws(() => module.hydrateProcessEnvironmentFromConfigFile(), /^Error: runtime_home_conflict$/);
+        assert.equal(process.env.CTI_HOME, configDir);
+        assert.equal(process.env.CTI_CODEX_REASONING_EFFORT, 'xhigh');
+      }
     } finally {
       if (previousCtiHome === undefined) delete process.env.CTI_HOME;
       else process.env.CTI_HOME = previousCtiHome;

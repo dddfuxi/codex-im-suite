@@ -28,6 +28,15 @@ export type ScheduledTaskSchedule =
 
 export type ScheduledTaskAction =
   | {
+      /** Existing v1 Feishu tasks only. Not a model-creatable action. */
+      kind: 'check_in';
+      text: string;
+      buttonText: string;
+      successText: string;
+      windowMs: number;
+      audience: 'owner' | 'chat_members';
+    }
+  | {
       kind: 'notify';
       text: string;
     }
@@ -139,11 +148,21 @@ export type ScheduledTaskDeliveryStatus =
 
 export type ScheduledTaskRunTrigger = 'scheduled' | 'manual' | 'catch_up' | 'retry';
 
+/** No diagnostic output, command lines or identifiers are needed for alert suppression. */
+export type InspectionCheckpoint = {
+  taskVersion: number;
+  abnormal: string[];
+  notified: string[];
+  alert: string[];
+};
+
 export type ScheduledTaskRun = {
   schema: typeof SCHEDULED_TASK_RUN_SCHEMA;
   taskId: string;
   runId: string;
   slotKey: string;
+  /** Bound at admission; a different action's receipt cannot become a check-in. */
+  checkInVersion?: number;
   scheduledFor: string;
   trigger: ScheduledTaskRunTrigger;
   attempt: number;
@@ -156,6 +175,7 @@ export type ScheduledTaskRun = {
   errorKind?: string;
   error?: string;
   summary?: string;
+  inspection?: InspectionCheckpoint;
   sessionId?: string;
   provider?: string;
   model?: string;
@@ -178,6 +198,7 @@ export type ScheduledTaskState = {
   consecutiveErrors: number;
   consecutiveSkipped: number;
   lastError?: string;
+  inspection?: InspectionCheckpoint;
 };
 
 export type VersionedScheduledTaskState = ScheduledTaskState & {

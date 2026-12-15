@@ -1,13 +1,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { StreamChatParams } from 'claude-to-im/host';
 
 import type {
+  DocumentGoalOutcome,
   WorkflowExecutionSummaryContract,
+  WorkflowDeliveryStateContract,
   WorkflowPanelRunContract,
   WorkflowPanelStateContract,
   WorkflowRecoveryInputContract,
   WorkflowRecoveryStateContract,
+  WorkflowRetryIntent,
   WorkflowRetryStateContract,
   WorkflowRuntimeEventContract,
   WorkflowStage,
@@ -15,6 +19,8 @@ import type {
 } from '@codex-im-suite/contracts';
 
 import { CTI_HOME } from './config.js';
+import { admitWorkflowReplay, admitWorkflowRetry, hasWorkflowExecutionStarted, matchesQueuedWorkflowRetry, matchesWorkflowRetryIntent, workflowDeliveryExpectation } from './workflow-retry-admission.js';
+import { diagnoseWorkflowFailures } from './workflow-failure-diagnostics.js';
 
 export type WorkflowEvent = WorkflowRuntimeEventContract;
 export type WorkflowExecutionSummary = WorkflowExecutionSummaryContract;
@@ -63,7 +69,7 @@ function isAutoRetryStillFresh(run: WorkflowRun): boolean {
   if (retry?.status !== 'auto_pending') return true;
   const requestedAt = retry.requestedAt || run.updatedAt || run.endedAt || run.startedAt;
   const requestedAtMs = Date.parse(requestedAt || '');
-  if (!Number.isFinite(requestedAtMs)) return true;
+  if (!Number.isFinite(requestedAtMs) || requestedAtMs > Date.now() + 1_000) return false;
   return (Date.now() - requestedAtMs) <= getAutoRetryMaxAgeMs();
 }
 
@@ -189,6 +195,10 @@ function normalizeExecutionSummary(data?: Record<string, unknown>): WorkflowExec
     ? data.execution as Record<string, unknown>
     : data;
   const execution: WorkflowExecutionSummary = {
+    replaySafety: ['safe_no_tools', 'safe_read_only', 'unsafe_side_effects', 'unsafe_unknown'].includes(String(source.replaySafety))
+      ? source.replaySafety as WorkflowExecutionSummary['replaySafety'] : undefined,
+    retryDisposition: ['not_needed', 'retry_in_turn', 'artifact_recovery', 'manual_retry_required', 'exhausted', 'not_retryable'].includes(String(source.retryDisposition))
+      ? source.retryDisposition as WorkflowExecutionSummary['retryDisposition'] : undefined,
     executorId: readStringField(source.executorId),
     executorName: readStringField(source.executorName),
     executorKind: readStringField(source.executorKind),
@@ -234,7 +244,8 @@ function normalizeExecutionSummary(data?: Record<string, unknown>): WorkflowExec
     progressCardFallbackReason: readStringField(source.progressCardFallbackReason),
     promptProfile: readStringField(source.promptProfile),
   };
-  return Object.values(execution).some((value) => value !== undefined) ? execution : undefined;
+  const defined = Object.fromEntries(Object.entries(execution).filter(([, value]) => value !== undefined));
+  return Object.keys(defined).length > 0 ? defined : undefined;
 }
 
 function normalizeTokenUsage(data?: Record<string, unknown>): WorkflowTokenUsage | undefined {
@@ -282,20 +293,33 @@ export function getWorkflowStatusPath(): string {
   return getStatusPathInternal();
 }
 
+function validDeliverySummary(value: WorkflowDeliveryStateContract): boolean {
+  return !!value && /^[a-f0-9]{64}$/u.test(value.resultHash) && Number.isSafeInteger(value.attempts)
+    && (value.kind === undefined || value.kind === 'partial_artifacts')
+    && value.attempts >= 0 && Number.isSafeInteger(value.sentParts) && value.sentParts >= 0
+    && Number.isSafeInteger(value.totalParts) && value.totalParts >= value.sentParts
+    && (value.status !== 'succeeded' || (value.totalParts > 0 && value.sentParts === value.totalParts))
+    && ['pending', 'sending', 'succeeded', 'failed', 'unknown'].includes(value.status);
+}
+
 export function readWorkflowStatus(): WorkflowStatusFile {
   const statusPath = getStatusPathInternal();
   try {
-    if (!fs.existsSync(statusPath)) {
-      return { protocol: 'workflow-runtime/v1', updatedAt: nowIso(), runs: [] };
-    }
     const parsed = JSON.parse(fs.readFileSync(statusPath, 'utf-8')) as Partial<WorkflowStatusFile>;
+    if (parsed.protocol !== 'workflow-runtime/v1' || !Array.isArray(parsed.runs)
+      || parsed.runs.some((run) => !run || typeof run.id !== 'string' || !Array.isArray(run.events)
+        || (run.delivery !== undefined && !validDeliverySummary(run.delivery)))) {
+      throw new Error('invalid_workflow_state');
+    }
     return {
       protocol: 'workflow-runtime/v1',
       updatedAt: parsed.updatedAt || nowIso(),
       runs: Array.isArray(parsed.runs) ? parsed.runs : [],
     };
-  } catch {
-    return { protocol: 'workflow-runtime/v1', updatedAt: nowIso(), runs: [] };
+  } catch (error) {
+    // Missing is empty; unreadable/corrupt is never a new writable empty ledger.
+    if (getFsErrorCode(error) === 'ENOENT') return { protocol: 'workflow-runtime/v1', updatedAt: nowIso(), runs: [] };
+    throw new Error('workflow_state_unreadable', { cause: error });
   }
 }
 
@@ -307,11 +331,7 @@ function writeWorkflowStatus(next: WorkflowStatusFile): WorkflowStatusFile {
   retryLockedFileOperation(() => fs.writeFileSync(tmp, serialized, 'utf-8'));
   try {
     retryLockedFileOperation(() => fs.renameSync(tmp, statusPath));
-  } catch (error) {
-    if (!isRetryableWindowsFileLock(error)) {
-      throw error;
-    }
-    retryLockedFileOperation(() => fs.writeFileSync(statusPath, serialized, 'utf-8'));
+  } finally {
     try {
       retryLockedFileOperation(() => fs.unlinkSync(tmp));
     } catch {
@@ -333,11 +353,44 @@ function event(runId: string, stage: WorkflowStage, type: string, message: strin
   };
 }
 
+/** Cloud reads run before provider dispatch. Record the incomplete attempt without making a replayable turn. */
+export function recordDocumentGoal(input: Parameters<NonNullable<import('claude-to-im/host').FeishuCloudDocumentHost['recordGoal']>>[0]): void {
+  const ref = crypto.createHash('sha256').update(JSON.stringify([input.sessionId, input.chatId, input.messageId])).digest('hex');
+  const current = readWorkflowStatus();
+  const previous = current.runs.find(run => run.events.some(e => e.type === 'workflow.goal.document' && e.data?.ref === ref));
+  const read = input.steps.filter(step => step.status === 'read').length;
+  const data: DocumentGoalOutcome = {
+    outcome: input.notice === 'not_applicable' ? 'inputs_reverified' : input.waiting ? 'waiting_authorization' : read ? 'partial' : 'blocked',
+    read, total: input.steps.length, resumed: input.resumed, notice: input.notice,
+    blockers: [...new Set(input.steps.flatMap(step => step.status === 'blocked' ? [step.reason] : []))],
+  };
+  const labels = { inputs_reverified: '授权后已重新核对输入，后续执行另记', waiting_authorization: '等待本人授权，可用 /authstatus 查询',
+    partial: '部分完成，尚有资源不可读', blocked: '读取受阻' };
+  const message = [labels[data.outcome], '已读 ' + data.read + '/' + data.total, ...data.blockers,
+    data.notice === 'unconfirmed' ? '提示送达未确认' : data.notice === 'delivered' ? '已送达提示' : ''].filter(Boolean).join(' · ');
+  if (previous) {
+    appendWorkflowEvent(previous.id, previous.stage, 'workflow.goal.document', message, { ref, ...data });
+    return;
+  }
+  if (data.outcome === 'inputs_reverified') return;
+  const id = crypto.randomUUID(), at = new Date().toISOString();
+  const run: WorkflowRun = {
+    id, sessionId: input.sessionId, channelType: 'feishu', chatId: input.chatId,
+    stage: 'failed', status: 'failed', promptPreview: '飞书云文档读取', error: message,
+    startedAt: at, updatedAt: at, endedAt: at,
+    recovery: { kind: 'not_recoverable', reason: 'authorization_only', markedAt: at },
+    events: [event(id, 'failed', 'workflow.goal.document', message, { ref, ...data })],
+  };
+  writeWorkflowStatus({ ...current, updatedAt: at, runs: [...current.runs, run].slice(-MAX_RUNS) });
+}
+
 export function startWorkflowRun(data: {
   sessionId: string;
   prompt: string;
   channelType?: string;
   chatId?: string;
+  cloudDelivery?: Pick<StreamChatParams, 'workingDirectory' | 'sourceUserId' | 'sourceMessageId' | 'turnId' | 'executionRequirement'>;
+  adviceDelivery?: Pick<StreamChatParams, 'workingDirectory' | 'sourceUserId' | 'sourceMessageId' | 'turnId' | 'executionRequirement'>;
 }): WorkflowRun {
   const timestamp = nowIso();
   const run: WorkflowRun = {
@@ -345,13 +398,30 @@ export function startWorkflowRun(data: {
     sessionId: data.sessionId,
     channelType: data.channelType,
     chatId: data.chatId,
-    promptPreview: preview(data.prompt),
+    promptPreview: data.cloudDelivery ? '飞书云文档任务' : preview(data.prompt),
     stage: 'received',
     status: 'running',
     startedAt: timestamp,
     updatedAt: timestamp,
     events: [],
   };
+  // Preserve only the binding required to deliver a prepared result. Cloud
+  // evidence expires with the turn and must never become a replay capability.
+  const delivery = data.cloudDelivery ?? data.adviceDelivery;
+  if (delivery) {
+    run.recovery = {
+      kind: 'not_recoverable', markedAt: timestamp,
+      reason: data.cloudDelivery ? '云文档需重新核验权限，请从原会话重新发起。' : '纯文字咨询不能作为工具任务重跑，请从原会话重新提问。',
+      input: {
+        prompt: '', inputComplete: false, workingDirectory: delivery.workingDirectory,
+        channelType: data.channelType, chatId: data.chatId, userId: delivery.sourceUserId,
+        messageId: delivery.sourceMessageId, turnId: delivery.turnId,
+        executionRequirement: delivery.executionRequirement && {
+          kind: delivery.executionRequirement.kind, reason: '仅用于补交时复验工作区', requiredToolFamilies: [],
+        },
+      },
+    };
+  }
   run.events.push(event(run.id, 'received', 'workflow.received', '请求进入 workflow'));
   const current = readWorkflowStatus();
   writeWorkflowStatus({
@@ -359,6 +429,25 @@ export function startWorkflowRun(data: {
     updatedAt: timestamp,
     runs: [...current.runs, run].slice(-MAX_RUNS),
   });
+  return run;
+}
+
+/** Both outer observation and a standalone Hub use the same private-input boundary. */
+export function startProviderWorkflowRun(params: StreamChatParams, binding?: { channelType: string; chatId: string }): WorkflowRun {
+  const run = startWorkflowRun({
+    sessionId: params.sessionId, channelType: binding?.channelType, chatId: binding?.chatId,
+    prompt: params.cloudDocumentEvidence ? '' : params.prompt,
+    cloudDelivery: params.cloudDocumentEvidence ? params : undefined,
+    adviceDelivery: params.standaloneAdvice || params.groupTextOnly ? params : undefined,
+  });
+  if (!params.cloudDocumentEvidence && !params.standaloneAdvice && !params.groupTextOnly) {
+    recordWorkflowRecoveryInfo(run.id, {
+      prompt: params.prompt, turnId: params.turnId, executionRequirement: params.executionRequirement,
+      workingDirectory: params.workingDirectory, model: params.model, systemPrompt: params.systemPrompt,
+      permissionMode: params.permissionMode, channelType: binding?.channelType, chatId: binding?.chatId,
+      userId: params.sourceUserId, userDisplayName: params.sourceUserDisplayName, messageId: params.sourceMessageId,
+    });
+  }
   return run;
 }
 
@@ -380,6 +469,9 @@ export function recordWorkflowRecoveryInfo(
       reason: '运行时已持久化最小重试输入',
       input: {
         prompt: truncateRecoveryText(input.prompt) || '',
+        inputComplete: input.inputComplete !== false
+          && input.prompt.length <= MAX_RECOVERY_PROMPT_CHARS
+          && (input.systemPrompt?.length || 0) <= MAX_RECOVERY_PROMPT_CHARS,
         workingDirectory: input.workingDirectory,
         model: input.model,
         systemPrompt: truncateRecoveryText(input.systemPrompt),
@@ -389,6 +481,8 @@ export function recordWorkflowRecoveryInfo(
         userId: input.userId,
         userDisplayName: input.userDisplayName,
         messageId: input.messageId,
+        turnId: input.turnId,
+        executionRequirement: input.executionRequirement,
       },
       markedAt: timestamp,
     },
@@ -410,36 +504,57 @@ export function markInterruptedWorkflowRuns(runtimeRunId: string): WorkflowRun[]
   let changed = false;
   const marked: WorkflowRun[] = [];
   const runs = current.runs.map((run) => {
-    if (run.status !== 'running') return run;
+    if (run.status !== 'running' && run.status !== 'retrying') return run;
     changed = true;
     const input = run.recovery?.input;
     const retryAttempts = run.retry?.attempts || 0;
     const maxAttempts = run.retry?.maxAttempts ?? DEFAULT_MAX_AUTO_ATTEMPTS;
-    const recoverable = !!input?.prompt && retryAttempts < maxAttempts;
+    const partialDelivery = run.delivery?.kind === 'partial_artifacts';
+    const executionStarted = hasWorkflowExecutionStarted(run);
+    // A crash after dispatch leaves an observation gap even when the last
+    // checkpoint was read-only. Never infer no effects from missing events.
+    const replayableBeforeDispatch = !executionStarted && admitWorkflowReplay(run).allowed;
+    const recoverable = replayableBeforeDispatch && retryAttempts < maxAttempts;
+    const unconfirmedExecution = executionStarted && run.delivery === undefined;
+    const execution = unconfirmedExecution && run.execution?.replaySafety !== 'unsafe_side_effects'
+      ? { ...run.execution, replaySafety: 'unsafe_unknown' as const }
+      : replayableBeforeDispatch
+        ? { ...run.execution, replaySafety: 'safe_no_tools' as const }
+        : run.execution;
     const next: WorkflowRun = {
       ...run,
       stage: 'failed',
       status: recoverable ? 'retry_pending' : 'failed',
-      error: recoverable
+      execution,
+      error: partialDelivery && run.error ? run.error : recoverable
         ? 'bridge 重启时发现上一轮仍在处理中，已排队自动重试。'
-        : 'bridge 重启时发现上一轮仍在处理中，但缺少可重试输入。',
+        : 'bridge 重启中断了任务，未自动重放；请检查执行记录和恢复条件。',
       updatedAt: timestamp,
       endedAt: timestamp,
       recovery: {
         kind: recoverable ? 'recoverable' : 'not_recoverable',
-        reason: recoverable ? 'bridge 重启后可用持久化输入重试' : '缺少 prompt 等最小恢复信息',
+        reason: recoverable ? '执行尚未开始，可用完整持久化输入重试' : '执行可能已发生或恢复输入不完整，禁止自动重放',
         input,
         runtimeRunId,
         markedAt: timestamp,
       },
-      retry: recoverable
+      retry: partialDelivery || run.retry?.mode === 'delivery' || run.retry?.deliveryExpectation !== undefined
+        ? {
+            ...makeRetryState(run.delivery?.status === 'succeeded' ? 'succeeded' : 'unavailable', retryAttempts, maxAttempts,
+              undefined, run.delivery?.status === 'succeeded' ? undefined : '投递中断，需刷新后显式重试'),
+            mode: 'delivery',
+            deliveryExpectation: run.retry?.deliveryExpectation,
+          }
+        : recoverable
         ? makeRetryState('auto_pending', retryAttempts, maxAttempts, 'auto', 'bridge 重启自动重试')
-        : makeRetryState('unavailable', retryAttempts, maxAttempts, undefined, '缺少可重试输入'),
+        : makeRetryState('unavailable', retryAttempts, maxAttempts, undefined,
+            unconfirmedExecution ? '重启中断执行，结果待核对' : '不满足自动恢复条件'),
       events: [
         ...run.events,
         event(run.id, 'failed', recoverable ? 'workflow.interrupted.recoverable' : 'workflow.interrupted.not_recoverable', recoverable ? 'bridge 重启，自动重试已排队' : 'bridge 重启，但该 run 不可恢复', {
           runtimeRunId,
           retryable: recoverable,
+          executionStarted,
         }),
       ].slice(-MAX_EVENTS_PER_RUN),
     };
@@ -462,6 +577,7 @@ export function appendWorkflowEvent(
   const current = readWorkflowStatus();
   const index = current.runs.findIndex((run) => run.id === runId);
   if (index < 0) return null;
+  if (current.runs[index].status === 'cancelled') return current.runs[index];
   const nextEvent = event(runId, stage, type, message, data);
   const run = mergeWorkflowTelemetry({
     ...current.runs[index],
@@ -499,6 +615,11 @@ export function completeWorkflowRun(runId: string, message = 'workflow completed
   const current = readWorkflowStatus();
   const index = current.runs.findIndex((run) => run.id === runId);
   if (index < 0) return null;
+  if (current.runs[index].status === 'cancelled') return current.runs[index];
+  if (current.runs[index].delivery?.kind === 'partial_artifacts') throw new Error('workflow_partial_artifacts_do_not_complete_execution');
+  if (current.runs[index].delivery && current.runs[index].delivery?.status !== 'succeeded') {
+    throw new Error('workflow_delivery_not_confirmed');
+  }
   const timestamp = nowIso();
   const run = {
     ...current.runs[index],
@@ -514,17 +635,47 @@ export function completeWorkflowRun(runId: string, message = 'workflow completed
   return run;
 }
 
+export function cancelWorkflowRun(runId: string, message = 'workflow cancelled'): WorkflowRun | null {
+  const current = readWorkflowStatus();
+  const index = current.runs.findIndex((run) => run.id === runId);
+  if (index < 0) return null;
+  const existing = current.runs[index];
+  if (existing.status === 'cancelled' || existing.status === 'succeeded' || existing.status === 'failed') return existing;
+  const timestamp = nowIso();
+  const run: WorkflowRun = {
+    ...existing,
+    status: 'cancelled',
+    updatedAt: timestamp,
+    endedAt: timestamp,
+    retry: existing.retry ? { ...existing.retry, status: 'unavailable' } : undefined,
+    events: [...existing.events, event(runId, existing.stage, 'workflow.cancelled', message)].slice(-MAX_EVENTS_PER_RUN),
+  };
+  const runs = [...current.runs];
+  runs[index] = run;
+  writeWorkflowStatus({ ...current, runs });
+  return run;
+}
+
 export function failWorkflowRun(runId: string, error: unknown): WorkflowRun | null {
   const current = readWorkflowStatus();
   const index = current.runs.findIndex((run) => run.id === runId);
   if (index < 0) return null;
+  if (current.runs[index].status === 'cancelled') return current.runs[index];
   const timestamp = nowIso();
   const message = error instanceof Error ? error.message : String(error);
   const existingRetry = current.runs[index].retry;
+  const execution = current.runs[index].execution;
+  const diagnostics = diagnoseWorkflowFailures({ providerError: error, toolErrors: execution?.failedToolErrors });
   const run = {
     ...current.runs[index],
     stage: 'failed' as WorkflowStage,
     status: 'failed' as const,
+    execution: {
+      ...execution,
+      failureDiagnostics: diagnostics.length ? diagnostics : undefined,
+      replaySafety: execution?.replaySafety
+        || (hasWorkflowExecutionStarted(current.runs[index]) ? 'unsafe_unknown' as const : 'safe_no_tools' as const),
+    },
     error: message,
     updatedAt: timestamp,
     endedAt: timestamp,
@@ -544,16 +695,26 @@ export function failWorkflowRun(runId: string, error: unknown): WorkflowRun | nu
   return run;
 }
 
-export function requestWorkflowRetry(runId: string, requestedBy: 'auto' | 'manual' = 'manual'): WorkflowRun | null {
+export function requestWorkflowRetry(runId: string, requestedBy: 'auto' | 'manual' | 'feishu_card' = 'manual', intent?: WorkflowRetryIntent): WorkflowRun | null {
   const current = readWorkflowStatus();
   const index = current.runs.findIndex((run) => run.id === runId);
   if (index < 0) return null;
   const existing = current.runs[index];
+  if (requestedBy === 'feishu_card' && (!existing.delivery || !intent || intent.action === 'retry_execution')) return null;
+  if (intent && !matchesWorkflowRetryIntent(existing, intent)) return null;
+  if (existing.status !== 'failed') return existing;
+  if (existing.delivery?.kind === 'partial_artifacts' && existing.delivery.status === 'succeeded') return existing;
   const input = existing.recovery?.input;
   const attempts = existing.retry?.attempts || 0;
-  const maxAttempts = Math.max(1, existing.retry?.maxAttempts ?? DEFAULT_MAX_AUTO_ATTEMPTS);
+  const maxAttempts = Math.max(0, existing.retry?.maxAttempts ?? DEFAULT_MAX_AUTO_ATTEMPTS);
   const timestamp = nowIso();
-  const retryable = !!input?.prompt;
+  const admission = admitWorkflowRetry(existing);
+  const deliveryOnly = existing.delivery !== undefined;
+  // Keep the no-reexecution barrier if the stored delivery result goes missing.
+  if (!deliveryOnly && (existing.retry?.mode === 'delivery' || existing.retry?.deliveryExpectation !== undefined)) return existing;
+  const retryable = (!!input?.prompt || deliveryOnly) && admission.allowed
+    && (!deliveryOnly || requestedBy === 'manual' || requestedBy === 'feishu_card')
+    && (requestedBy === 'manual' || requestedBy === 'feishu_card' || attempts < maxAttempts);
   const status: WorkflowRun['status'] = retryable ? 'retry_pending' : 'failed';
   const retryStatus: WorkflowRetryState['status'] = retryable
     ? requestedBy === 'auto' ? 'auto_pending' : 'manual_pending'
@@ -564,12 +725,14 @@ export function requestWorkflowRetry(runId: string, requestedBy: 'auto' | 'manua
     stage: retryable ? existing.stage : 'failed',
     updatedAt: timestamp,
     retry: {
+      mode: deliveryOnly ? 'delivery' : 'execution',
+      deliveryExpectation: deliveryOnly ? workflowDeliveryExpectation(existing) : undefined,
       status: retryStatus,
       attempts,
-      maxAttempts,
+      maxAttempts: !deliveryOnly && requestedBy === 'manual' ? Math.max(maxAttempts, attempts + 1) : maxAttempts,
       requestedBy,
       requestedAt: timestamp,
-      lastError: retryable ? existing.retry?.lastError : '缺少可重试输入',
+      lastError: retryable ? existing.retry?.lastError : admission.allowed ? 'retry_budget_exhausted' : admission.reason,
     },
     events: [
       ...existing.events,
@@ -586,12 +749,33 @@ export function requestWorkflowRetry(runId: string, requestedBy: 'auto' | 'manua
 
 export function claimNextWorkflowRetry(workerId: string): WorkflowRun | null {
   const current = readWorkflowStatus();
+  let changed = false;
+  current.runs = current.runs.map((run) => {
+    if (run.status !== 'retry_pending') return run;
+    const admission = admitWorkflowRetry(run);
+    const budgetExhausted = !run.delivery && (run.retry?.attempts || 0) >= (run.retry?.maxAttempts ?? DEFAULT_MAX_AUTO_ATTEMPTS);
+    const reason = !admission.allowed ? admission.reason
+      : budgetExhausted ? 'retry_budget_exhausted'
+        : !isAutoRetryStillFresh(run) ? 'retry_expired'
+          : !['auto_pending', 'manual_pending'].includes(run.retry?.status || '')
+            || !matchesQueuedWorkflowRetry(run)
+            || (run.delivery && run.retry?.status !== 'manual_pending') ? 'invalid_retry_state' : '';
+    if (!reason) return run;
+    changed = true;
+    const timestamp = nowIso();
+    return {
+      ...run, status: 'failed' as const, updatedAt: timestamp, endedAt: timestamp,
+      retry: { ...(run.retry || makeRetryState('unavailable', 0, 0)), status: 'unavailable' as const, lastError: reason },
+      events: [...run.events, event(run.id, 'failed', 'workflow.retry.unavailable', '重试准入失败，已从队列移除', { reason })].slice(-MAX_EVENTS_PER_RUN),
+    };
+  });
   const candidates = current.runs
     .map((run, index) => ({ run, index }))
     .filter(({ run }) =>
       run.status === 'retry_pending'
+      && admitWorkflowRetry(run).allowed
       && (run.retry?.status === 'auto_pending' || run.retry?.status === 'manual_pending')
-      && !!run.recovery?.input?.prompt
+      && (!!run.recovery?.input?.prompt || !!run.delivery)
       && isAutoRetryStillFresh(run)
     )
     .sort((left, right) => {
@@ -601,13 +785,17 @@ export function claimNextWorkflowRetry(workerId: string): WorkflowRun | null {
       return Date.parse(left.run.retry?.requestedAt || left.run.updatedAt) - Date.parse(right.run.retry?.requestedAt || right.run.updatedAt);
     });
   const index = candidates[0]?.index ?? -1;
-  if (index < 0) return null;
+  if (index < 0) {
+    if (changed) writeWorkflowStatus(current);
+    return null;
+  }
   const timestamp = nowIso();
   const existing = current.runs[index];
-  const attempts = (existing.retry?.attempts || 0) + 1;
+  const attempts = (existing.retry?.attempts || 0) + (existing.delivery ? 0 : 1);
   const run: WorkflowRun = {
     ...existing,
     status: 'retrying',
+    execution: existing.delivery ? existing.execution : { ...existing.execution, replaySafety: 'unsafe_unknown' },
     updatedAt: timestamp,
     retry: {
       ...(existing.retry || makeRetryState('retrying', 0, DEFAULT_MAX_AUTO_ATTEMPTS)),
@@ -628,21 +816,46 @@ export function claimNextWorkflowRetry(workerId: string): WorkflowRun | null {
   return run;
 }
 
+/** An execution retry writes only into a new attempt directory, never the old turn. */
+export function bindWorkflowRetryArtifactTurn(runId: string, workerId: string, turnId: string): void {
+  const current = readWorkflowStatus();
+  const index = current.runs.findIndex(run => run.id === runId);
+  const existing = current.runs[index];
+  const input = existing?.recovery?.input;
+  if (!input || existing.status !== 'retrying' || existing.retry?.status !== 'retrying' || existing.retry.claimedBy !== workerId
+    || existing.delivery || input.executionRequirement?.kind !== 'artifact_required' || input.turnId === turnId) {
+    throw new Error('workflow_retry_artifact_turn_unavailable');
+  }
+  current.runs[index] = {
+    ...existing, updatedAt: nowIso(), recovery: { ...existing.recovery!, input: { ...input, turnId } },
+    events: [...existing.events, event(runId, existing.stage, 'workflow.retry.artifact_attempt', '后台执行使用独立产物回合', {
+      previousTurnId: input.turnId, turnId,
+    })].slice(-MAX_EVENTS_PER_RUN),
+  };
+  writeWorkflowStatus(current);
+}
+
 export function completeWorkflowRetry(runId: string, message = 'workflow retry completed'): WorkflowRun | null {
   const current = readWorkflowStatus();
   const index = current.runs.findIndex((run) => run.id === runId);
   if (index < 0) return null;
+  if (current.runs[index].status === 'cancelled') return current.runs[index];
+  if (current.runs[index].delivery && current.runs[index].delivery?.status !== 'succeeded') {
+    throw new Error('workflow_delivery_not_confirmed');
+  }
   const timestamp = nowIso();
   const existing = current.runs[index];
+  const partialDelivery = existing.delivery?.kind === 'partial_artifacts';
   const run: WorkflowRun = {
     ...existing,
-    status: 'succeeded',
-    stage: 'delivered',
+    status: partialDelivery ? 'failed' : 'succeeded',
+    stage: partialDelivery ? 'failed' : 'delivered',
     updatedAt: timestamp,
     endedAt: timestamp,
     retry: existing.retry
       ? {
         ...existing.retry,
+        mode: existing.delivery ? 'delivery' : existing.retry.mode,
         status: 'succeeded',
         lastAttemptAt: timestamp,
         lastError: undefined,
@@ -650,7 +863,9 @@ export function completeWorkflowRetry(runId: string, message = 'workflow retry c
       : existing.retry,
     events: [
       ...existing.events,
-      event(runId, 'delivered', 'workflow.retry.completed', message),
+      partialDelivery
+        ? event(runId, 'failed', 'workflow.partial_artifacts.delivered', '已补交产物，原任务仍未完成')
+        : event(runId, 'delivered', 'workflow.retry.completed', message),
     ].slice(-MAX_EVENTS_PER_RUN),
   };
   const runs = [...current.runs];
@@ -663,39 +878,66 @@ export function failWorkflowRetry(runId: string, error: unknown): WorkflowRun | 
   const current = readWorkflowStatus();
   const index = current.runs.findIndex((run) => run.id === runId);
   if (index < 0) return null;
+  if (current.runs[index].status === 'cancelled') return current.runs[index];
   const timestamp = nowIso();
   const message = error instanceof Error ? error.message : String(error);
   const existing = current.runs[index];
   const attempts = existing.retry?.attempts || 0;
   const maxAttempts = existing.retry?.maxAttempts ?? DEFAULT_MAX_AUTO_ATTEMPTS;
+  const replay = admitWorkflowReplay(existing);
+  const blocked = !existing.delivery && !replay.allowed;
   const exhausted = attempts >= maxAttempts;
+  const terminal = !!existing.delivery || blocked || exhausted;
   const run: WorkflowRun = {
     ...existing,
-    status: exhausted ? 'failed' : 'retry_pending',
+    status: terminal ? 'failed' : 'retry_pending',
     stage: 'failed',
-    error: message,
+    error: existing.delivery?.kind === 'partial_artifacts' && existing.retry?.mode === 'delivery' ? existing.error : message,
     updatedAt: timestamp,
-    endedAt: exhausted ? timestamp : existing.endedAt,
+    endedAt: terminal ? timestamp : existing.endedAt,
     retry: {
       ...(existing.retry || makeRetryState('failed', attempts, maxAttempts)),
-      status: exhausted ? 'exhausted' : 'auto_pending',
+      status: existing.delivery ? 'failed' : blocked ? 'unavailable' : exhausted ? 'exhausted' : 'auto_pending',
+      mode: existing.delivery ? 'delivery' : existing.retry?.mode,
       attempts,
       maxAttempts,
-      requestedBy: exhausted ? existing.retry?.requestedBy : 'auto',
-      requestedAt: exhausted ? existing.retry?.requestedAt : timestamp,
+      requestedBy: terminal ? existing.retry?.requestedBy : 'auto',
+      requestedAt: terminal ? existing.retry?.requestedAt : timestamp,
       lastAttemptAt: timestamp,
       lastError: message,
     },
     events: [
       ...existing.events,
-      event(runId, 'failed', exhausted ? 'workflow.retry.exhausted' : 'workflow.retry.failed', exhausted ? 'workflow 重试次数已耗尽' : 'workflow 重试失败，等待下一次自动重试', {
+      event(runId, 'failed', existing.delivery ? 'workflow.delivery.failed' : blocked ? 'workflow.retry.blocked'
+        : exhausted ? 'workflow.retry.exhausted' : 'workflow.retry.failed', existing.delivery
+        ? '结果已保存，投递未确认；仅允许手动重试投递'
+        : blocked ? '当前任务无法安全重放；请检查执行记录、附件和恢复条件。'
+          : exhausted ? 'workflow 重试次数已耗尽' : 'workflow 重试失败，等待下一次自动重试', {
         attempts,
         maxAttempts,
+        ...(blocked ? { reason: replay.reason } : {}),
       }),
     ].slice(-MAX_EVENTS_PER_RUN),
   };
   const runs = [...current.runs];
   runs[index] = run;
+  writeWorkflowStatus({ ...current, runs });
+  return run;
+}
+
+/** Persist the no-reexecution barrier before attempting any outbox or platform write. */
+export function recordWorkflowDeliveryState(runId: string, delivery: WorkflowDeliveryStateContract): WorkflowRun | null {
+  if (!validDeliverySummary(delivery)) {
+    throw new Error('invalid_workflow_delivery_summary');
+  }
+  const current = readWorkflowStatus();
+  const index = current.runs.findIndex((run) => run.id === runId);
+  if (index < 0) throw new Error('workflow_delivery_run_missing');
+  const existing = current.runs[index];
+  if (existing.status === 'cancelled') throw new Error('workflow_delivery_run_cancelled');
+  if (existing.delivery && (existing.delivery.resultHash !== delivery.resultHash || existing.delivery.kind !== delivery.kind)) throw new Error('workflow_delivery_result_conflict');
+  const run: WorkflowRun = { ...existing, delivery, updatedAt: nowIso() };
+  const runs = [...current.runs]; runs[index] = run;
   writeWorkflowStatus({ ...current, runs });
   return run;
 }

@@ -5,6 +5,7 @@
  * as null at the persistence boundary; zero is reserved for a measured zero.
  */
 export const MODEL_USAGE_PROTOCOL = 'cti-model-usage/v1' as const;
+export const MODEL_USAGE_SNAPSHOT_PROTOCOL = 'cti-model-usage-snapshot/v1' as const;
 
 export type UsageProvider = string;
 export type UsageStatus = 'succeeded' | 'failed' | 'cancelled' | 'timeout' | 'fallback';
@@ -70,6 +71,11 @@ export interface ModelUsageSummaryContract {
   calculatedCostUsd: number;
   knownCostCalls: number;
   unknownCostCalls: number;
+  knownCostUsd?: number;
+  unknownInputTokenCalls?: number;
+  unknownOutputTokenCalls?: number;
+  unknownTotalTokenCalls?: number;
+  failureRate?: number | null;
   p50LatencyMs: number | null;
   p95LatencyMs: number | null;
   byProvider: Record<string, {
@@ -77,4 +83,24 @@ export interface ModelUsageSummaryContract {
     totalTokens: number;
     knownCostUsd: number;
   }>;
+  byModel?: ModelUsageSummaryContract['byProvider'];
+  byDate?: ModelUsageSummaryContract['byProvider'];
+}
+
+export interface ModelUsageSnapshotContract {
+  protocol: typeof MODEL_USAGE_SNAPSHOT_PROTOCOL;
+  generatedAt: string;
+  status?: 'unavailable';
+  error?: string;
+  records: ModelUsageRecordContract[];
+  summary: ModelUsageSummaryContract | null;
+  window: {
+    maxRetainedRecords: number;
+    retainedRecords: number;
+    displayLimit: number;
+    recordsTruncated: boolean;
+    oldestTimestamp: string | null;
+    newestTimestamp: string | null;
+    dateTimeZone: 'UTC';
+  };
 }

@@ -140,6 +140,76 @@ describe('mavis executor provider', () => {
   });
 
   describe('preDispatch — new path', () => {
+    const makeProvider = (client: FakeMavisClient) => new MavisExecutorProvider({
+      client, config: baseConfig, agentName: 'mavis', pollIntervalMs: 50,
+      hardTimeoutMs: 5_000, quietTimeoutMs: 1_000, maxDiffBytes: 1024,
+    });
+    const readEvents = async (stream: ReadableStream<string>) => {
+      const reader = stream.getReader();
+      const events: Array<{ type: string; data: string }> = [];
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) return events;
+        events.push(JSON.parse(chunk.value.slice(6)));
+      }
+    };
+
+    it('marks submission once before either CLI call, even when the receipt is lost', async () => {
+      const client = new FakeMavisClient();
+      const provider = makeProvider(client);
+      const order: string[] = [];
+      const create = client.createSession.bind(client);
+      client.createSession = async input => { order.push('create'); return create(input); };
+      const request = params({ sessionId: 'bridge-submit-fence' });
+      const binding = await provider.preDispatch(request, () => order.push('starting'));
+      assert.equal(binding.bridgeSessionId, request.sessionId);
+      assert.deepEqual(order, ['starting', 'create']);
+      client.communicationSend = async () => { order.push('send'); return { ok: false, error: 'private response' }; };
+      await assert.rejects(provider.preDispatch(request, () => order.push('resuming')),
+        (err: unknown) => err instanceof MavisSafetyError && err.code === 'send_failed' && !err.message.includes('private'));
+      assert.deepEqual(order, ['starting', 'create', 'resuming', 'send']);
+      client.createSession = async () => { order.push('lost'); throw new Error('private CLI output'); };
+      const events = await readEvents(provider.streamChat(params({ sessionId: 'bridge-lost-receipt' })));
+      assert.deepEqual(events.map(event => event.type), ['status', 'error']);
+      assert.equal(JSON.parse(events[0].data).replayBlocked, true);
+      assert.doesNotMatch(events[1].data, /private/u);
+      assert.equal(order.at(-1), 'lost');
+    });
+
+    it('does not submit on cancellation, a failed checkpoint, or cancellation during a resume probe', async () => {
+      const client = new FakeMavisClient();
+      const provider = makeProvider(client);
+      const abortController = new AbortController();
+      const request = params({ sessionId: 'bridge-submit-cancel', abortController });
+      const unexpected = () => assert.fail('unexpected submission');
+      await assert.rejects(provider.preDispatch(request, () => { throw new Error('checkpoint failed'); }), /checkpoint failed/);
+      assert.equal(client.createCalls, 0);
+      const binding = await provider.preDispatch(request);
+      client.messages = async () => { abortController.abort(); return { messages: [] }; };
+      await assert.rejects(provider.preDispatch(request, unexpected), { name: 'AbortError' });
+      await assert.rejects(provider.preDispatch(request, unexpected), { name: 'AbortError' });
+      assert.equal(client.createCalls, 1);
+      assert.equal(client.sendCalls.length, 0);
+      assert.equal(provider.readBinding(request.sessionId)?.mvsSessionId, binding.mvsSessionId);
+    });
+
+    it('polls the binding returned for each concurrent request, never the shared last binding', async () => {
+      const client = new FakeMavisClient();
+      const provider = makeProvider(client);
+      const observed: string[] = [];
+      provider.streamUntilFinish = async (request, binding) => {
+        observed.push(request.sessionId + ':' + binding.bridgeSessionId + ':' + binding.mvsSessionId);
+        return { terminal: 'finished' };
+      };
+      const results = await Promise.all(['turn-a', 'turn-b'].map(sessionId =>
+        readEvents(provider.streamChat(params({ sessionId })))));
+      assert.deepEqual(observed.sort(), ['turn-a:turn-a:mvs_new_1', 'turn-b:turn-b:mvs_new_2']);
+      for (const events of results) {
+        assert.deepEqual(events.map(event => event.type), ['status']);
+        assert.equal(JSON.parse(events[0].data).replayBlocked, true);
+      }
+    });
+
     it('creates a new session when no binding exists and stores the binding', async () => {
       const client = new FakeMavisClient();
       const provider = new MavisExecutorProvider({
@@ -565,12 +635,7 @@ describe('mavis executor provider', () => {
       assert.ok(provider.binding);
     });
 
-    // v3.5 P1 fix: createSession may return malformed JSON without a
-    // sessionId. The previous implementation wrote a binding with an
-    // empty `mvsSessionId`, which then made `client.info('')` look like
-    // a post-dispatch failure (non-recoverable) instead of a pre-dispatch
-    // failure (recoverable to Codex). Now we reject before writing the
-    // binding so the caller can fall back.
+    // An invalid receipt cannot create a binding or reopen dispatch.
     it('throws dispatch_failed when createSession returns empty sessionId', async () => {
       const client = new FakeMavisClient();
       client.nextSessionId = '';
@@ -585,11 +650,12 @@ describe('mavis executor provider', () => {
       });
       // Unique sessionId → forces the new-session path so we hit the
       // sessionId validation in preDispatchNew.
+      let submitting = 0;
       await assert.rejects(
-        () => provider.preDispatch(params({ sessionId: 'bridge-empty-id' })),
+        () => provider.preDispatch(params({ sessionId: 'bridge-empty-id' }), () => { submitting++; }),
         (err: unknown) => err instanceof MavisSafetyError && err.code === 'dispatch_failed',
       );
-      // binding must NOT be written — caller is still allowed to fall back.
+      assert.equal(submitting, 1);
       assert.equal(provider.binding, undefined);
     });
 

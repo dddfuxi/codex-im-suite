@@ -1,18 +1,147 @@
 param(
+    [switch]$SuiteUpdateOnly,
+    [ValidateSet('Status','Publish','Check','Apply','Idle','Rollback','Cancel','Preview','Stable','AutoOn','AutoOff','Verify','Open')][string]$SuiteUpdateAction,
+    [string]$SuiteUpdatePackage,
+    [string]$ExpectedSuiteManifestHash,
+    [switch]$SdkCardOnly,
+    [ValidateSet('Prepare','Check','Apply','Verify','Rollback')][string]$SdkCardAction,
+    [string]$SdkCardStage,
+    [string]$ExpectedSdkCardPlanHash,
+    [switch]$DesktopDispatchOnly,
+    [ValidateSet('Prepare','Check','Apply','Verify','Rollback')][string]$DesktopDispatchAction,
+    [string]$DesktopDispatchStage,
+    [string]$ExpectedDesktopDispatchPlanHash,
+    [switch]$ExecutionRecoveryOnly,
+    [ValidateSet('Prepare','Check','Apply','Verify','Rollback')][string]$ExecutionRecoveryAction,
+    [string]$ExecutionRecoveryStage,
+    [string]$ExpectedExecutionRecoveryPlanHash,
     [switch]$NoForceUpdate,
     [switch]$ControlPanelOnly,
+    [string]$PreparedControlPanel,
+    [string]$ExpectedControlPanelHash,
+    [string]$ExpectedPreviousControlPanelHash,
+    [string]$PreparedPanelCredentialStatus,
+    [string]$ExpectedPanelCredentialStatusHash,
+    [switch]$McpCredentialMaintenanceOnly,
+    [string]$PreparedMcpCredentialMaintenance,
+    [string]$ExpectedMcpCredentialMaintenancePlanHash,
+    [switch]$RollbackMcpCredentialMaintenance,
+    [switch]$ScheduledTaskControlOnly,
+    [string]$PreparedScheduledTaskControl,
+    [string]$ExpectedScheduledTaskControlPlanHash,
+    [switch]$RollbackScheduledTaskControl,
+    [switch]$ScheduledTaskReadPolicyOnly,
+    [string]$PreparedReadPolicy,
     [switch]$NativeImageArtifactsOnly,
     [string]$PreparedNativeImages,
     [switch]$FeishuPresentationOnly,
-    [string]$PreparedFeishuPresentation
+    [string]$PreparedFeishuPresentation,
+    [switch]$MemoryIntentRoutingOnly,
+    [string]$PreparedMemoryIntentRouting
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'shared.ps1')
 
 $suiteRoot = Get-SuiteRoot
+if (@($PSBoundParameters.Keys | Where-Object { $_ -in @('SuiteUpdateOnly','SuiteUpdateAction','SuiteUpdatePackage','ExpectedSuiteManifestHash') }).Count) {
+    $allowed = @('SuiteUpdateOnly','SuiteUpdateAction','SuiteUpdatePackage','ExpectedSuiteManifestHash')
+    if (!$SuiteUpdateOnly -or !$SuiteUpdateAction -or @($PSBoundParameters.Keys | Where-Object { $_ -notin $allowed }).Count -or
+        (($SuiteUpdateAction -eq 'Publish') -ne [bool]$SuiteUpdatePackage) -or
+        ($SuiteUpdateAction -in @('Publish','Check','Apply','Idle','Verify','Rollback') -and $ExpectedSuiteManifestHash -cnotmatch '^[a-f0-9]{64}$')) {
+        throw 'Use only SuiteUpdateOnly with a reviewed digest for this operation.'
+    }
+    if ($SuiteUpdateAction -eq 'Open') { & (Join-Path $suiteRoot 'scripts/suite-update-center.ps1'); return }
+    & (Join-Path $suiteRoot 'scripts/suite-update.ps1') -Action $SuiteUpdateAction -PackageRoot $SuiteUpdatePackage -ExpectedManifestHash $ExpectedSuiteManifestHash
+    return
+}
+if ($PSBoundParameters.ContainsKey('SdkCardOnly') -or $PSBoundParameters.ContainsKey('SdkCardAction') -or
+    $PSBoundParameters.ContainsKey('SdkCardStage') -or $PSBoundParameters.ContainsKey('ExpectedSdkCardPlanHash')) {
+    $allowed = @('SdkCardOnly','SdkCardAction','SdkCardStage','ExpectedSdkCardPlanHash')
+    if (-not $SdkCardOnly -or -not $SdkCardAction -or -not $SdkCardStage -or
+        @($PSBoundParameters.Keys | Where-Object { $_ -notin $allowed }).Count -gt 0) {
+        throw 'SdkCardOnly requires an explicit action, a private suite tmp stage, and no other deployment mode.'
+    }
+    & (Join-Path $suiteRoot 'scripts/sync-live-sdk-card.ps1') -Action $SdkCardAction `
+        -StageRoot $SdkCardStage -ExpectedPlanHash $ExpectedSdkCardPlanHash
+    return
+}
+if ($PSBoundParameters.ContainsKey('DesktopDispatchOnly') -or $PSBoundParameters.ContainsKey('DesktopDispatchAction') -or
+    $PSBoundParameters.ContainsKey('DesktopDispatchStage') -or $PSBoundParameters.ContainsKey('ExpectedDesktopDispatchPlanHash')) {
+    $allowed = @('DesktopDispatchOnly','DesktopDispatchAction','DesktopDispatchStage','ExpectedDesktopDispatchPlanHash')
+    if (-not $DesktopDispatchOnly -or -not $DesktopDispatchAction -or -not $DesktopDispatchStage -or
+        @($PSBoundParameters.Keys | Where-Object { $_ -notin $allowed }).Count -gt 0) {
+        throw 'DesktopDispatchOnly requires an explicit action, a private suite tmp stage, and no other deployment mode.'
+    }
+    & (Join-Path $suiteRoot 'scripts/sync-live-desktop-dispatch.ps1') -Action $DesktopDispatchAction `
+        -StageRoot $DesktopDispatchStage -ExpectedPlanHash $ExpectedDesktopDispatchPlanHash
+    return
+}
+if ($PSBoundParameters.ContainsKey('ExecutionRecoveryOnly') -or $PSBoundParameters.ContainsKey('ExecutionRecoveryAction') -or
+    $PSBoundParameters.ContainsKey('ExecutionRecoveryStage') -or $PSBoundParameters.ContainsKey('ExpectedExecutionRecoveryPlanHash')) {
+    $allowed = @('ExecutionRecoveryOnly','ExecutionRecoveryAction','ExecutionRecoveryStage','ExpectedExecutionRecoveryPlanHash')
+    if (-not $ExecutionRecoveryOnly -or -not $ExecutionRecoveryAction -or -not $ExecutionRecoveryStage -or
+        @($PSBoundParameters.Keys | Where-Object { $_ -notin $allowed }).Count -gt 0) {
+        throw 'ExecutionRecoveryOnly requires an explicit action, a private suite tmp stage, and no other deployment mode.'
+    }
+    & (Join-Path $suiteRoot 'scripts/sync-live-execution-recovery.ps1') -Action $ExecutionRecoveryAction `
+        -StageRoot $ExecutionRecoveryStage -ExpectedPlanHash $ExpectedExecutionRecoveryPlanHash
+    return
+}
+if ($McpCredentialMaintenanceOnly) {
+    if ($ControlPanelOnly -or $PreparedControlPanel -or $ExpectedControlPanelHash -or $ExpectedPreviousControlPanelHash -or $PreparedPanelCredentialStatus -or $ExpectedPanelCredentialStatusHash -or
+        $ScheduledTaskControlOnly -or $PreparedScheduledTaskControl -or $ExpectedScheduledTaskControlPlanHash -or $RollbackScheduledTaskControl -or
+        $ScheduledTaskReadPolicyOnly -or $PreparedReadPolicy -or $NativeImageArtifactsOnly -or $PreparedNativeImages -or
+        $FeishuPresentationOnly -or $PreparedFeishuPresentation -or $MemoryIntentRoutingOnly -or $PreparedMemoryIntentRouting -or
+        -not $PreparedMcpCredentialMaintenance -or $ExpectedMcpCredentialMaintenancePlanHash -notmatch '^[a-f0-9]{64}$') {
+        throw 'Select only McpCredentialMaintenanceOnly and supply the reviewed credential maintenance plan and SHA-256'
+    }
+    $resolvedPlan = [System.IO.Path]::GetFullPath($PreparedMcpCredentialMaintenance)
+    $stagingRoot = [System.IO.Path]::GetFullPath((Join-Path $suiteRoot 'tmp')).TrimEnd('\', '/')
+    if ([System.IO.Path]::GetFileName($resolvedPlan) -cne 'plan.json' -or
+        -not $resolvedPlan.StartsWith($stagingRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Credential maintenance requires the fixed plan.json inside suite tmp'
+    }
+    $action = if ($RollbackMcpCredentialMaintenance) { 'Rollback' } else { 'Apply' }
+    $patchScript = Join-Path $suiteRoot 'scripts\sync-live-mcp-credential-maintenance.ps1'
+    & $patchScript -Action $action -StageRoot ([System.IO.Path]::GetDirectoryName($resolvedPlan)) -ExpectedPlanHash $ExpectedMcpCredentialMaintenancePlanHash
+    return
+}
+if ($PreparedMcpCredentialMaintenance -or $ExpectedMcpCredentialMaintenancePlanHash -or $RollbackMcpCredentialMaintenance) {
+    throw 'Credential maintenance plan requires McpCredentialMaintenanceOnly'
+}
+if ($PreparedControlPanel -or $ExpectedControlPanelHash -or $ExpectedPreviousControlPanelHash) {
+    if (-not $ControlPanelOnly -or -not $PreparedControlPanel -or $ExpectedControlPanelHash -notmatch '^[a-f0-9]{64}$' -or $ExpectedPreviousControlPanelHash -notmatch '^[a-f0-9]{64}$') {
+        throw 'Prepared panel deployment requires ControlPanelOnly, a candidate path, and both reviewed SHA-256 hashes'
+    }
+}
+if ($PreparedPanelCredentialStatus -or $ExpectedPanelCredentialStatusHash) {
+    if (-not $ControlPanelOnly -or -not $PreparedControlPanel -or -not $PreparedPanelCredentialStatus -or $ExpectedPanelCredentialStatusHash -notmatch '^[a-f0-9]{64}$') {
+        throw 'Panel credential status companion requires a prepared ControlPanelOnly deployment and a reviewed companion SHA-256 hash'
+    }
+}
+if ($ScheduledTaskControlOnly) {
+    if ($ControlPanelOnly -or $ScheduledTaskReadPolicyOnly -or $PreparedReadPolicy -or $NativeImageArtifactsOnly -or $PreparedNativeImages -or $FeishuPresentationOnly -or $PreparedFeishuPresentation -or $MemoryIntentRoutingOnly -or $PreparedMemoryIntentRouting -or -not $PreparedScheduledTaskControl -or $ExpectedScheduledTaskControlPlanHash -notmatch '^[a-f0-9]{64}$') {
+        throw 'Select only ScheduledTaskControlOnly and supply a reviewed PreparedScheduledTaskControl plan'
+    }
+    $action = if ($RollbackScheduledTaskControl) { 'rollback' } else { 'apply' }
+    $patchScript = Join-Path $suiteRoot 'scripts\prepare-live-scheduled-task-control.mjs'
+    & node $patchScript $action $PreparedScheduledTaskControl $ExpectedScheduledTaskControlPlanHash
+    if ($LASTEXITCODE -ne 0) { throw "Scheduled task control $action failed" }
+    return
+}
+if ($PreparedScheduledTaskControl -or $ExpectedScheduledTaskControlPlanHash -or $RollbackScheduledTaskControl) { throw 'Scheduled task control plan requires ScheduledTaskControlOnly' }
+if ($MemoryIntentRoutingOnly) {
+    if ($ControlPanelOnly -or $ScheduledTaskReadPolicyOnly -or $PreparedReadPolicy -or $NativeImageArtifactsOnly -or $PreparedNativeImages -or $FeishuPresentationOnly -or $PreparedFeishuPresentation) { throw 'Select only one narrow deployment mode' }
+    $patchScript = Join-Path $suiteRoot 'scripts\sync-live-memory-intent-routing.mjs'
+    if ($PreparedMemoryIntentRouting) { & node $patchScript apply $PreparedMemoryIntentRouting }
+    else { & node $patchScript prepare }
+    if ($LASTEXITCODE -ne 0) { throw 'Memory intent routing deployment failed' }
+    return
+}
+if ($PreparedMemoryIntentRouting) { throw 'PreparedMemoryIntentRouting requires MemoryIntentRoutingOnly' }
 if ($FeishuPresentationOnly) {
-    if ($ControlPanelOnly -or $NativeImageArtifactsOnly -or $PreparedNativeImages) { throw 'Select only one narrow deployment mode' }
+    if ($ControlPanelOnly -or $ScheduledTaskReadPolicyOnly -or $PreparedReadPolicy -or $NativeImageArtifactsOnly -or $PreparedNativeImages) { throw 'Select only one narrow deployment mode' }
     $patchScript = Join-Path $suiteRoot 'scripts\sync-live-feishu-presentation.mjs'
     if ($PreparedFeishuPresentation) { & node $patchScript apply $PreparedFeishuPresentation }
     else { & node $patchScript prepare }
@@ -21,7 +150,7 @@ if ($FeishuPresentationOnly) {
 }
 if ($PreparedFeishuPresentation) { throw 'PreparedFeishuPresentation requires FeishuPresentationOnly' }
 if ($NativeImageArtifactsOnly) {
-    if ($ControlPanelOnly) { throw 'Select only one narrow deployment mode' }
+    if ($ControlPanelOnly -or $ScheduledTaskReadPolicyOnly -or $PreparedReadPolicy) { throw 'Select only one narrow deployment mode' }
     if (-not $PreparedNativeImages) { throw 'NativeImageArtifactsOnly requires a reviewed PreparedNativeImages plan; preparation is not supported' }
     $patchScript = Join-Path $suiteRoot 'scripts\sync-live-native-images.mjs'
     & node $patchScript apply $PreparedNativeImages
@@ -53,9 +182,15 @@ $builtPanelDir = if ($env:CTI_RELEASE_CONTROL_PANEL_DIR) {
     Join-Path $suiteRoot 'release\artifacts\control-panel'
 }
 
-if (-not $ControlPanelOnly) {
-    Clear-RunningProcessInPathForUpdate -Roots @($liveRuntime, $liveCore, $portableDir) -Purpose 'sync live skill' -NoForceUpdate:$NoForceUpdate
+if ($ScheduledTaskReadPolicyOnly) {
+    if ($ControlPanelOnly) { throw 'Select only one narrow deployment mode' }
+    $patchScript = Join-Path $suiteRoot 'scripts\sync-live-scheduled-task-read-policy.mjs'
+    if ($PreparedReadPolicy) { & node $patchScript apply $PreparedReadPolicy }
+    else { & node $patchScript prepare }
+    if ($LASTEXITCODE -ne 0) { throw 'Scheduled-task read policy deployment failed' }
+    return
 }
+if ($PreparedReadPolicy) { throw 'PreparedReadPolicy requires ScheduledTaskReadPolicyOnly' }
 
 function Copy-PathContent {
     param(
@@ -293,7 +428,8 @@ function Write-ControlPanelDeploymentReceipt {
         [string]$SourceHash,
         [string]$PreviousHash,
         [string]$BackupRoot,
-        [string]$ReleaseRunId
+        [string]$ReleaseRunId,
+        [psobject]$CredentialStatusCompanion
     )
 
     $receipt = [pscustomobject]@{
@@ -310,23 +446,95 @@ function Write-ControlPanelDeploymentReceipt {
     if ($receipt.sourceHash -ne $receipt.deployedHash) {
         throw 'control-panel-only deployed content hash does not match published content'
     }
+    if ($CredentialStatusCompanion) {
+        $receipt | Add-Member -NotePropertyName credentialStatusCompanion -NotePropertyValue ([pscustomobject]@{
+            path = $CredentialStatusCompanion.target
+            sha256 = $CredentialStatusCompanion.hash
+            created = $CredentialStatusCompanion.created
+        })
+    }
     $path = Join-Path $PanelRoot 'control-panel-deployment-receipt.json'
     $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding UTF8
     return $path
+}
+
+function Assert-ControlPanelCompanionPath {
+    param([string]$Path)
+    $current = [System.IO.Path]::GetFullPath($Path)
+    while ($current) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Reparse point in credential status companion path' }
+        $current = [System.IO.Path]::GetDirectoryName($current)
+    }
+}
+
+function Test-ControlPanelCompanionAlreadyInstalled {
+    param([psobject]$Companion)
+    Assert-ControlPanelCompanionPath -Path ([System.IO.Path]::GetDirectoryName($Companion.target))
+    if (-not (Test-Path -LiteralPath $Companion.target)) { return $false }
+    Assert-ControlPanelCompanionPath -Path $Companion.target
+    if (-not (Test-Path -LiteralPath $Companion.target -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $Companion.target -Algorithm SHA256).Hash -ne $Companion.hash) {
+        throw 'Existing credential status companion differs from the reviewed candidate; refusing replacement'
+    }
+    return $true
+}
+
+function Install-ControlPanelCredentialStatusCompanion {
+    param([psobject]$Companion)
+    Assert-ControlPanelCompanionPath -Path $Companion.source
+    if ((Get-FileHash -LiteralPath $Companion.source -Algorithm SHA256).Hash -ne $Companion.hash) { throw 'Prepared credential status companion changed after review' }
+    if (Test-ControlPanelCompanionAlreadyInstalled -Companion $Companion) { return }
+
+    $stage = Join-Path ([System.IO.Path]::GetDirectoryName($Companion.target)) ('.mcp-credential-status-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $ownsStage = $false
+    try {
+        $destination = [System.IO.File]::Open($stage, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $ownsStage = $true
+        try {
+            $inputStream = [System.IO.File]::OpenRead($Companion.source)
+            try { $inputStream.CopyTo($destination) } finally { $inputStream.Dispose() }
+            $destination.Flush($true)
+        } finally { $destination.Dispose() }
+        if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $Companion.hash) { throw 'Staged credential status companion does not match the reviewed hash' }
+
+        # Same-directory rename creates the fixed target atomically and never overwrites an existing file.
+        [System.IO.File]::Move($stage, $Companion.target)
+        $ownsStage = $false
+        $Companion.created = $true
+        if (-not (Test-ControlPanelCompanionAlreadyInstalled -Companion $Companion)) { throw 'Installed credential status companion could not be verified' }
+    } finally {
+        if ($ownsStage) { Remove-Item -LiteralPath $stage -Force }
+    }
 }
 
 function Invoke-ControlPanelOnlySync {
     # Restrict publish cleanup to a child of the suite's artifact directory. A
     # custom output must never point at a live runtime, source tree or drive root.
     $artifactRoot = [System.IO.Path]::GetFullPath((Join-Path $suiteRoot 'release\artifacts')).TrimEnd('\', '/')
-    $script:builtPanelDir = [System.IO.Path]::GetFullPath($builtPanelDir).TrimEnd('\', '/')
-    if (-not $builtPanelDir.StartsWith($artifactRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "control-panel-only publish output must be a child of $artifactRoot"
+    if ($PreparedControlPanel) {
+        $stagingRoot = [System.IO.Path]::GetFullPath((Join-Path $suiteRoot 'tmp')).TrimEnd('\', '/')
+        $script:builtPanelDir = [System.IO.Path]::GetFullPath($PreparedControlPanel).TrimEnd('\', '/')
+        if (-not $builtPanelDir.StartsWith($stagingRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Prepared control panel must be within suite tmp'
+        }
+        foreach ($root in @($builtPanelDir, $livePanelDir)) {
+            for ($item = Get-Item -LiteralPath $root -Force; $null -ne $item; $item = $item.Parent) {
+                if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw 'Reparse point in prepared panel deployment path' }
+                if ($item.FullName -eq $suiteRoot -or $item.FullName -eq $userHome) { break }
+            }
+            $redirected = Get-ChildItem -LiteralPath $root -Recurse -Force | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint } | Select-Object -First 1
+            if ($redirected) { throw 'Reparse point inside prepared panel deployment tree' }
+        }
+    } else {
+        $script:builtPanelDir = [System.IO.Path]::GetFullPath($builtPanelDir).TrimEnd('\', '/')
+        if (-not $builtPanelDir.StartsWith($artifactRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "control-panel-only publish output must be a child of $artifactRoot"
+        }
+        Write-Host 'control-panel-only: build suite control-panel web and publish'
+        Invoke-ControlPanelWebBuild -Path (Join-Path $suiteControlPanel 'web')
+        Invoke-ControlPanelPublish -OutputDir $builtPanelDir
     }
-
-    Write-Host 'control-panel-only: build suite control-panel web and publish'
-    Invoke-ControlPanelWebBuild -Path (Join-Path $suiteControlPanel 'web')
-    Invoke-ControlPanelPublish -OutputDir $builtPanelDir
 
     $builtPanelExe = Join-Path $builtPanelDir 'CodexImSuiteControlPanel.exe'
     if (-not (Test-Path -LiteralPath $builtPanelExe -PathType Leaf)) {
@@ -339,17 +547,51 @@ function Invoke-ControlPanelOnlySync {
     } else {
         '<missing>'
     }
+    if ($PreparedControlPanel -and ($sourceHash -ne $ExpectedControlPanelHash -or $previousHash -ne $ExpectedPreviousControlPanelHash)) {
+        throw 'Prepared panel candidate or live panel changed after review'
+    }
+    $companion = $null
+    if ($PreparedPanelCredentialStatus) {
+        $stagingRoot = [System.IO.Path]::GetFullPath((Join-Path $suiteRoot 'tmp')).TrimEnd('\', '/')
+        $companionSource = [System.IO.Path]::GetFullPath($PreparedPanelCredentialStatus)
+        $companionName = 'mcp-credential-status-cli.mjs'
+        if (-not $companionSource.StartsWith($stagingRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -or
+            [System.IO.Path]::GetFileName($companionSource) -ne $companionName) {
+            throw 'Prepared credential status companion must be the fixed filename within suite tmp'
+        }
+        Assert-ControlPanelCompanionPath -Path $companionSource
+        if (-not (Test-Path -LiteralPath $companionSource -PathType Leaf)) { throw 'Prepared credential status companion is not a file' }
+        $companionLength = (Get-Item -LiteralPath $companionSource -Force).Length
+        if ($companionLength -lt 1 -or $companionLength -gt 1MB -or
+            (Get-FileHash -LiteralPath $companionSource -Algorithm SHA256).Hash -ne $ExpectedPanelCredentialStatusHash) {
+            throw 'Prepared credential status companion does not match the reviewed hash or file bounds'
+        }
+        $companion = [pscustomobject]@{
+            source = $companionSource
+            target = Join-Path $liveRuntime ('dist\' + $companionName)
+            hash = $ExpectedPanelCredentialStatusHash.ToLowerInvariant()
+            created = $false
+        }
+        $null = Test-ControlPanelCompanionAlreadyInstalled -Companion $companion
+    }
 
     # Only after a successful build may the live panel process be stopped. The
     # runtime and core roots are deliberately absent from this process-lock check.
     Clear-RunningProcessInPathForUpdate -Roots @($livePanelDir, $builtPanelDir) -Purpose 'control panel only deployment' -NoForceUpdate:$NoForceUpdate
+
+    if ($PreparedControlPanel -and ((Get-ControlPanelDeploymentHash -Root $builtPanelDir) -ne $sourceHash -or (Get-ControlPanelDeploymentHash -Root $livePanelDir) -ne $previousHash)) {
+        throw 'Prepared panel candidate or live panel changed while closing the panel'
+    }
 
     $backupRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-im-suite-panel-backup-" + [guid]::NewGuid().ToString('N'))
     $hasPreviousPanel = Test-Path -LiteralPath $livePanelDir
     if ($hasPreviousPanel) {
         Copy-PathContent -Source $livePanelDir -Target $backupRoot
     }
+    $panelWriteStarted = $false
     try {
+        if ($companion) { Install-ControlPanelCredentialStatusCompanion -Companion $companion }
+        $panelWriteStarted = $true
         Copy-ExistingDirectory -Source $builtPanelDir -Target $livePanelDir
 
         foreach ($legacyPath in @(
@@ -360,22 +602,32 @@ function Invoke-ControlPanelOnlySync {
             }
         }
 
+        if ($companion -and -not (Test-ControlPanelCompanionAlreadyInstalled -Companion $companion)) { throw 'Credential status companion disappeared before panel receipt' }
         $receiptPath = Write-ControlPanelDeploymentReceipt `
             -PanelRoot $livePanelDir `
             -SourceHash $sourceHash `
             -PreviousHash $previousHash `
             -BackupRoot $(if ($hasPreviousPanel) { $backupRoot } else { $null }) `
-            -ReleaseRunId $env:CTI_RELEASE_RUN_ID
+            -ReleaseRunId $env:CTI_RELEASE_RUN_ID `
+            -CredentialStatusCompanion $companion
         Write-Host "control-panel-only deployment complete: $livePanelDir"
         Write-Host "control-panel-only receipt: $receiptPath"
         if ($hasPreviousPanel) { Write-Host "control-panel-only previous panel backup: $backupRoot" }
     }
     catch {
         Write-Warning "control-panel-only deployment failed; restoring previous panel: $($_.Exception.Message)"
-        if ($hasPreviousPanel) {
-            Copy-PathContent -Source $backupRoot -Target $livePanelDir
-        } elseif (Test-Path -LiteralPath $livePanelDir) {
-            Remove-PathForUpdate -Path $livePanelDir -Purpose 'control panel only rollback'
+        try {
+            if ($panelWriteStarted) {
+                if ($hasPreviousPanel) {
+                    Copy-PathContent -Source $backupRoot -Target $livePanelDir
+                } elseif (Test-Path -LiteralPath $livePanelDir) {
+                    Remove-PathForUpdate -Path $livePanelDir -Purpose 'control panel only rollback'
+                }
+            }
+        } finally {
+            if ($companion -and $companion.created -and (Test-ControlPanelCompanionAlreadyInstalled -Companion $companion)) {
+                Remove-Item -LiteralPath $companion.target -Force
+            }
         }
         throw
     }
@@ -388,10 +640,12 @@ if ($ControlPanelOnly) {
 
 Invoke-SuiteNpmBuild -WorkspaceName 'packages/bridge-core' -Description 'bridge-core'
 Invoke-SuiteNpmBuild -WorkspaceName 'packages/bridge-runtime' -Description 'bridge-runtime'
+Assert-SuiteRuntimeDistribution -RuntimeRoot $suiteRuntime -Target 'build output for live skill'
 
 Invoke-ControlPanelWebBuild -Path (Join-Path $suiteControlPanel 'web')
 Invoke-ControlPanelPublish -OutputDir $builtPanelDir
 
+Clear-RunningProcessInPathForUpdate -Roots @($liveRuntime, $liveCore, $portableDir) -Purpose 'sync live skill' -NoForceUpdate:$NoForceUpdate
 Write-Host "sync suite bridge-core -> live skill"
 Copy-ExistingDirectory -Source (Join-Path $suiteCore 'src') -Target (Join-Path $liveCore 'src')
 Copy-ExistingDirectory -Source (Join-Path $suiteCore 'dist') -Target (Join-Path $liveCore 'dist')
@@ -424,6 +678,7 @@ Copy-ExistingDirectory -Source (Join-Path $suiteRuntime 'docs') -Target (Join-Pa
 Copy-ExistingDirectory -Source (Join-Path $suiteRuntime 'references') -Target (Join-Path $liveRuntime 'references')
 Copy-ExistingDirectory -Source (Join-Path $suiteRuntime 'evals') -Target (Join-Path $liveRuntime 'evals')
 Copy-ExistingDirectory -Source (Join-Path $suiteRuntime 'dist') -Target (Join-Path $liveRuntime 'dist')
+Assert-SuiteRuntimeDistribution -RuntimeRoot $liveRuntime -Target 'synced live skill'
 
 $runtimeFiles = @(
     'package.json',

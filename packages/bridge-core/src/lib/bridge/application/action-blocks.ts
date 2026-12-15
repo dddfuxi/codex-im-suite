@@ -4,6 +4,7 @@ import {
 } from '@codex-im-suite/contracts';
 
 import type { ConversationTargetKind } from '../channel-adapter.js';
+import type { PanelSettingChangeContract } from '@codex-im-suite/contracts/panel-settings';
 import type { ScheduledTaskActionInput, ScheduledTaskScheduleInput } from '../host.js';
 import type { OutboundMention, OutboundMessage } from '../types.js';
 
@@ -14,6 +15,7 @@ export const SCHEDULED_TASK_ACTION_FENCE = 'cti-scheduled-task';
 export const DIRECT_MESSAGE_ACTION_FENCE = 'cti-direct-message';
 export const BRIDGE_CONTROL_ACTION_FENCE = 'cti-bridge-control';
 export const ARTIFACT_PROMOTION_ACTION_FENCE = 'cti-artifact-promote';
+export const PANEL_SETTINGS_ACTION_FENCE = 'cti-panel-settings';
 
 export interface CtiReminderAction {
   title: string;
@@ -27,6 +29,21 @@ export interface CtiReminderAction {
 export interface ExtractedReminderAction {
   action: CtiReminderAction | null;
   text: string;
+  hadBlock: boolean;
+  error?: string;
+}
+
+export interface CtiPanelSettingsAction {
+  action: 'update';
+  expectedVersion: string;
+  changes: PanelSettingChangeContract[];
+}
+
+export interface ExtractedPanelSettingsAction {
+  action: CtiPanelSettingsAction | null;
+  text: string;
+  hadBlock: boolean;
+  error?: string;
 }
 
 export interface CtiScheduledTaskCreateAction {
@@ -197,7 +214,7 @@ function parseConversationTargetKind(value: unknown): ConversationTargetKind | '
 export function extractCtiReminderAction(text: string, options: ActionBlockParseOptions = {}): ExtractedReminderAction {
   const fencePattern = buildFencePattern(REMINDER_ACTION_FENCE);
   const match = text.match(fencePattern);
-  if (!match) return { action: null, text };
+  if (!match) return { action: null, text, hadBlock: false };
   const cleaned = removeFence(text, fencePattern);
   try {
     const parsed = JSON.parse(match[2].trim()) as Partial<CtiReminderAction> & { notify_targets?: unknown };
@@ -208,7 +225,7 @@ export function extractCtiReminderAction(text: string, options: ActionBlockParse
       || !parsed.dueAt.trim()
       || parsed.target !== 'current_chat'
     ) {
-      return { action: null, text: cleaned };
+      return { action: null, text: cleaned, hadBlock: true, error: '提醒动作缺少标题、时间或当前会话目标' };
     }
     return {
       action: {
@@ -220,10 +237,44 @@ export function extractCtiReminderAction(text: string, options: ActionBlockParse
         sourcePrompt: typeof parsed.sourcePrompt === 'string' ? parsed.sourcePrompt.trim() : undefined,
       },
       text: cleaned,
+      hadBlock: true,
     };
   } catch {
-    return { action: null, text: cleaned };
+    return { action: null, text: cleaned, hadBlock: true, error: '提醒动作不是合法 JSON' };
   }
+}
+
+/** Model-owned scalar candidates only; the Runtime catalog owns writable keys and validation. */
+export function extractCtiPanelSettingsAction(text: string): ExtractedPanelSettingsAction {
+  const fencePattern = buildFencePattern(PANEL_SETTINGS_ACTION_FENCE);
+  const match = text.match(fencePattern);
+  if (!match) return { action: null, text, hadBlock: false };
+  const cleaned = removeFence(text, fencePattern);
+  const invalid = (error: string): ExtractedPanelSettingsAction => ({ action: null, text: cleaned, hadBlock: true, error });
+  try {
+    const raw = getRecordField(JSON.parse(match[2].trim()));
+    if (!raw || Object.keys(raw).some((key) => !['action', 'changes', 'expectedVersion'].includes(key))) {
+      return invalid('设置动作包含不允许字段');
+    }
+    if (raw.action !== 'update' || typeof raw.expectedVersion !== 'string' || !raw.expectedVersion.trim()
+      || raw.expectedVersion.length > 128 || !Array.isArray(raw.changes) || raw.changes.length < 1 || raw.changes.length > 10) {
+      return invalid('设置动作缺少有效版本或 1–10 项修改');
+    }
+    const changes: PanelSettingChangeContract[] = [];
+    const seen = new Set<string>();
+    for (const candidate of raw.changes) {
+      const change = getRecordField(candidate);
+      if (!change || Object.keys(change).some((key) => !['key', 'value'].includes(key))
+        || typeof change.key !== 'string' || !/^[a-z][a-zA-Z0-9]{0,79}$/u.test(change.key)
+        || seen.has(change.key)) return invalid('设置修改包含不允许字段、重复或无效 key');
+      const value = change.value;
+      if (!(typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
+        || (typeof value === 'string' && value.length <= 4_000))) return invalid('设置值必须是有界标量');
+      changes.push({ key: change.key, value });
+      seen.add(change.key);
+    }
+    return { action: { action: 'update', expectedVersion: raw.expectedVersion.trim(), changes }, text: cleaned, hadBlock: true };
+  } catch { return invalid('设置动作不是合法 JSON'); }
 }
 
 export function extractCtiScheduledTaskAction(text: string): ExtractedScheduledTaskAction {

@@ -15,6 +15,15 @@ logs/
 runtime/
 
 # Temp / IDE
+# Local development archives, fixtures and recovery records (never source)
+/tmp/
+/.pnpm-store/
+/.codex-runtime-retry/
+/.playwright-cli/
+/.cti-runtime-test-*/
+/.tmp-deps/
+__pycache__/
+*.pyc
 .DS_Store
 Thumbs.db
 .worktrees/

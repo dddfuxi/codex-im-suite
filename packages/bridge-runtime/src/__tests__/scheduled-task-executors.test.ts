@@ -45,6 +45,28 @@ describe('scheduled task executors', () => {
     assert.equal(result.deliveryPayload?.text, '今日单子');
   });
 
+  it('stops waiting for delivery backoff on cancellation and does not send again', async () => {
+    const controller = new AbortController();
+    let deliveries = 0;
+    const result = await executeScheduledTaskRun({
+      task: makeScheduledTask(),
+      run: makeScheduledRun(),
+      signal: controller.signal,
+      executeAction: async () => ({ ok: true, deliveryPayload: { text: '测试' } }),
+      deliver: async () => {
+        deliveries += 1;
+        return { ok: false, error: '503 Service Unavailable' };
+      },
+      sleep: () => {
+        controller.abort('test cancellation');
+        return new Promise(() => {});
+      },
+    });
+    assert.equal(deliveries, 1);
+    assert.equal(result.executionStatus, 'cancelled');
+    assert.equal(result.deliveryStatus, 'unknown');
+  });
+
   it('retries a transient pre-execution failure', async () => {
     let executeCount = 0;
     const result = await executeScheduledTaskRun({

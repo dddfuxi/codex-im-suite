@@ -2,9 +2,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+export const TURN_STORAGE_METADATA_BASENAMES = ['回合元数据.json', '回合元数据.md'] as const;
+
 export interface TurnScope {
   sessionId: string;
   turnId: string;
+}
+
+export function resolveDefaultTurnScratchRoot(ctiHome: string): string {
+  return path.join(ctiHome, 'runtime', 'workspaces');
 }
 
 interface FileSnapshot {
@@ -106,8 +112,8 @@ function renderTurnMetadataMarkdown(metadata: {
 export function ensureTurnDirectory(root: string, scope: TurnScope, kind: 'artifact' | 'scratch'): string {
   const directory = resolveTurnDirectory(root, scope);
   fs.mkdirSync(directory, { recursive: true });
-  const metadataPath = path.join(directory, '回合元数据.json');
-  const markdownPath = path.join(directory, '回合元数据.md');
+  const metadataPath = path.join(directory, TURN_STORAGE_METADATA_BASENAMES[0]);
+  const markdownPath = path.join(directory, TURN_STORAGE_METADATA_BASENAMES[1]);
   let metadata: {
     schema: string;
     kind: 'artifact' | 'scratch';

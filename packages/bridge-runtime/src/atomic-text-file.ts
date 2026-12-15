@@ -40,18 +40,21 @@ export function retryLockedFileOperation<T>(
 
 /**
  * Windows readers may briefly hold a file without FILE_SHARE_DELETE, causing an
- * otherwise-valid atomic rename to fail. Retry first; derived observation files
- * fall back to a direct overwrite only after the lock window is exhausted.
+ * otherwise-valid atomic rename to fail. Retry without ever truncating the
+ * destination: callers must observe a failed commit rather than a partial file.
  */
 export function writeUtf8TextAtomic(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  retryLockedFileOperation(() => fs.writeFileSync(tempPath, content, 'utf8'));
   try {
+    const descriptor = fs.openSync(tempPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(descriptor, content, 'utf8');
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
     retryLockedFileOperation(() => fs.renameSync(tempPath, filePath));
-  } catch (error) {
-    if (!isRetryableWindowsFileLock(error)) throw error;
-    retryLockedFileOperation(() => fs.writeFileSync(filePath, content, 'utf8'));
   } finally {
     try {
       if (fs.existsSync(tempPath)) retryLockedFileOperation(() => fs.unlinkSync(tempPath));

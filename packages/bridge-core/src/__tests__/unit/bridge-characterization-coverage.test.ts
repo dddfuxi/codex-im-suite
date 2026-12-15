@@ -16,10 +16,12 @@ describe('Bridge Core characterization coverage', () => {
     );
 
     for (const entry of BRIDGE_CHARACTERIZATION_CATALOG) {
-      const sourcePath = path.resolve(unitTestRoot, entry.testFile);
-      assert.equal(fs.existsSync(sourcePath), true, `${entry.domain} characterization file should exist`);
-      const source = fs.readFileSync(sourcePath, 'utf8');
-      assert.equal(source.includes(entry.testTitle), true, `${entry.domain} characterization should remain executable`);
+      for (const regression of [entry, ...(entry.additionalTests || [])]) {
+        const sourcePath = path.resolve(unitTestRoot, regression.testFile);
+        assert.equal(fs.existsSync(sourcePath), true, `${entry.domain} characterization file should exist`);
+        const source = fs.readFileSync(sourcePath, 'utf8');
+        assert.equal(source.includes(regression.testTitle), true, `${entry.domain} characterization should remain executable`);
+      }
     }
   });
 });

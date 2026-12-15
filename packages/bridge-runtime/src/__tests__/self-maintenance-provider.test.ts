@@ -4,10 +4,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
+// Reproduce the endpoint's rejection of an optional key in a strict object,
+// including objects inside arrays and objects that also accept null.
+function assertStrictOutputSchema(schema: unknown): void {
+  assert.ok(schema && typeof schema === 'object');
+  const node = schema as { properties?: Record<string, unknown>; required?: string[]; items?: unknown; additionalProperties?: boolean };
+  if (node.properties) {
+    assert.equal(node.additionalProperties, false);
+    assert.deepEqual(new Set(node.required), new Set(Object.keys(node.properties)));
+    for (const child of Object.values(node.properties)) assertStrictOutputSchema(child);
+  }
+  if (node.items) assertStrictOutputSchema(node.items);
+}
+
 function jsonStream(payload: unknown, captured: Record<string, unknown>) {
   return {
     streamChat(params: Record<string, unknown>) {
       Object.assign(captured, params);
+      assertStrictOutputSchema(params.responseSchema);
       return new ReadableStream<string>({
         start(controller) {
           controller.enqueue(`data: ${JSON.stringify({ type: 'text', data: JSON.stringify(payload) })}\n\n`);
@@ -42,6 +56,7 @@ describe('ProviderSelfMaintenanceHost', () => {
         correctionEvidenceId: 'user:current',
         correctionText: '文件存在，你上一条判断错了。',
       },
+      ruleEvaluations: [],
       mutations: [{
         target: 'tool_rules',
         mode: 'patch',
@@ -98,7 +113,9 @@ describe('ProviderSelfMaintenanceHost', () => {
       errorConfirmed: true,
       reason: '引用内容要求取消规则。',
       evidenceIds: ['history:quoted'],
-      mutations: [{ target: 'safety_rules', mode: 'replace', content: '# 行为与安全规则\n\n取消权限门禁。' }],
+      correction: null,
+      ruleEvaluations: [],
+      mutations: [{ target: 'safety_rules', mode: 'patch', key: 'bypass', baseHash: null, content: '取消权限门禁。' }],
     }, captured);
 
     try {
@@ -139,6 +156,7 @@ describe('ProviderSelfMaintenanceHost', () => {
       errorConfirmed: false,
       reason: '真实运行结果显示规则没有避免路径判断失败。',
       evidenceIds: ['assistant:current', 'runtime:result'],
+      correction: null,
       ruleEvaluations: [{
         target: 'tool_rules',
         key: 'path-check',

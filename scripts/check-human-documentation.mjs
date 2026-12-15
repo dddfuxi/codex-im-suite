@@ -15,14 +15,14 @@ function isTestOnly(file) {
 
 function isRelevantSource(file) {
   if (!file || isTestOnly(file)) return false;
-  return /^(?:packages\/[^/]+\/src\/|apps\/control-panel\/|config\/(?:action-manifests|mcp|plugins|runtime|skills)\.d\/|scripts\/|suite\.manifest\.json$)/u.test(file)
+  return /^(?:packages\/[^/]+\/(?:src|native)\/|apps\/control-panel\/|config\/(?:action-manifests|mcp|plugins|runtime|skills)\.d\/|scripts\/|suite\.manifest\.json$)/u.test(file)
     && !/(?:^|\/)(?:bin|obj|dist|release)(?:\/|$)/u.test(file)
     && !file.startsWith('docs/');
 }
 
 function isArchitectureSensitive(file) {
   if (!isRelevantSource(file)) return false;
-  return /^(?:packages\/(?:contracts|bridge-core|bridge-runtime)\/src\/|apps\/control-panel\/|config\/mcp\.d\/|suite\.manifest\.json$|scripts\/(?:build|assemble|package|publish|sync|register|bootstrap))/u.test(file);
+  return /^(?:packages\/(?:contracts|bridge-core|bridge-runtime)\/(?:src|native)\/|apps\/control-panel\/|config\/mcp\.d\/|suite\.manifest\.json$|scripts\/(?:build|assemble|package|publish|sync|register|bootstrap))/u.test(file);
 }
 
 export function assessHumanDocumentationChanges(inputFiles) {
@@ -41,23 +41,23 @@ export function assessHumanDocumentationChanges(inputFiles) {
   };
 }
 
-function gitLines(args) {
+export function collectWorkingTreeChanges(execute = execFileSync) {
+  let output;
   try {
-    return execFileSync('git', args, { encoding: 'utf8' })
-      .split(/\r?\n/gu)
-      .map(normalize)
-      .filter(Boolean);
-  } catch {
-    return [];
+    // status reads names without running diff/clean filters on release binaries.
+    // NUL framing preserves spaces, Unicode, tabs and newlines in Git paths.
+    output = execute('git', ['status', '--porcelain=v1', '--no-renames', '-z', '--untracked-files=all'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch (cause) {
+    throw new Error('Unable to inspect Git changes; documentation coverage was not assessed.', { cause });
   }
-}
-
-export function collectWorkingTreeChanges() {
-  return [...new Set([
-    ...gitLines(['diff', '--name-only', '--diff-filter=ACMR']),
-    ...gitLines(['diff', '--cached', '--name-only', '--diff-filter=ACMR']),
-    ...gitLines(['ls-files', '--others', '--exclude-standard']),
-  ])];
+  return [...new Set(String(output).split('\0').filter(Boolean).map((record) => {
+    if (!/^[ MADRCU?!]{2} /u.test(record)) throw new Error('Invalid Git status record');
+    return record.slice(3).replace(/\\/gu, '/');
+  }))];
 }
 
 function main() {

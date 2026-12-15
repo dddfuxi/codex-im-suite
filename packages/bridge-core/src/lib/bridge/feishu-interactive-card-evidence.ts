@@ -8,6 +8,8 @@ export interface FeishuInteractiveCardEvidence {
   visibleText: string;
   rawText: string;
   textParts: string[];
+  presentationTextParts: string[];
+  presentationMetadataRemoved: boolean;
   imageKeys: string[];
   fileKeys: string[];
   resourceRefs: FeishuInteractiveCardResourceRef[];
@@ -39,11 +41,17 @@ export function parseFeishuInteractiveCardEvidence(content: string): FeishuInter
   });
 
   const rawText = normalizeText(deduplicateTextParts(state.textParts).join(' '));
-  const visibleText = removeFeishuCardCompatibilityPlaceholder(rawText);
+  const presentationTextParts = deduplicateTextParts(state.presentationTextParts);
+  const presentation = new Set(presentationTextParts);
+  const textParts = deduplicateTextParts(state.textParts.filter((part) => !presentation.has(normalizeText(part)))
+    .map(removeFeishuCardCompatibilityPlaceholder)).filter(Boolean);
+  const visibleText = normalizeText(textParts.join(' '));
   return {
     visibleText,
     rawText,
-    textParts: deduplicateTextParts(state.textParts.map(removeFeishuCardCompatibilityPlaceholder)).filter(Boolean),
+    textParts,
+    presentationTextParts,
+    presentationMetadataRemoved: presentationTextParts.length > 0,
     imageKeys: [...state.imageKeys],
     fileKeys: [...state.fileKeys],
     resourceRefs: [...state.resourceRefs.values()],
@@ -66,6 +74,7 @@ export function containsFeishuCardCompatibilityPlaceholder(text: string): boolea
 
 interface CollectState {
   textParts: string[];
+  presentationTextParts: string[];
   imageKeys: Set<string>;
   fileKeys: Set<string>;
   resourceRefs: Map<string, FeishuInteractiveCardResourceRef>;
@@ -77,6 +86,8 @@ interface CollectContext {
   fieldName: string;
   tag: string;
   depth: number;
+  notation?: boolean;
+  usagePanel?: boolean;
 }
 
 function emptyEvidence(rawPreview: string, parseWarnings: string[]): FeishuInteractiveCardEvidence {
@@ -84,6 +95,8 @@ function emptyEvidence(rawPreview: string, parseWarnings: string[]): FeishuInter
     visibleText: '',
     rawText: '',
     textParts: [],
+    presentationTextParts: [],
+    presentationMetadataRemoved: false,
     imageKeys: [],
     fileKeys: [],
     resourceRefs: [],
@@ -97,6 +110,7 @@ function emptyEvidence(rawPreview: string, parseWarnings: string[]): FeishuInter
 function createCollectState(parseWarnings: string[]): CollectState {
   return {
     textParts: [],
+    presentationTextParts: [],
     imageKeys: new Set<string>(),
     fileKeys: new Set<string>(),
     resourceRefs: new Map<string, FeishuInteractiveCardResourceRef>(),
@@ -120,6 +134,7 @@ function collectCardEvidence(value: unknown, state: CollectState, context: Colle
 
   const record = value as Record<string, unknown>;
   const tag = typeof record.tag === 'string' ? normalizeCardPropertyName(record.tag) : context.tag;
+  const usagePanel = context.usagePanel || (tag === 'collapsiblepanel' && record.element_id === 'cti_run_usage');
   const fileName = resolveFileName(record);
   let collected = false;
   for (const [key, child] of Object.entries(record)) {
@@ -128,6 +143,8 @@ function collectCardEvidence(value: unknown, state: CollectState, context: Colle
       fieldName: key,
       tag,
       depth: context.depth + 1,
+      notation: record.text_size === 'notation' || context.notation,
+      usagePanel,
     };
     if (typeof child === 'string') {
       collected = collectStringEvidence(child, state, childContext, fileName) || collected;
@@ -169,6 +186,7 @@ function collectStringEvidence(
         fieldName: context.fieldName,
         tag: context.tag,
         depth: context.depth + 1,
+        notation: context.notation,
       });
       if (hasNewEvidence(state, before)) return true;
     }
@@ -176,7 +194,19 @@ function collectStringEvidence(
 
   if (!isVisibleTextProperty(normalizedKey, context.tag)) return false;
   state.textParts.push(value);
+  if (isPresentationMetadata(value, Boolean(context.notation))
+    || (context.usagePanel && (value === '模型与用量'
+      || (context.notation && /^(?:来源：.{1,160}\s+)?模型：.{1,160}\s+Token：输入 [\d,未知]+ \/ 输出 [\d,未知]+\s+缓存读 [\d,未知]+ \/ 写 [\d,未知]+\s+总计 [\d,未知]+$/u.test(value))))) {
+    state.presentationTextParts.push(value);
+  }
   return true;
+}
+
+function isPresentationMetadata(value: string, notation: boolean): boolean {
+  const visible = normalizeText(value.replace(/<\/?font\b[^>]*>/giu, '')).replace(/\s+/gu, ' ');
+  const duration = '(?:\\d+(?:\\.\\d+)?\\s*(?:ms|s|m|h|秒|分钟|毫秒)\\s*)+';
+  if (new RegExp(`^[✓✔✅●]?\\s*(?:(?:已完成|已失败|已中断|完成|失败)\\s*[·|]\\s*|[·|]\\s*)?(?:耗时[:：]\\s*)?${duration}(?:\\s*[·|]\\s*(?:来源|模型)[:：][^·|]+)*$`, 'iu').test(visible)) return true;
+  return notation && /^(?:[●✓✔✅]?\s*(?:结果已生成|仅文本回复|工具已执行|产物已生成|执行失败|执行中断)\s*)+$/u.test(visible);
 }
 
 function addResourceRef(

@@ -1,11 +1,11 @@
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 
-import type { StreamChatParams, TurnStorageHost } from 'claude-to-im/host';
+import { describeProviderTerminalFailure, describeWorkspaceReviewAvailability, type RuntimeIsolationFailure, type RuntimeIsolationFailureDetail, type RuntimeMcpFailure, type StreamChatParams, type TurnStorageHost } from 'claude-to-im/host';
 import { isDangerousInput, isPathWithinAllowedRoots, splitWorkspacePathList } from 'claude-to-im/policy';
+import { resolveModelApiToolStepLimit } from '@codex-im-suite/contracts/model-api';
 
 import { CTI_HOME, type Config } from './config.js';
 import {
@@ -17,11 +17,16 @@ import {
   type ExecutionRisk,
   inferIgnisFastIntent,
   inferMcpFastIntent,
+  matchDirectMcpToolCall,
 } from './fast-path-intent.js';
 import type { PendingPermissions } from './permission-gateway.js';
-import { OllamaProvider, type LocalModelMessage } from './local-llm-provider.js';
+import { LocalModelRequestError, OllamaProvider, type LocalModelMessage } from './local-llm-provider.js';
 import { McpBridge, type McpManifestRecord } from './mcp-bridge.js';
-import { resolveProviderWorkspace } from './provider-workspace.js';
+import { resolveProviderWorkspace, resolveWorkspaceSandboxMode } from './provider-workspace.js';
+import { runRuntimeShell, RuntimeProcessError } from './runtime-process.js';
+import { makeRuntimeIsolationFailure, WindowsIsolationClientError } from './windows-isolation-client.js';
+import { downloadIgnisAssets, resolveIgnisAssetReference, type IgnisDownloadedAssets } from './ignis-asset-download.js';
+import { exportIsolatedAsset, IsolatedAssetExportError } from './isolated-asset-export.js';
 import type {
   ConservativeRouteDecision,
   LocalRouteProtocolResult,
@@ -36,11 +41,17 @@ import {
   type LocalLlmExecutionSummary,
   type LocalRouterMode,
 } from './local-llm-status.js';
+import { TurnToolExecutor, buildTurnToolAccess, readMcpReadinessFailure } from './turn-tool-executor.js';
+import { buildVisibleToolOutcomeFallback, buildCtiFinalToolResponseEnvelope, collectJsonToolArtifacts, hasRequiredJsonToolArtifacts, type JsonToolRequest, type JsonToolResult } from './local-agent-tool-protocol.js';
+import { parseStrictJsonRecord } from './strict-json-record.js';
 import { sseEvent } from './sse-utils.js';
-import { createRuntimeTurnStorage, stageProviderInputFiles } from './turn-storage.js';
+import { createRuntimeTurnStorage, RuntimeTurnStorage, stageProviderInputFiles } from './turn-storage.js';
+import { createIsolatedLocalToolTurn, IsolatedToolRuntimeSnapshot, readIsolatedToolTerminalFailure, settleIsolatedToolFailure, type IsolatedLocalToolTurn } from './isolated-turn-tools.js';
+import { MAX_SHELL_ARTIFACT_FILES } from './shell-artifact-checkpoint.js';
+import { createToolTurnDeadline, createToolTurnDeadlineFailure, readToolTurnIsolationFailure, type ToolTurnDeadline } from './tool-turn-deadline.js';
 
 type LocalExecutionAction = 'answer_only' | 'run_shell' | 'edit_file' | 'multi_step';
-type LocalExecutionStepType = 'shell_command' | 'read_file' | 'write_file' | 'search_text';
+type LocalExecutionStepType = 'shell_command' | 'shell_artifact' | 'read_file' | 'write_file' | 'search_text';
 
 interface LocalExecutionStepBase {
   type: LocalExecutionStepType;
@@ -48,9 +59,12 @@ interface LocalExecutionStepBase {
   requiresPermission?: boolean;
 }
 
-interface ShellCommandStep extends LocalExecutionStepBase {
-  type: 'shell_command';
-  command: string;
+type ShellCommandStep = LocalExecutionStepBase & { command: string } & (
+  { type: 'shell_command' } | { type: 'shell_artifact'; artifactPaths: string[] }
+);
+
+function isShellStep(step: LocalExecutionStep): step is ShellCommandStep {
+  return step.type === 'shell_command' || step.type === 'shell_artifact';
 }
 
 interface ReadFileStep extends LocalExecutionStepBase {
@@ -86,6 +100,8 @@ interface StepExecutionResult {
   success: boolean;
   output: string;
   isError?: boolean;
+  isolationFailure?: RuntimeIsolationFailureDetail;
+  artifacts?: ReturnType<typeof collectJsonToolArtifacts>;
 }
 
 interface LocalAgentHandleContext {
@@ -111,19 +127,11 @@ interface IgnisSessionState {
 type IgnisSessionStore = Record<string, IgnisSessionState>;
 type IgnisIntent = 'status' | 'skills' | 'result' | 'wait' | 'history' | 'resume' | 'generate';
 
-interface IgnisDownloadedAssets {
-  images: string[];
-  files: string[];
-  links: string[];
-  localFiles: string[];
-  managedArtifactIds?: string[];
-}
-
 interface IgnisAssetPipelineResult {
+  ok: boolean;
   note: string;
   files: string[];
-  links: string[];
-  localFiles: string[];
+  artifactIds: string[];
 }
 
 const SHELL_TIMEOUT_MS = 120_000;
@@ -131,11 +139,8 @@ const MAX_OUTPUT_CHARS = 4000;
 const MAX_SEARCH_RESULTS = 40;
 const IGNIS_SESSION_STATE_PATH = path.join(CTI_HOME, 'runtime', 'ignis-sessions.json');
 const IGNIS_FILE_ID_PATTERN = /\b[A-Za-z0-9_-]{4,}\.(?:png|jpe?g|webp|gif|mp4|mov|glb|gltf|fbx|obj|zip|pdf|md|wav|mp3)\b/gi;
-const IGNIS_CDN_BASE_URL = 'https://cdn-asia.funplus-marketing.ai/ultra';
 const IGNIS_GENERATION_WAIT_MS = Math.max(30_000, Number.parseInt(process.env.CTI_IGNIS_GENERATION_WAIT_MS || '300000', 10) || 300_000);
 const IGNIS_REPLY_FILE_MAX_BYTES = Math.max(1, Number.parseInt(process.env.CTI_IGNIS_REPLY_FILE_MAX_BYTES || String(30 * 1024 * 1024), 10) || 30 * 1024 * 1024);
-const IGNIS_ASSET_PIPELINE_TIMEOUT_MS = Math.max(60_000, Number.parseInt(process.env.CTI_ASSET_PIPELINE_TIMEOUT_MS || '900000', 10) || 900_000);
-const RUNTIME_MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export function resolveIgnisArtifactDirectoryForTurn(
   params: Pick<StreamChatParams, 'sessionId' | 'turnId' | 'sourceMessageId' | 'artifactDirectory'>,
@@ -407,18 +412,6 @@ function makeCtiFinalReply(text: string, assets: IgnisDownloadedAssets = { image
   ].join('\n');
 }
 
-function mimeToExtension(mimeType: string, fileName: string): string {
-  const existing = path.extname(fileName);
-  if (existing) return existing;
-  if (/png/i.test(mimeType)) return '.png';
-  if (/jpe?g/i.test(mimeType)) return '.jpg';
-  if (/webp/i.test(mimeType)) return '.webp';
-  if (/gif/i.test(mimeType)) return '.gif';
-  if (/mp4/i.test(mimeType)) return '.mp4';
-  if (/pdf/i.test(mimeType)) return '.pdf';
-  return '.bin';
-}
-
 function firstNonEmptyLine(text: string): string {
   return text
     .split(/\r?\n/)
@@ -459,23 +452,6 @@ function wantsIgnisAssetZip(prompt: string): boolean {
 
 function isIgnisModelAsset(filePath: string): boolean {
   return /\.(glb|gltf)$/i.test(filePath);
-}
-
-function fileIsSendable(filePath: string): boolean {
-  try {
-    const stat = fs.statSync(filePath);
-    return stat.isFile() && stat.size > 0 && stat.size <= IGNIS_REPLY_FILE_MAX_BYTES;
-  } catch {
-    return false;
-  }
-}
-
-function isIgnisTextureAsset(filePath: string): boolean {
-  return /\.(png|jpe?g|webp|gif|tga|bmp)$/i.test(filePath);
-}
-
-function isIgnisMetadataAsset(filePath: string): boolean {
-  return /(?:^|[\\/])manifest\.json$/i.test(filePath) || /\.(?:mat\.json)$/i.test(filePath);
 }
 
 function extractJsonObject(raw: string): string {
@@ -538,6 +514,7 @@ function tryConvertRipgrepCommand(command: string): SearchTextStep | null {
 
 export class LocalAgentProvider {
   private readonly mcpBridge: McpBridge;
+  private readonly toolExecutor: TurnToolExecutor;
 
   constructor(
     private readonly config: Config,
@@ -546,6 +523,7 @@ export class LocalAgentProvider {
     private readonly turnStorage: TurnStorageHost = createRuntimeTurnStorage(config),
   ) {
     this.mcpBridge = new McpBridge(config);
+    this.toolExecutor = new TurnToolExecutor(this.mcpBridge);
   }
 
   canHandleIgnisFastPath(params: StreamChatParams): boolean {
@@ -575,7 +553,17 @@ export class LocalAgentProvider {
       return { handled: true, fallbackToCodex: false, fallbackReason: 'Ignis MCP manifest missing' };
     }
 
-    const health = await this.ensureIgnisMcpOnline(manifest);
+    // Even status currently may start the service and invoke ignis_skills.
+    // It therefore needs execution admission rather than a file-read grant.
+    const admission = this.toolExecutor.admitMcp(manifest, { access: buildTurnToolAccess(params), signal: params.abortController?.signal }, true);
+    if (admission) {
+      const text = `未完成：Ignis 工作区准入失败（${admission}）。`;
+      this.recordIgnisSummary(mode, false, text);
+      this.emitTerminalResponse(controller, params.sessionId, makeCtiFinalReply(text), true);
+      return { handled: true, fallbackToCodex: false, fallbackReason: text };
+    }
+    const health = await this.ensureIgnisMcpOnline(manifest, params.abortController?.signal);
+    params.abortController?.signal.throwIfAborted();
     if (!health.ok) {
       const text = `Ignis MCP 不可用：${health.message}`;
       this.recordIgnisSummary(mode, false, text);
@@ -584,7 +572,7 @@ export class LocalAgentProvider {
     }
 
     if (intent === 'status') {
-      const reply = await this.buildIgnisStatusReply(manifest, health);
+      const reply = await this.buildIgnisStatusReply(manifest, health, params);
       this.recordIgnisSummary(mode, true, reply);
       this.emitTerminalResponse(controller, params.sessionId, makeCtiFinalReply(reply), false);
       return { handled: true };
@@ -625,7 +613,7 @@ export class LocalAgentProvider {
         args.attachments = attachments;
       }
 
-      const result = await this.mcpBridge.callHttpTool(manifest, toolName, args);
+      const result = await this.callIgnisTurnTool(manifest, toolName, args, params);
       if (!result.ok) throw new Error(result.error || result.content || `${toolName} failed`);
       const resultText = result.content;
       const parsed = parseIgnisToolPayload(resultText);
@@ -634,7 +622,7 @@ export class LocalAgentProvider {
       let timedOut = false;
       let waitMessage = '';
       if (toolName === 'ignis_ask') {
-        const waitResult = await this.waitForIgnisCompletion(manifest, parsed);
+        const waitResult = await this.waitForIgnisCompletion(manifest, parsed, params);
         if (waitResult.payload) {
           finalPayload = waitResult.payload;
           this.updateIgnisSessionState(params.sessionId, finalPayload);
@@ -644,33 +632,33 @@ export class LocalAgentProvider {
       }
       const assets = await this.downloadIgnisAssets(extractIgnisSummary(finalPayload).fileIds, params);
       const pipeline = toolName === 'ignis_ask' && intent === 'generate' && !timedOut && wantsIgnisAssetPipeline(params.prompt)
-        ? await this.runIgnisAssetPipeline(
-            params.prompt,
-            assets,
-            resolveIgnisArtifactDirectoryForTurn(params, this.turnStorage),
-          )
+        ? await this.runIgnisAssetPipeline(params, assets)
         : undefined;
       if (pipeline) {
         assets.files.push(...pipeline.files);
-        assets.links.push(...pipeline.links);
-        assets.localFiles.push(...pipeline.localFiles);
+        assets.managedArtifactIds = pipeline.artifactIds;
       }
+      params.abortController?.signal.throwIfAborted();
       try {
-        assets.managedArtifactIds = registerProviderOutputArtifacts(
+        const originals = registerProviderOutputArtifacts(
           this.turnStorage,
           params,
           uniq(assets.localFiles).filter((filePath) => fs.existsSync(filePath)),
           'ignis',
         );
+        assets.managedArtifactIds = [...(assets.managedArtifactIds ?? []), ...originals];
       } catch (error) {
         console.warn('[local-agent-provider] Ignis artifact registration failed:', error instanceof Error ? error.message : error);
       }
       const replyBase = this.formatIgnisReply(toolName, finalPayload, resultText, { intent, timedOut, waitMessage, assets });
-      const reply = pipeline?.note ? `${replyBase}\n\n${pipeline.note}` : replyBase;
-      this.recordIgnisSummary(mode, true, reply);
-      this.emitTerminalResponse(controller, params.sessionId, makeCtiFinalReply(reply, assets), false);
+      const incomplete = pipeline?.ok === false;
+      const reply = incomplete ? `${pipeline.note}\n\n${replyBase}` : pipeline?.note ? `${replyBase}\n\n${pipeline.note}` : replyBase;
+      this.recordIgnisSummary(mode, !incomplete, reply);
+      this.emitTerminalResponse(controller, params.sessionId, makeCtiFinalReply(reply, assets), incomplete);
       return { handled: true };
     } catch (error) {
+      params.abortController?.signal.throwIfAborted();
+      if (error instanceof RuntimeProcessError) throw error;
       const text = `Ignis 调用失败：${error instanceof Error ? error.message : String(error)}`;
       this.recordIgnisSummary(mode, false, text);
       this.emitTerminalResponse(controller, params.sessionId, makeCtiFinalReply(text), true);
@@ -678,29 +666,39 @@ export class LocalAgentProvider {
     }
   }
 
-  private async ensureIgnisMcpOnline(manifest: McpManifestRecord): Promise<{ ok: boolean; message: string }> {
-    let health = await this.mcpBridge.checkHealth(manifest);
+  private async ensureIgnisMcpOnline(manifest: McpManifestRecord, signal?: AbortSignal): Promise<{ ok: boolean; message: string }> {
+    let health = await this.mcpBridge.checkHealth(manifest, { signal });
     if (health.ok) return health;
-    const start = await this.mcpBridge.startService(manifest);
+    const start = await this.mcpBridge.startService(manifest, { signal });
     if (!start.ok) return { ok: false, message: start.message };
     const deadline = Date.now() + 20000;
     do {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      health = await this.mcpBridge.checkHealth(manifest);
+      await delay(1000, undefined, { signal });
+      health = await this.mcpBridge.checkHealth(manifest, { signal });
       if (health.ok) return health;
     } while (Date.now() < deadline);
     return health.ok ? health : { ok: false, message: health.message || start.message };
   }
 
-  private async buildIgnisStatusReply(manifest: McpManifestRecord, health: { ok: boolean; message: string }): Promise<string> {
+  private async callIgnisTurnTool(manifest: McpManifestRecord, tool: string, args: Record<string, unknown>, params: StreamChatParams, timeoutMs?: number) {
+    const result = await this.toolExecutor.execute({ action: 'tool_request', tool: 'mcp_call', args: {
+      manifestHint: manifest.id, tool, arguments: args,
+    } }, { access: buildTurnToolAccess(params), signal: params.abortController?.signal, timeoutMs });
+    const data = result.data as { result?: unknown } | undefined;
+    return { ok: result.ok, content: typeof data?.result === 'string' ? data.result : '', error: result.error };
+  }
+
+  private async buildIgnisStatusReply(manifest: McpManifestRecord, health: { ok: boolean; message: string }, params: StreamChatParams): Promise<string> {
     let tools: string[] = [];
     let cliOk = false;
     let cliError = '';
     try {
-      tools = await this.mcpBridge.listHttpTools(manifest);
-      await this.mcpBridge.callHttpTool(manifest, 'ignis_skills', { limit: 1 });
+      tools = await this.toolExecutor.listMcpTools(manifest, { access: buildTurnToolAccess(params), signal: params.abortController?.signal });
+      const result = await this.callIgnisTurnTool(manifest, 'ignis_skills', { limit: 1 }, params);
+      if (!result.ok) throw new Error(result.error || 'Ignis status tool failed');
       cliOk = true;
     } catch (error) {
+      params.abortController?.signal.throwIfAborted();
       cliError = error instanceof Error ? error.message : String(error);
     }
 
@@ -719,6 +717,7 @@ export class LocalAgentProvider {
   private async waitForIgnisCompletion(
     manifest: McpManifestRecord,
     submittedPayload: unknown,
+    params: StreamChatParams,
   ): Promise<{ payload?: unknown; timedOut: boolean; message?: string }> {
     const summary = extractIgnisSummary(submittedPayload);
     const turnId = summary.turnIds[0];
@@ -726,13 +725,14 @@ export class LocalAgentProvider {
     const submitStatus = getIgnisStatus(submittedPayload);
     if (submitStatus && isIgnisTerminalStatus(submitStatus)) return { payload: submittedPayload, timedOut: false };
     try {
-      const waitResult = await this.mcpBridge.callHttpTool(manifest, 'ignis_wait', {
+      const waitResult = await this.callIgnisTurnTool(manifest, 'ignis_wait', {
         turn_id: turnId,
         timeout_ms: IGNIS_GENERATION_WAIT_MS,
-      });
+      }, params, IGNIS_GENERATION_WAIT_MS + 5000);
       if (!waitResult.ok) throw new Error(waitResult.error || waitResult.content || 'ignis_wait failed');
       return { payload: parseIgnisToolPayload(waitResult.content), timedOut: false };
     } catch (error) {
+      params.abortController?.signal.throwIfAborted();
       return {
         timedOut: true,
         message: error instanceof Error ? error.message : String(error),
@@ -741,175 +741,34 @@ export class LocalAgentProvider {
   }
 
   private async downloadIgnisAssets(fileIds: string[], params: StreamChatParams): Promise<IgnisDownloadedAssets> {
-    const assets: IgnisDownloadedAssets = { images: [], files: [], links: [], localFiles: [] };
-    const assetDir = resolveIgnisArtifactDirectoryForTurn(params, this.turnStorage);
-    fs.mkdirSync(assetDir, { recursive: true });
-    for (const fileId of uniq(fileIds).slice(0, 8)) {
-      const url = /^https?:\/\//i.test(fileId) ? fileId : `${IGNIS_CDN_BASE_URL}/${fileId}`;
-      try {
-        const response = await fetch(url);
-        if (!response.ok) continue;
-        const contentType = response.headers.get('content-type') || '';
-        const safeName = fileId.split(/[\\/]/).pop()?.replace(/[^a-zA-Z0-9._-]+/g, '-') || `asset-${crypto.randomBytes(4).toString('hex')}`;
-        const ext = path.extname(safeName) || mimeToExtension(contentType, safeName);
-        const outputPath = path.join(assetDir, safeName.endsWith(ext) ? safeName : `${safeName}${ext}`);
-        fs.writeFileSync(outputPath, Buffer.from(await response.arrayBuffer()));
-        assets.localFiles.push(outputPath);
-        if (/\.(png|jpe?g|webp|gif)$/i.test(outputPath) || /^image\//i.test(contentType)) {
-          assets.images.push(outputPath);
-        } else if (fs.statSync(outputPath).size > IGNIS_REPLY_FILE_MAX_BYTES) {
-          assets.links.push(url);
-        } else {
-          assets.files.push(outputPath);
-        }
-      } catch {
-        // Keep the URL in the text even if local download fails.
-        assets.links.push(url);
-      }
-    }
-    return assets;
+    return downloadIgnisAssets({ fileIds, assetDirectory: resolveIgnisArtifactDirectoryForTurn(params, this.turnStorage),
+      deliveryLimit: IGNIS_REPLY_FILE_MAX_BYTES, signal: params.abortController?.signal });
   }
 
-  private async runIgnisAssetPipeline(
-    prompt: string,
-    assets: IgnisDownloadedAssets,
-    artifactDirectory: string,
-  ): Promise<IgnisAssetPipelineResult> {
-    const sourceGlb = [...assets.localFiles, ...assets.files].reverse().find(isIgnisModelAsset);
-    if (!sourceGlb) {
-      return {
-        note: '模型拆分未执行：本次 Ignis 结果里没有可处理的 GLB/GLTF 文件。',
-        files: [],
-        links: [],
-        localFiles: [],
-      };
-    }
-
-    const packageZip = wantsIgnisAssetZip(prompt);
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const sourceName = path.basename(sourceGlb, path.extname(sourceGlb)).replace(/[^a-zA-Z0-9._-]+/g, '-');
-    const outputRoot = path.join(artifactDirectory, 'asset-pipeline', `${sourceName}-${stamp}`);
+  private async runIgnisAssetPipeline(params: StreamChatParams, assets: IgnisDownloadedAssets): Promise<IgnisAssetPipelineResult> {
+    const signal = params.abortController?.signal;
+    signal?.throwIfAborted();
+    const source = [...assets.localFiles].reverse().find(isIgnisModelAsset);
+    const turnId = params.turnId || params.sourceMessageId;
+    const incomplete = (note: string): IgnisAssetPipelineResult => ({ ok: false, note, files: [], artifactIds: [] });
+    if (!source) return incomplete('未完成 FBX/贴图拆分：本轮没有可处理的 GLB/GLTF 文件。');
+    if (!turnId || !(this.turnStorage instanceof RuntimeTurnStorage))
+      return incomplete('未完成 FBX/贴图拆分：无法绑定本轮隔离产物。');
     try {
-      const scriptPath = this.resolveAssetPipelineScript();
-      const args = [
-        '-NoLogo',
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        scriptPath,
-        '-SourceGlb',
-        sourceGlb,
-        '-OutputRoot',
-        outputRoot,
-      ];
-      if (packageZip) args.push('-PackageZip');
-      const result = await this.runPowerShellFile(args, path.dirname(scriptPath), IGNIS_ASSET_PIPELINE_TIMEOUT_MS);
-      if (result.exitCode !== 0) {
-        throw new Error(firstNonEmptyLine(result.output) || `导出脚本退出码 ${result.exitCode}`);
-      }
-      const parsed = JSON.parse(extractJsonObject(result.output)) as {
-        ok?: boolean;
-        outputRoot?: string;
-        fbxPath?: string;
-        textureCount?: number;
-        files?: Array<{ path?: string; relativePath?: string; length?: number }>;
-        zipPath?: string | null;
-      };
-      if (!parsed.ok) throw new Error('导出脚本没有返回成功状态');
-
-      const sendFiles: string[] = [];
-      const localOnly: string[] = [];
-      const exportedFiles = (parsed.files || [])
-        .map((item) => item.path || '')
-        .filter(Boolean)
-        .filter((filePath) => !/\.(?:glb|gltf)$/i.test(filePath))
-        .filter((filePath) => !isIgnisMetadataAsset(filePath));
-      const preferredFiles = uniq([
-        ...(parsed.fbxPath ? [parsed.fbxPath] : []),
-        ...exportedFiles.filter((filePath) => isIgnisTextureAsset(filePath) && /[\\/]unity[\\/]Textures[\\/]/i.test(filePath)),
-        ...exportedFiles.filter((filePath) => isIgnisTextureAsset(filePath) && !/[\\/]unity[\\/]Textures[\\/]/i.test(filePath)),
-      ]);
-
-      if (packageZip && parsed.zipPath) {
-        if (fileIsSendable(parsed.zipPath)) sendFiles.push(parsed.zipPath);
-        else localOnly.push(parsed.zipPath);
-      } else {
-        for (const filePath of preferredFiles.slice(0, 30)) {
-          if (fileIsSendable(filePath)) sendFiles.push(filePath);
-          else localOnly.push(filePath);
-        }
-      }
-
-      const lines = [
-        '模型已拆分为 FBX 和贴图。',
-        `导出目录: ${parsed.outputRoot || outputRoot}`,
-      ];
-      if (parsed.fbxPath) lines.push(`FBX: ${parsed.fbxPath}`);
-      lines.push(`贴图: ${parsed.textureCount || 0} 个`);
-      if (sendFiles.length > 0) lines.push(`已准备回传: ${sendFiles.length} 个文件`);
-      if (localOnly.length > 0) {
-        lines.push('以下文件超过飞书单文件上传限制，请从本机路径取用：');
-        lines.push(...localOnly.slice(0, 6));
-      }
-
-      return {
-        note: lines.join('\n'),
-        files: sendFiles,
-        links: [],
-        localFiles: uniq([...sendFiles, ...localOnly]),
-      };
+      const exported = await exportIsolatedAsset({ config: this.config, storage: this.turnStorage, sessionId: params.sessionId,
+        turnId, source, packageZip: wantsIgnisAssetZip(params.prompt), signal });
+      const files = exported.artifacts.filter(item => item.sizeBytes <= IGNIS_REPLY_FILE_MAX_BYTES).slice(0, 30).map(item => item.filePath);
+      const retained = exported.artifacts.length - files.length;
+      return { ok: true, files, artifactIds: exported.artifacts.map(item => item.id),
+        note: `模型已在隔离环境拆分为 FBX 和 ${exported.textureCount} 张贴图。`
+          + (retained ? `另有 ${retained} 件产物保留在本机产物库。` : '') };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      return {
-        note: `模型已生成，但 FBX/贴图拆分失败：${truncateText(message, 500)}`,
-        files: [],
-        links: [],
-        localFiles: [],
-      };
+      signal?.throwIfAborted();
+      const unavailable = error instanceof IsolatedAssetExportError && error.code === 'unavailable';
+      return incomplete(unavailable
+        ? '未完成 FBX/贴图拆分：未配置可用的隔离 Blender 导出器。Ignis 原始文件已保留。'
+        : '未完成 FBX/贴图拆分：隔离导出未通过进程或产物校验。Ignis 原始文件已保留。');
     }
-  }
-
-  private resolveAssetPipelineScript(): string {
-    const candidates = [
-      process.env.CTI_ASSET_PIPELINE_SCRIPT || '',
-      process.env.CODEX_IM_SUITE_ROOT ? path.join(process.env.CODEX_IM_SUITE_ROOT, 'scripts', 'export-glb-asset-package.ps1') : '',
-      path.join(process.cwd(), 'scripts', 'export-glb-asset-package.ps1'),
-      path.resolve(process.cwd(), '..', '..', 'scripts', 'export-glb-asset-package.ps1'),
-      path.resolve(RUNTIME_MODULE_DIR, '..', 'scripts', 'export-glb-asset-package.ps1'),
-      path.resolve(RUNTIME_MODULE_DIR, '..', '..', 'scripts', 'export-glb-asset-package.ps1'),
-    ].filter(Boolean);
-    const hit = candidates.find((candidate) => fs.existsSync(candidate));
-    if (hit) return hit;
-    throw new Error(`未找到 GLB 资产导出脚本：${candidates.join('; ')}`);
-  }
-
-  private async runPowerShellFile(args: string[], cwd: string, timeoutMs: number): Promise<{ exitCode: number; output: string }> {
-    return new Promise((resolve, reject) => {
-      const child = spawn('powershell.exe', args, {
-        cwd,
-        env: process.env,
-        windowsHide: true,
-      });
-      let stdout = '';
-      let stderr = '';
-      const timer = setTimeout(() => {
-        child.kill();
-      }, timeoutMs);
-      child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
-      child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-      child.on('error', (error) => {
-        clearTimeout(timer);
-        reject(error);
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        resolve({
-          exitCode: code ?? 1,
-          output: [stdout.trim(), stderr.trim()].filter(Boolean).join('\n'),
-        });
-      });
-    });
   }
 
   private buildIgnisToolCall(params: StreamChatParams, intent: IgnisIntent | null): { toolName: string; args: Record<string, unknown> } {
@@ -1049,16 +908,16 @@ export class LocalAgentProvider {
       console.warn('[local-agent-provider] Ignis replay artifact registration failed:', error instanceof Error ? error.message : error);
     }
     const deliveredCount = assets.images.length + assets.files.length;
-    const lines = ['Ignis 上次结果已回传。'];
+    const lines = ['Ignis 上次结果：'];
     if (deliveredCount > 0) {
-      lines.push(`已回传文件: ${deliveredCount} 个`);
+      lines.push(`已准备附件: ${deliveredCount} 个`);
     }
     if (assets.links.length > 0) {
-      lines.push('部分文件超过飞书单文件上传限制，下载链接：');
+      lines.push('未附上的文件可通过以下链接获取：');
       lines.push(...uniq(assets.links).slice(0, 4));
     } else if (selectedFileIds.length > 0 && deliveredCount === 0) {
-      lines.push('生成文件链接：');
-      lines.push(...selectedFileIds.slice(0, 4).map((id) => `${IGNIS_CDN_BASE_URL}/${id}`));
+      const links = selectedFileIds.map(id => resolveIgnisAssetReference(id)?.url).filter((url): url is string => Boolean(url)).slice(0, 4);
+      if (links.length) lines.push('生成文件链接：', ...links);
     }
     if (assets.managedArtifactIds?.length) {
       lines.push('受管产物 ID：');
@@ -1084,29 +943,27 @@ export class LocalAgentProvider {
     const deliveredCount = (options.assets?.images.length || 0) + (options.assets?.files.length || 0);
     const label = options.timedOut
       ? 'Ignis 已提交，仍在生成中。'
-      : toolName === 'ignis_ask' && status === 'completed' && deliveredCount > 0
-        ? 'Ignis 已完成，文件已回传。'
       : toolName === 'ignis_ask' && status === 'completed'
-        ? 'Ignis 已完成。'
+        ? 'Ignis 云端生成已完成。'
         : toolName === 'ignis_ask'
           ? 'Ignis 任务已提交。'
           : toolName === 'ignis_wait'
             ? 'Ignis 等待完成。'
             : toolName === 'ignis_result' && (deliveredCount > 0 || summary.fileIds.length > 0)
-              ? 'Ignis 上次结果已回传。'
+              ? 'Ignis 上次结果：'
               : toolName === 'ignis_result'
                 ? 'Ignis 结果如下。'
               : 'Ignis 调用完成。';
     lines.push(label);
     if (deliveredCount > 0) {
-      lines.push(`已回传文件: ${deliveredCount} 个`);
+      lines.push(`已准备附件: ${deliveredCount} 个`);
     }
     if (options.assets?.links.length) {
-      lines.push('部分文件超过飞书单文件上传限制，下载链接：');
+      lines.push('未附上的文件可通过以下链接获取：');
       lines.push(...uniq(options.assets.links).slice(0, 4));
     } else if (summary.fileIds.length > 0 && deliveredCount === 0) {
-      lines.push('生成文件链接：');
-      lines.push(...summary.fileIds.slice(0, 4).map((id) => `${IGNIS_CDN_BASE_URL}/${id}`));
+      const links = summary.fileIds.map(id => resolveIgnisAssetReference(id)?.url).filter((url): url is string => Boolean(url)).slice(0, 4);
+      if (links.length) lines.push('生成文件链接：', ...links);
     }
     if (options.assets?.managedArtifactIds?.length) {
       lines.push('受管产物 ID：');
@@ -1247,67 +1104,8 @@ export class LocalAgentProvider {
     return this.handleMcpBridgeFastPathV2(controller, params, mode);
   }
 
-  private async handleLegacyMcpBridgeFastPath(
-    controller: ReadableStreamDefaultController<string>,
-    params: StreamChatParams,
-    mode: LocalRouterMode,
-  ): Promise<LocalAgentHandleResult> {
-    const manifest = this.resolveMcpManifest(params.prompt);
-    if (!manifest) {
-      return {
-        handled: true,
-        fallbackToCodex: false,
-        fallbackReason: '未识别目标 MCP',
-      };
-    }
-
-    const prompt = params.prompt.toLowerCase();
-    if (/(启动|拉起|连接)/i.test(prompt)) {
-      const start = await this.mcpBridge.startService(manifest);
-      const health = await this.mcpBridge.checkHealth(manifest);
-      const text = start.ok
-        ? `${manifest.displayName || manifest.id} 启动检查完成。\n${health.message}`
-        : `${manifest.displayName || manifest.id} 启动失败：${start.message}`;
-      this.emitTerminalResponse(controller, params.sessionId, text, !start.ok);
-      return { handled: true };
-    }
-
-    if (/(停止|关闭)/i.test(prompt)) {
-      const stop = await this.mcpBridge.stopService(manifest);
-      const text = stop.ok
-        ? `${manifest.displayName || manifest.id} 已停止。`
-        : `${manifest.displayName || manifest.id} 停止失败：${stop.message}`;
-      this.emitTerminalResponse(controller, params.sessionId, text, !stop.ok);
-      return { handled: true };
-    }
-
-    if (/(工具列表|列出.*工具|有哪些工具|tools\/list)/i.test(prompt)) {
-      if (manifest.type !== 'http') {
-        this.emitTerminalResponse(controller, params.sessionId, `${manifest.displayName || manifest.id} 当前是 stdio MCP。第一版本地桥接已支持启动/健康检查，但还没有直接读取工具列表。`, false);
-        return { handled: true };
-      }
-      const tools = await this.mcpBridge.listHttpTools(manifest);
-      this.emitTerminalResponse(controller, params.sessionId, tools.length > 0 ? `${manifest.displayName || manifest.id} 可用工具：\n${tools.join('\n')}` : `${manifest.displayName || manifest.id} 没有返回工具列表。`, false);
-      return { handled: true };
-    }
-
-    const parsedCall = this.parseHttpToolCall(params.prompt, manifest);
-    if (parsedCall) {
-      if (manifest.type !== 'http') {
-        this.emitTerminalResponse(controller, params.sessionId, `${manifest.displayName || manifest.id} 当前是 stdio MCP。第一版本地桥接还不支持直接 tool call。`, true);
-        return { handled: true };
-      }
-      const result = await this.mcpBridge.callHttpTool(manifest, parsedCall.toolName, parsedCall.args);
-      this.emitTerminalResponse(controller, params.sessionId, truncateText(result.content, 3000), !result.ok);
-      return { handled: true };
-    }
-
-    const health = await this.mcpBridge.checkHealth(manifest);
-    this.emitTerminalResponse(controller, params.sessionId, `${manifest.displayName || manifest.id} 状态：${health.message}`, !health.ok && mode === 'local_only');
-    return { handled: true };
-  }
-
   canHandleFastPath(params: StreamChatParams, conservative: ConservativeRouteDecision): boolean {
+    if (params.executionRequirement?.kind === 'artifact_required') return false;
     if (!conservative.useLocal) return false;
     const assessment = assessExecutorInteraction(params.prompt);
     if (assessment.interactionIntent === 'explain') return false;
@@ -1319,6 +1117,7 @@ export class LocalAgentProvider {
     params: StreamChatParams,
     context: LocalAgentHandleContext,
   ): Promise<LocalAgentHandleResult> {
+    if (params.executionRequirement?.kind === 'artifact_required') return { handled: false };
     const plan = this.buildFastPlan(params, context.conservative);
     if (!plan) return { handled: false };
     return this.executePlan(controller, params, context, plan);
@@ -1328,19 +1127,23 @@ export class LocalAgentProvider {
     controller: ReadableStreamDefaultController<string>,
     params: StreamChatParams,
     context: LocalAgentHandleContext,
+    deadline?: ToolTurnDeadline,
   ): Promise<LocalAgentHandleResult> {
     const route = context.route;
     if (!route) return { handled: false };
     if (!this.shouldAttemptPlannedExecution(params, route)) return { handled: false };
 
-    const fastPlan = this.buildFastPlan(params, context.conservative);
+    const fastPlan = params.executionRequirement?.kind === 'artifact_required' ? null : this.buildFastPlan(params, context.conservative);
     if (fastPlan) {
       return this.executePlan(controller, params, context, fastPlan);
     }
 
-    const planned = await this.planWithModel(params, route).catch((error) => ({
-      error: error instanceof Error ? error.message : String(error),
-    }));
+    const runtimeManifestSnapshot = this.config.toolIsolationMode === 'windows_appcontainer'
+      ? new IsolatedToolRuntimeSnapshot(this.config.toolRuntimeManifestPath) : undefined;
+    const planned = await this.planWithModel(params, route, runtimeManifestSnapshot).catch((error) => {
+      if (params.abortController?.signal.aborted) throw new LocalModelRequestError('cancelled');
+      return { error: error instanceof Error ? error.message : String(error) };
+    });
     if ('error' in planned) {
       return {
         handled: false,
@@ -1348,7 +1151,33 @@ export class LocalAgentProvider {
         fallbackReason: `本地执行计划生成失败：${planned.error}`,
       };
     }
-    return this.executePlan(controller, params, context, planned);
+    return this.executePlan(controller, params, context, planned, runtimeManifestSnapshot, deadline);
+  }
+
+  /** Explicit local-only route. Once selected, a planner failure cannot switch sources. */
+  async handleSelectedShellArtifactPlan(controller: ReadableStreamDefaultController<string>, params: StreamChatParams,
+    conservative: ConservativeRouteDecision): Promise<LocalAgentHandleResult> {
+    if (!this.allowsShellArtifacts(params)) return { handled: false };
+    const deadline = createToolTurnDeadline(this.config.bridgeProcessingTimeoutMs, params.abortController?.signal);
+    const route: LocalRouteProtocolResult = { decision: LOCAL_PROFILE_DECISION, taskKind: 'tool_request',
+      reason: '本地隔离命令产物', canAnswerLocally: false, needsCodex: false, compressedPrompt: params.prompt,
+      compressedHistory: '', suggestedReplyMode: 'concise', safetyFlags: [] };
+    try {
+      const executed = await this.handleRoutedExecution(controller, { ...params, abortController: deadline.controller },
+        { mode: 'local_only', conservative, route }, deadline);
+      if (executed.handled) return executed;
+      const failure = { kind: 'runtime_tool_plan', phase: 'planning', reason: 'plan_rejected' } as const;
+      params.onProviderTerminalFailure?.(failure);
+      this.emitTerminalResponse(controller, params.sessionId, `未完成：${describeProviderTerminalFailure(failure)}。`, true);
+    } catch (error) {
+      if (params.abortController?.signal.aborted) throw new RuntimeProcessError('cancelled');
+      const failure = readToolTurnIsolationFailure(error, deadline.expired, false)
+        ?? (deadline.expired ? createToolTurnDeadlineFailure('compatible_api_turn', deadline) : undefined);
+      if (!failure) throw error;
+      params.onProviderTerminalFailure?.(failure);
+      this.emitTerminalResponse(controller, params.sessionId, `未完成：${describeProviderTerminalFailure(failure)}。`, true);
+    } finally { deadline.dispose(); }
+    return { handled: true };
   }
 
   private shouldAttemptPlannedExecution(params: StreamChatParams, route: LocalRouteProtocolResult): boolean {
@@ -1358,6 +1187,14 @@ export class LocalAgentProvider {
     if (assessment.executionRisk === 'mutating') return canExecuteMutatingFastPath(assessment);
     if (route.taskKind === 'repo_query' || route.taskKind === 'tool_request' || route.taskKind === 'script_draft') return true;
     return assessment.executionRisk === 'read_only' || canExecuteMutatingFastPath(assessment);
+  }
+
+  private allowsShellArtifacts(params: StreamChatParams): boolean {
+    const requirement = params.executionRequirement;
+    if (this.config.toolIsolationMode !== 'windows_appcontainer' || requirement?.kind !== 'artifact_required'
+      || !params.workspacePlan || params.files?.length || resolveWorkspaceSandboxMode(params, 'workspace-write') === 'read-only') return false;
+    const families = requirement.requiredToolFamilies.map(value => value.trim().toLowerCase());
+    return families.includes('shell') && families.every(value => ['artifact', 'filesystem', 'shell', 'tool'].includes(value));
   }
 
   private buildFastPlan(
@@ -1467,36 +1304,28 @@ export class LocalAgentProvider {
     return null;
   }
 
-  private resolveMcpManifest(prompt: string): McpManifestRecord | null {
-    return this.mcpBridge.resolveManifestFromPrompt(prompt);
-  }
-
-  private parseHttpToolCall(prompt: string, manifest: McpManifestRecord): { toolName: string; args: Record<string, unknown> } | null {
-    const match = prompt.match(/调用\s+.*?mcp\s*工具\s+([A-Za-z0-9_:-]+)\s*(?:参数|params?)\s*([\s\S]+)$/i);
-    if (!match) return null;
-    const toolName = match[1].trim();
-    const rawArgs = match[2].trim();
-    try {
-      const parsed = JSON.parse(rawArgs);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('参数必须是 JSON 对象');
-      }
-      return { toolName, args: parsed as Record<string, unknown> };
-    } catch (error) {
-      throw new Error(`${manifest.displayName || manifest.id} 工具参数 JSON 解析失败：${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  private async planWithModel(params: StreamChatParams, route: LocalRouteProtocolResult): Promise<LocalExecutionPlan> {
+  private async planWithModel(params: StreamChatParams, route: LocalRouteProtocolResult,
+    runtimeManifestSnapshot?: IsolatedToolRuntimeSnapshot): Promise<LocalExecutionPlan> {
+    params.abortController?.signal.throwIfAborted();
+    const isolatedFileOnly = !!runtimeManifestSnapshot
+      && (!params.workspacePlan || resolveWorkspaceSandboxMode(params, 'workspace-write') === 'read-only');
+    const shellArtifacts = this.allowsShellArtifacts(params);
     const messages: LocalModelMessage[] = [
       {
         role: 'system',
         content: [
           '你是本地执行计划器。',
+          runtimeManifestSnapshot?.describePlanningEnvironment(!isolatedFileOnly),
+          runtimeManifestSnapshot && !isolatedFileOnly
+            ? 'LocalAgent shell_command uses Windows PowerShell with the CTI: drive bound to this turn workspace copy. For external programs, wait for the child and verify its exit code and expected output before using the result.' : '',
           '只输出一个严格 JSON 对象，不要输出 Markdown，不要解释。',
           '允许的 action: answer_only | run_shell | edit_file | multi_step',
-          '允许的 step.type: shell_command | read_file | write_file | search_text',
-          '如果请求涉及 Unity、Blender、MCP、飞书文档、图片、附件、跨群发送，必须让 steps 为空并 action=answer_only。',
+          isolatedFileOnly ? '允许的 step.type: read_file | search_text'
+            : `允许的 step.type: shell_command | read_file | write_file | search_text${shellArtifacts ? ' | shell_artifact' : ''}`,
+          '如果请求涉及 Unity、Blender、MCP、飞书文档、输入附件、跨群发送，必须让 steps 为空并 action=answer_only。',
+          shellArtifacts
+            ? `用 shell_artifact 生成需交付的文件，填写 command 和 artifactPaths（相对于本轮工作目录；整轮最多 ${MAX_SHELL_ARTIFACT_FILES} 个文件和 ${resolveModelApiToolStepLimit(this.config.localAiToolStepLimit)} 步）。每个声明文件必须在该步新建或改变，后续步骤可读取前一步结果。普通 shell_command 的退出码不能证明附件已生成。`
+            : '如果请求涉及生成图片或附件，必须让 steps 为空并 action=answer_only。',
           '不要伪造任何执行结果；这里只生成计划。',
           '如果是 shell_command，只写可直接执行的命令本体，不要包代码块。',
           '读取文件必须优先用 read_file，搜索文本必须优先用 search_text；不要为了读取或搜索生成 rg、grep、findstr、Get-ChildItem、Select-String 这类 shell_command。',
@@ -1515,19 +1344,24 @@ export class LocalAgentProvider {
 
     const response = await this.localProvider.complete(messages, {
       temperature: 0,
-      maxTokens: 512,
+      maxTokens: shellArtifacts ? 2048 : 512,
       timeoutMs: Math.max(8000, this.config.localLlmRouterTimeoutMs || 30000),
+      signal: params.abortController?.signal,
     });
-    return this.parsePlan(response.text, route.taskKind);
+    return this.parsePlan(response.text, route.taskKind, shellArtifacts);
   }
 
-  private parsePlan(rawText: string, fallbackTaskKind: LocalTaskKind): LocalExecutionPlan {
-    const parsed = JSON.parse(extractJsonObject(rawText)) as Partial<LocalExecutionPlan>;
+  private parsePlan(rawText: string, fallbackTaskKind: LocalTaskKind, strictArtifactPlan = false): LocalExecutionPlan {
+    const parsed = (strictArtifactPlan ? parseStrictJsonRecord(Buffer.from(rawText, 'utf8'))
+      : JSON.parse(extractJsonObject(rawText))) as Partial<LocalExecutionPlan>;
+    if (strictArtifactPlan && (!Array.isArray(parsed.steps) || parsed.steps.length > resolveModelApiToolStepLimit(this.config.localAiToolStepLimit))) {
+      throw new Error('隔离产物计划步骤无效');
+    }
     const action = (parsed.action || 'answer_only') as LocalExecutionAction;
     if (!['answer_only', 'run_shell', 'edit_file', 'multi_step'].includes(action)) {
       throw new Error('执行计划 action 非法');
     }
-    const steps = Array.isArray(parsed.steps) ? parsed.steps.map((step) => this.normalizeStep(step)) : [];
+    const steps = Array.isArray(parsed.steps) ? parsed.steps.map((step) => this.normalizeStep(step, strictArtifactPlan)) : [];
     const reason = truncateText(String(parsed.reason || '本地模型未提供原因'), 180);
     return {
       action,
@@ -1539,11 +1373,19 @@ export class LocalAgentProvider {
     };
   }
 
-  private normalizeStep(rawStep: unknown): LocalExecutionStep {
+  private normalizeStep(rawStep: unknown, strictArtifactPlan = false): LocalExecutionStep {
     if (!rawStep || typeof rawStep !== 'object') throw new Error('执行计划步骤非法');
     const step = rawStep as Record<string, unknown>;
     const type = String(step.type || '');
     switch (type) {
+      case 'shell_artifact':
+        if (typeof step.command !== 'string' || !step.command.trim() || !Array.isArray(step.artifactPaths)
+          || !step.artifactPaths.length || step.artifactPaths.length > MAX_SHELL_ARTIFACT_FILES
+          || !step.artifactPaths.every(file => typeof file === 'string' && file.trim() && file.length <= 4096)) {
+          throw new Error('shell_artifact 需要命令和明确的输出文件');
+        }
+        return { type, command: step.command.trim(), artifactPaths: step.artifactPaths as string[],
+          reason: typeof step.reason === 'string' ? step.reason : undefined, requiresPermission: true };
       case 'shell_command':
         if (typeof step.command !== 'string' || !step.command.trim()) throw new Error('shell_command 缺少 command');
         {
@@ -1554,7 +1396,7 @@ export class LocalAgentProvider {
           type,
           command: step.command.trim(),
           reason: typeof step.reason === 'string' ? step.reason : undefined,
-          requiresPermission: step.requiresPermission !== false,
+          requiresPermission: strictArtifactPlan || step.requiresPermission !== false,
         };
       case 'read_file':
         if (typeof step.path !== 'string' || !step.path.trim()) throw new Error('read_file 缺少 path');
@@ -1593,6 +1435,8 @@ export class LocalAgentProvider {
     params: StreamChatParams,
     context: LocalAgentHandleContext,
     plan: LocalExecutionPlan,
+    runtimeManifestSnapshot?: IsolatedToolRuntimeSnapshot,
+    deadline?: ToolTurnDeadline,
   ): Promise<LocalAgentHandleResult> {
     if (!this.isPlanAllowed(plan, params)) {
       return {
@@ -1601,6 +1445,12 @@ export class LocalAgentProvider {
         fallbackReason: `本地执行计划不被允许：${plan.reason}`,
       };
     }
+
+    if (deadline) deadline.phase = 'execution';
+    const localTurn = createIsolatedLocalToolTurn(this.config, params, undefined, {
+      shell: plan.steps.some(isShellStep), mcpManifestIds: [],
+    }, { runtimeManifestSnapshot, requireDiskCleanup: !!deadline });
+    if (localTurn) return this.executeIsolatedPlan(controller, params, context, plan, localTurn);
 
     const results: StepExecutionResult[] = [];
     const workingDirectory = this.resolveWorkingDirectory(params);
@@ -1615,11 +1465,14 @@ export class LocalAgentProvider {
 
     try {
       for (const step of plan.steps) {
+        if (params.abortController?.signal.aborted) throw new RuntimeProcessError('cancelled');
         const stepResult = await this.executeStep(controller, params, workingDirectory, step);
+        if (params.abortController?.signal.aborted) throw new RuntimeProcessError('cancelled');
         results.push(stepResult);
         if (!stepResult.success) break;
       }
     } catch (error) {
+      if (params.abortController?.signal.aborted || error instanceof RuntimeProcessError) throw error;
       const reason = error instanceof Error ? error.message : String(error);
       appendLocalLlmExecutionSummary(this.config, this.makeExecutionSummary(plan, false, reason), {
         executionFailures: this.readExecutionFailures() + 1,
@@ -1648,15 +1501,120 @@ export class LocalAgentProvider {
     return { handled: true };
   }
 
+  private async executeIsolatedPlan(
+    controller: ReadableStreamDefaultController<string>, params: StreamChatParams,
+    context: LocalAgentHandleContext, plan: LocalExecutionPlan, localTurn: IsolatedLocalToolTurn,
+  ): Promise<LocalAgentHandleResult> {
+    const results: StepExecutionResult[] = [];
+    let files: string[] = [];
+    type FailurePhase = 'execution' | 'artifacts' | 'cleanup';
+    let phase: FailurePhase = 'execution';
+    let failure: FailurePhase | undefined;
+    let nativeFailure: RuntimeIsolationFailure | undefined;
+    try {
+      const access = buildTurnToolAccess(params);
+      if (!params.workspacePlan || !access.workingDirectory) throw new Error('isolated_workspace_missing');
+      controller.enqueue(sseEvent('status', { provider: 'local_executor', isolation: 'windows_appcontainer', stepCount: plan.steps.length }));
+      for (const step of plan.steps) {
+        params.abortController?.signal.throwIfAborted();
+        const result = await this.executeStep(controller, params, access.workingDirectory, step, localTurn);
+        results.push(result); if (!result.success) break;
+      }
+      const failed = results.find(result => !result.success);
+      phase = 'artifacts';
+      files = failed ? [] : await localTurn.collectWorkspaceFiles(plan.steps.filter((step): step is WriteFileStep => step.type === 'write_file').map(step => step.path), access);
+    } catch {
+      failure = phase;
+    } finally {
+      // Native execution records and profile cleanup are authoritative. Summary
+      // telemetry below must not relabel a successfully cleaned execution.
+      try { await localTurn.close(); } catch (error) {
+        if (!(error instanceof WindowsIsolationClientError) || !error.cleanupConfirmed || error.code === 'cleanup_failed') {
+          failure = 'cleanup';
+        } else {
+          failure ??= 'execution';
+          if (failure === 'execution') nativeFailure = makeRuntimeIsolationFailure(error);
+        }
+      }
+    }
+    if (params.abortController?.signal.aborted) {
+      if (failure === 'cleanup') throw new WindowsIsolationClientError('cleanup_failed', false);
+      throw new RuntimeProcessError('cancelled');
+    }
+    const failed = results.find(result => !result.success);
+    const artifacts = {
+      images: [...new Set(results.flatMap(result => result.artifacts?.images ?? []))],
+      files: [...new Set([...files, ...results.flatMap(result => result.artifacts?.files ?? [])])],
+    };
+    const settledDetail = failure ? undefined : failed
+      ? failed.isolationFailure ?? (localTurn.hasAttemptedWorkspaceMutation() ? { reason: 'execution_incomplete' as const } : undefined)
+      : !hasRequiredJsonToolArtifacts(params.executionRequirement?.kind, artifacts) ? { reason: 'artifact_missing' as const } : undefined;
+    const settledFailure = settledDetail ? settleIsolatedToolFailure(localTurn, settledDetail) : undefined;
+    if (failure) params.onProviderTerminalFailure?.(nativeFailure ?? { kind: 'runtime_isolation', phase: 'execution',
+      reason: failure === 'cleanup' ? 'cleanup_unconfirmed' : failure === 'artifacts' ? 'artifact_collection_failed' : 'execution_failed' });
+    else if (settledFailure) params.onProviderTerminalFailure?.(settledFailure);
+    const executionOutcome = failure === 'cleanup'
+      ? '未完成：隔离环境清理未确认，未写回真实项目，请勿自动重放。'
+      : failure === 'artifacts'
+        ? '未完成：隔离副本已执行，但产物收集失败；未发送附件，未写回真实项目，请勿自动重放。'
+        : failure === 'execution'
+          ? `未完成：${nativeFailure ? describeProviderTerminalFailure(nativeFailure) : '隔离副本中的执行未完成'}，未写回真实项目，请勿自动重放。`
+          : settledFailure
+            ? `未完成：${describeProviderTerminalFailure(settledFailure)}，未写回真实项目，请勿自动重放。`
+            : this.buildFinalReply(plan, results, failed) + '\n仅在本轮隔离副本执行，未写回真实项目；写回需另行核对和批准。';
+    const reviewNotice = failure === 'cleanup' ? '' : describeWorkspaceReviewAvailability(localTurn.readWorkspaceReview()?.total);
+    const body = [executionOutcome, reviewNotice].filter(Boolean).join('\n');
+    const isError = !!failure || !!failed || !!settledFailure;
+    // These status summaries are observational, not the execution journal. A
+    // telemetry failure cannot authorize replay or produce a second terminal.
+    for (const record of [
+      () => appendLocalLlmExecutionSummary(this.config, this.makeExecutionSummary(plan, !isError, body), {
+        executionCount: this.readExecutionCount() + 1,
+        executionFailures: this.readExecutionFailures() + (isError ? 1 : 0),
+        lastError: isError ? body : '',
+      }),
+      () => this.appendRouteSummary(context, plan, isError ? body : ''),
+    ]) {
+      try { record(); } catch { console.warn('[local-agent] summary_write_failed'); }
+    }
+    controller.enqueue(sseEvent('status', { provider: 'local_executor', executionPhase: failure || (isError ? 'execution' : 'complete'), cleanupConfirmed: failure !== 'cleanup' }));
+    this.emitTerminalResponse(controller, params.sessionId, isError ? body : buildCtiFinalToolResponseEnvelope(body, artifacts, 'markdown'), isError);
+    return { handled: true };
+  }
+
+  private async executeIsolatedFileStep(
+    controller: ReadableStreamDefaultController<string>, params: StreamChatParams,
+    step: ReadFileStep | WriteFileStep | SearchTextStep, localTurn: IsolatedLocalToolTurn,
+  ): Promise<StepExecutionResult> {
+    const access = buildTurnToolAccess(params);
+    const sourcePath = path.resolve(access.workingDirectory!, step.path);
+    const name = step.type === 'write_file' ? 'Edit' : step.type === 'read_file' ? 'Read' : 'Search';
+    const input = step.type === 'write_file' ? { files: [{ path: sourcePath, kind: 'write' }] } : { path: sourcePath };
+    if (step.type === 'write_file') {
+      if (!await this.requestPermission(controller, name, input, step.reason || '本地写入隔离副本', params.abortController?.signal)) return { step, success: false, output: '用户拒绝写入文件', isError: true };
+    }
+    const id = crypto.randomUUID();
+    controller.enqueue(sseEvent('tool_use', { id, name, input }));
+    const result = await localTurn.executeWorkspaceOperation(step, access);
+    params.abortController?.signal.throwIfAborted();
+    const output = result.ok ? String((result.data as { output: string }).output) : result.error || '隔离文件操作失败';
+    controller.enqueue(sseEvent('tool_result', { tool_use_id: id, content: output, is_error: !result.ok }));
+    return { step, success: result.ok, output, isError: !result.ok };
+  }
+
   private isPlanAllowed(plan: LocalExecutionPlan, params: StreamChatParams): boolean {
-    if (plan.steps.length === 0 && plan.action !== 'answer_only') return false;
+    if (resolveWorkspaceSandboxMode(params, 'workspace-write') === 'read-only'
+      && plan.steps.some((step) => isShellStep(step) || step.type === 'write_file')) return false;
+    const declaredCount = plan.steps.reduce((count, step) => count + (step.type === 'shell_artifact' ? step.artifactPaths.length : 0), 0);
+    if (declaredCount > MAX_SHELL_ARTIFACT_FILES || (declaredCount && !this.allowsShellArtifacts(params))) return false;
+    if (plan.steps.length === 0 && (plan.action !== 'answer_only' || params.executionRequirement?.kind === 'artifact_required')) return false;
     if (plan.taskKind === 'unity_like' || plan.taskKind === 'blender_like' || plan.taskKind === 'doc_like') return false;
     const assessment = assessExecutorInteraction(params.prompt);
     const planRisk = this.getPlanExecutionRisk(plan);
     if (planRisk === 'mutating' && !canExecuteMutatingFastPath(assessment)) return false;
     if (assessment.interactionIntent === 'explain' && plan.steps.length > 0) return false;
     return plan.steps.every((step) => {
-      if (step.type === 'shell_command') {
+      if (isShellStep(step)) {
         return !isDangerousInput(step.command).dangerous;
       }
       return true;
@@ -1666,7 +1624,7 @@ export class LocalAgentProvider {
   private getPlanExecutionRisk(plan: LocalExecutionPlan): ExecutionRisk {
     let risk: ExecutionRisk = 'none';
     for (const step of plan.steps) {
-      if (step.type === 'write_file') return 'mutating';
+      if (step.type === 'write_file' || step.type === 'shell_artifact') return 'mutating';
       if (step.type === 'read_file' || step.type === 'search_text') {
         risk = 'read_only';
         continue;
@@ -1685,16 +1643,18 @@ export class LocalAgentProvider {
     params: StreamChatParams,
     workingDirectory: string,
     step: LocalExecutionStep,
+    localTurn?: IsolatedLocalToolTurn,
   ): Promise<StepExecutionResult> {
     switch (step.type) {
       case 'shell_command':
-        return this.executeShellStep(controller, params, workingDirectory, step);
+      case 'shell_artifact':
+        return this.executeShellStep(controller, params, workingDirectory, step, localTurn);
       case 'read_file':
-        return this.executeReadFileStep(controller, params, workingDirectory, step);
+        return this.executeReadFileStep(controller, params, workingDirectory, step, localTurn);
       case 'write_file':
-        return this.executeWriteFileStep(controller, params, workingDirectory, step);
+        return this.executeWriteFileStep(controller, params, workingDirectory, step, localTurn);
       case 'search_text':
-        return this.executeSearchTextStep(controller, params, workingDirectory, step);
+        return this.executeSearchTextStep(controller, params, workingDirectory, step, localTurn);
       default:
         throw new Error(`未知步骤类型: ${(step as { type?: string }).type || 'unknown'}`);
     }
@@ -1705,20 +1665,34 @@ export class LocalAgentProvider {
     params: StreamChatParams,
     workingDirectory: string,
     step: ShellCommandStep,
+    localTurn?: IsolatedLocalToolTurn,
   ): Promise<StepExecutionResult> {
+    const explicitArtifact = step.type === 'shell_artifact';
+    if (explicitArtifact && !localTurn) throw new RuntimeProcessError('spawn_failed');
     if (step.requiresPermission) {
-      const allowed = await this.requestPermission(controller, 'Bash', { command: step.command }, step.reason || '本地执行命令');
+      const allowed = await this.requestPermission(controller, 'Bash', { command: step.command,
+        ...(explicitArtifact ? { artifactPaths: step.artifactPaths } : {}) }, step.reason || '本地执行命令', params.abortController?.signal);
       if (!allowed) {
         return { step, success: false, output: '用户拒绝执行命令', isError: true };
       }
     }
 
     const toolId = crypto.randomUUID();
-    controller.enqueue(sseEvent('tool_use', { id: toolId, name: 'Bash', input: { command: step.command } }));
-    const output = await this.runShell(step.command, workingDirectory);
+    controller.enqueue(sseEvent('tool_use', { id: toolId, name: explicitArtifact ? 'JsonTool:shell_artifact' : 'Bash', input: { command: step.command } }));
+    if (this.config.toolIsolationMode === 'windows_appcontainer' && !localTurn) throw new RuntimeProcessError('spawn_failed');
+    const access = { ...buildTurnToolAccess(params), workingDirectory };
+    const result = localTurn ? await (explicitArtifact
+      ? localTurn.executePowerShellArtifact(step.command, step.artifactPaths, access, SHELL_TIMEOUT_MS)
+      : localTurn.executePowerShell(step.command, access, SHELL_TIMEOUT_MS)) : undefined;
+    params.abortController?.signal.throwIfAborted();
+    const data = result?.data as { exitCode?: number; stdout?: string; stderr?: string } | undefined;
+    const output = result ? { exitCode: result.ok ? 0 : data?.exitCode || 1, output: truncateText([data?.stdout, data?.stderr, result.error].filter(Boolean).join('\n')) }
+      : await this.runShell(step.command, workingDirectory, params.abortController?.signal);
+    const artifacts = explicitArtifact && result?.ok ? collectJsonToolArtifacts(result) : undefined;
     controller.enqueue(sseEvent('tool_result', {
       tool_use_id: toolId,
-      content: output.output || `Exit code: ${output.exitCode}`,
+      content: artifacts ? JSON.stringify({ tool: 'shell_artifact', ok: true,
+        data: { artifacts: [...artifacts.images, ...artifacts.files] } }) : output.output || `Exit code: ${output.exitCode}`,
       is_error: output.exitCode !== 0,
     }));
     return {
@@ -1726,6 +1700,8 @@ export class LocalAgentProvider {
       success: output.exitCode === 0,
       output: output.output || `Exit code: ${output.exitCode}`,
       isError: output.exitCode !== 0,
+      isolationFailure: result && readIsolatedToolTerminalFailure(result),
+      artifacts,
     };
   }
 
@@ -1734,7 +1710,10 @@ export class LocalAgentProvider {
     params: StreamChatParams,
     workingDirectory: string,
     step: ReadFileStep,
+    localTurn?: IsolatedLocalToolTurn,
   ): Promise<StepExecutionResult> {
+    if (localTurn) return this.executeIsolatedFileStep(controller, params, step, localTurn);
+    if (this.config.toolIsolationMode === 'windows_appcontainer') throw new RuntimeProcessError('spawn_failed');
     const resolved = this.resolveAllowedPath(step.path, workingDirectory, params);
     const toolId = crypto.randomUUID();
     controller.enqueue(sseEvent('tool_use', { id: toolId, name: 'Read', input: { path: resolved } }));
@@ -1748,11 +1727,14 @@ export class LocalAgentProvider {
     params: StreamChatParams,
     workingDirectory: string,
     step: WriteFileStep,
+    localTurn?: IsolatedLocalToolTurn,
   ): Promise<StepExecutionResult> {
+    if (localTurn) return this.executeIsolatedFileStep(controller, params, step, localTurn);
+    if (this.config.toolIsolationMode === 'windows_appcontainer') throw new RuntimeProcessError('spawn_failed');
     const resolved = this.resolveAllowedPath(step.path, workingDirectory, params);
     const allowed = await this.requestPermission(controller, 'Edit', {
       files: [{ path: resolved, kind: 'write' }],
-    }, step.reason || '本地写入文件');
+    }, step.reason || '本地写入文件', params.abortController?.signal);
     if (!allowed) {
       return { step, success: false, output: '用户拒绝写入文件', isError: true };
     }
@@ -1774,7 +1756,10 @@ export class LocalAgentProvider {
     params: StreamChatParams,
     workingDirectory: string,
     step: SearchTextStep,
+    localTurn?: IsolatedLocalToolTurn,
   ): Promise<StepExecutionResult> {
+    if (localTurn) return this.executeIsolatedFileStep(controller, params, step, localTurn);
+    if (this.config.toolIsolationMode === 'windows_appcontainer') throw new RuntimeProcessError('spawn_failed');
     const resolved = this.resolveAllowedPath(step.path, workingDirectory, params);
     const toolId = crypto.randomUUID();
     controller.enqueue(sseEvent('tool_use', {
@@ -1793,7 +1778,9 @@ export class LocalAgentProvider {
     toolName: string,
     toolInput: Record<string, unknown>,
     reason: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
+    if (signal?.aborted) throw new RuntimeProcessError('cancelled');
     if (this.config.autoApprove) return true;
     const permissionRequestId = crypto.randomUUID();
     controller.enqueue(sseEvent('permission_request', {
@@ -1802,39 +1789,20 @@ export class LocalAgentProvider {
       toolInput,
       suggestions: [reason],
     }));
-    const resolution = await this.pendingPerms.waitFor(permissionRequestId);
-    return resolution.behavior === 'allow';
+    const waiting = this.pendingPerms.waitFor(permissionRequestId);
+    const abort = () => this.pendingPerms.resolve(permissionRequestId, { behavior: 'deny', message: 'Turn cancelled' });
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
+    try {
+      const resolution = await waiting;
+      if (signal?.aborted) throw new RuntimeProcessError('cancelled');
+      return resolution.behavior === 'allow';
+    } finally { signal?.removeEventListener('abort', abort); }
   }
 
-  private async runShell(command: string, workingDirectory: string): Promise<{ exitCode: number; output: string }> {
-    return new Promise((resolve, reject) => {
-      const isWindows = process.platform === 'win32';
-      const fileName = isWindows ? 'powershell.exe' : 'bash';
-      const args = isWindows
-        ? ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command]
-        : ['-lc', command];
-      const child = spawn(fileName, args, {
-        cwd: workingDirectory,
-        env: process.env,
-        windowsHide: true,
-      });
-      let stdout = '';
-      let stderr = '';
-      const timer = setTimeout(() => {
-        child.kill();
-      }, SHELL_TIMEOUT_MS);
-      child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
-      child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-      child.on('error', (error) => {
-        clearTimeout(timer);
-        reject(error);
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        const output = truncateText([stdout.trim(), stderr.trim()].filter(Boolean).join('\n'));
-        resolve({ exitCode: code ?? 1, output });
-      });
-    });
+  private async runShell(command: string, workingDirectory: string, signal?: AbortSignal): Promise<{ exitCode: number; output: string }> {
+    const result = await runRuntimeShell(command, { cwd: workingDirectory, timeoutMs: SHELL_TIMEOUT_MS, signal, powershell: true });
+    return { exitCode: result.exitCode, output: truncateText([result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n')) };
   }
 
   private resolveWorkingDirectory(params: StreamChatParams): string {
@@ -1977,9 +1945,7 @@ export class LocalAgentProvider {
   }
 
   canHandleMcpBridgeFastPathV2(params: StreamChatParams): boolean {
-    const assessment = assessMcpInteraction(params.prompt);
-    if (assessment.interactionIntent === 'explain') return false;
-    return inferMcpFastIntent(params.prompt, assessment) !== null;
+    return inferMcpFastIntent(params.prompt) !== null;
   }
 
   async handleMcpBridgeFastPathV2(
@@ -1991,48 +1957,51 @@ export class LocalAgentProvider {
     const intent = inferMcpFastIntent(params.prompt, assessment);
     if (!intent) return { handled: false };
 
-    const manifest = this.mcpBridge.resolveManifestFromPrompt(params.prompt);
-    const hasExplicitTarget = manifest !== null;
-    if (!hasExplicitTarget && (intent === 'status' || intent === 'list_tools')) {
+    const directCall = intent === 'tool_call' ? matchDirectMcpToolCall(params.prompt) : null;
+    const manifest = intent === 'tool_call'
+      ? directCall && this.mcpBridge.resolveManifestByHint(directCall.target)
+      : this.mcpBridge.resolveManifestFromPrompt(params.prompt);
+    if (!manifest && (intent === 'status' || intent === 'list_tools')) {
       const text = this.buildGenericMcpHelpReply();
       this.recordMcpBridgeSummary(mode, LOCAL_PROFILE_DECISION, 'tool_request', text, true);
       this.emitTerminalResponse(controller, params.sessionId, text, false);
       return { handled: true };
     }
 
-    if (!hasExplicitTarget) {
+    if (!manifest) {
+      if (intent === 'tool_call') params.onProviderTerminalFailure?.({ kind: 'runtime_tool_plan', phase: 'planning', reason: 'plan_rejected' });
       const text = `请先明确目标 MCP。可用入口：${this.formatAvailableMcpNames()}。`;
       this.recordMcpBridgeSummary(mode, 'refuse_local', 'tool_request', text, false);
       this.emitTerminalResponse(controller, params.sessionId, text, true);
       return { handled: true, fallbackToCodex: false, fallbackReason: text };
     }
 
-    if (!manifest) {
-      const text = `未识别目标 MCP。请明确说这些入口之一：${this.formatAvailableMcpNames()}。`;
+    const access = buildTurnToolAccess(params);
+    const options = { access, signal: params.abortController?.signal };
+    const admission = this.toolExecutor.admitMcp(manifest, options, intent === 'start' || intent === 'stop');
+    if (admission) {
+      const text = `未完成：MCP 工作区准入失败（${admission}）。`;
       this.recordMcpBridgeSummary(mode, 'refuse_local', 'tool_request', text, false);
       this.emitTerminalResponse(controller, params.sessionId, text, true);
-      return {
-        handled: true,
-        fallbackToCodex: false,
-        fallbackReason: '未识别目标 MCP',
-      };
+      return { handled: true };
     }
 
     if (intent === 'start') {
-      const start = await this.mcpBridge.startService(manifest);
-      const health = await this.mcpBridge.checkHealth(manifest);
+      const start = await this.mcpBridge.startService(manifest, options);
+      const health = start.ok ? await this.mcpBridge.checkHealth(manifest, options) : null;
       const text = start.ok
-        ? `${manifest.displayName || manifest.id} 启动检查完成。\n${health.message}`
+        ? `${manifest.displayName || manifest.id}：${start.message}\n${health!.message}`
         : `${manifest.displayName || manifest.id} 启动失败：${start.message}`;
-      this.recordMcpBridgeSummary(mode, start.ok ? LOCAL_PROFILE_DECISION : 'refuse_local', 'tool_request', text, start.ok);
-      this.emitTerminalResponse(controller, params.sessionId, text, !start.ok);
+      const ok = start.ok && health?.ok === true;
+      this.recordMcpBridgeSummary(mode, ok ? LOCAL_PROFILE_DECISION : 'refuse_local', 'tool_request', text, ok);
+      this.emitTerminalResponse(controller, params.sessionId, text, !ok);
       return { handled: true };
     }
 
     if (intent === 'stop') {
-      const stop = await this.mcpBridge.stopService(manifest);
+      const stop = await this.mcpBridge.stopService(manifest, options);
       const text = stop.ok
-        ? `${manifest.displayName || manifest.id} 已停止。`
+        ? `${manifest.displayName || manifest.id}：${stop.message}`
         : `${manifest.displayName || manifest.id} 停止失败：${stop.message}`;
       this.recordMcpBridgeSummary(mode, stop.ok ? LOCAL_PROFILE_DECISION : 'refuse_local', 'tool_request', text, stop.ok);
       this.emitTerminalResponse(controller, params.sessionId, text, !stop.ok);
@@ -2040,13 +2009,7 @@ export class LocalAgentProvider {
     }
 
     if (intent === 'list_tools') {
-      if (manifest.type !== 'http') {
-        const text = `${manifest.displayName || manifest.id} 当前是 stdio MCP。第一版本地桥接已支持启动和健康检查，但还没有直接读取工具列表。`;
-        this.recordMcpBridgeSummary(mode, LOCAL_PROFILE_DECISION, 'tool_request', text, true);
-        this.emitTerminalResponse(controller, params.sessionId, text, false);
-        return { handled: true };
-      }
-      const tools = await this.mcpBridge.listHttpTools(manifest);
+      const { value: tools } = await this.withMcpTurn(params, manifest, localTurn => this.toolExecutor.listMcpTools(manifest, { ...options, localTurn }));
       const text = tools.length > 0
         ? `${manifest.displayName || manifest.id} 可用工具：\n${tools.join('\n')}`
         : `${manifest.displayName || manifest.id} 没有返回工具列表。`;
@@ -2056,31 +2019,76 @@ export class LocalAgentProvider {
     }
 
     if (intent === 'tool_call') {
-      const parsedCall = this.parseHttpToolCallV2(params.prompt, manifest);
-      if (!parsedCall) {
-        const text = `${manifest.displayName || manifest.id} 工具调用缺少可解析的 JSON 参数。`;
+      let args: Record<string, unknown>;
+      try {
+        if (!directCall || Buffer.byteLength(directCall.rawArgs, 'utf8') > 48_000) throw new Error('invalid_direct_mcp_arguments');
+        args = parseStrictJsonRecord(Buffer.from(directCall.rawArgs, 'utf8'));
+      } catch {
+        params.onProviderTerminalFailure?.({ kind: 'runtime_tool_plan', phase: 'planning', reason: 'plan_rejected' });
+        const text = '未完成：MCP 工具参数必须是一个没有重复键的 JSON 对象。';
         this.recordMcpBridgeSummary(mode, 'refuse_local', 'tool_request', text, false);
         this.emitTerminalResponse(controller, params.sessionId, text, true);
         return { handled: true };
       }
-      if (manifest.type !== 'http') {
-        const text = `${manifest.displayName || manifest.id} 当前是 stdio MCP。第一版本地桥接还不支持直接 tool call。`;
-        this.recordMcpBridgeSummary(mode, 'refuse_local', 'tool_request', text, false);
-        this.emitTerminalResponse(controller, params.sessionId, text, true);
-        return { handled: true };
+      const request: JsonToolRequest = { action: 'tool_request', tool: 'mcp_call', args: {
+        manifestHint: manifest.id, tool: directCall.toolName, arguments: args,
+      } };
+      const toolId = `local-mcp-${crypto.randomUUID()}`;
+      let dispatched = false;
+      let completed: { value: JsonToolResult; reviewNotice: string } | undefined;
+      try {
+        completed = await this.withMcpTurn(params, manifest, localTurn => this.toolExecutor.execute(request, {
+          ...options, localTurn, artifactDirectory: params.artifactDirectory, requiredFamilies: params.executionRequirement?.requiredToolFamilies,
+          onMcpDispatch: () => {
+            dispatched = true;
+            controller.enqueue(sseEvent('tool_use', { id: toolId, name: 'JsonTool:mcp_call', input: request.args }));
+          },
+        }));
+      } catch (error) {
+        if (options.signal?.aborted) throw new RuntimeProcessError('cancelled');
+        // After dispatch a cleanup/ledger failure cannot authorize a second call.
+        if (!dispatched) throw error;
       }
-      const result = await this.mcpBridge.callHttpTool(manifest, parsedCall.toolName, parsedCall.args);
-      const text = truncateText(result.content, 3000);
-      this.recordMcpBridgeSummary(mode, result.ok ? LOCAL_PROFILE_DECISION : 'refuse_local', 'tool_request', text, result.ok);
-      this.emitTerminalResponse(controller, params.sessionId, text, !result.ok);
+      if (options.signal?.aborted) throw new RuntimeProcessError('cancelled');
+      const result = completed?.value;
+      const artifacts = result ? collectJsonToolArtifacts(result) : { images: [], files: [] };
+      const artifactEvidence = hasRequiredJsonToolArtifacts(params.executionRequirement?.kind, artifacts);
+      const complete = result?.ok === true && artifactEvidence;
+      const terminal: RuntimeMcpFailure | undefined = readMcpReadinessFailure(result) ?? (dispatched && !result?.ok
+        ? { kind: 'runtime_mcp', phase: 'execution', reason: 'outcome_unconfirmed' }
+        : result?.ok && !artifactEvidence ? { kind: 'runtime_mcp', phase: 'execution', reason: 'artifact_missing' } : undefined);
+      if (terminal) params.onProviderTerminalFailure?.(terminal);
+      if (dispatched && result) controller.enqueue(sseEvent('tool_result', { tool_use_id: toolId, content: JSON.stringify(result), is_error: !result.ok }));
+      const outcome = terminal ? `未完成：${describeProviderTerminalFailure(terminal)}。`
+        : result?.ok ? buildVisibleToolOutcomeFallback(params.prompt, [{ request, result }]) : `未完成：${result?.error || 'MCP 工具执行失败'}`;
+      const text = buildCtiFinalToolResponseEnvelope(
+        [outcome, completed?.reviewNotice].filter(Boolean).join('\n'),
+        artifacts, 'markdown',
+      );
+      this.recordMcpBridgeSummary(mode, complete ? LOCAL_PROFILE_DECISION : 'refuse_local', 'tool_request', text, complete);
+      this.emitTerminalResponse(controller, params.sessionId, text, !complete);
       return { handled: true };
     }
 
-    const health = await this.mcpBridge.checkHealth(manifest);
+    const health = await this.mcpBridge.checkHealth(manifest, options);
     const text = `${manifest.displayName || manifest.id} 状态：${health.message}`;
     this.recordMcpBridgeSummary(mode, health.ok ? LOCAL_PROFILE_DECISION : 'refuse_local', 'tool_request', text, health.ok);
     this.emitTerminalResponse(controller, params.sessionId, text, !health.ok && mode === 'local_only');
     return { handled: true };
+  }
+
+  private async withMcpTurn<T>(params: StreamChatParams, manifest: McpManifestRecord, operation: (turn: IsolatedLocalToolTurn | undefined) => Promise<T>):
+    Promise<{ value: T; reviewNotice: string }> {
+    const turn = manifest.type === 'stdio' ? createIsolatedLocalToolTurn(this.config, params, this.mcpBridge, {
+      shell: false, mcpManifestIds: [manifest.id],
+    }) : undefined;
+    try {
+      const value = await operation(turn);
+      await turn?.close();
+      params.abortController?.signal.throwIfAborted();
+      return { value, reviewNotice: describeWorkspaceReviewAvailability(turn?.readWorkspaceReview()?.total) };
+    }
+    finally { await turn?.close(); }
   }
 
   private buildGenericMcpHelpReply(): string {
@@ -2100,23 +2108,22 @@ export class LocalAgentProvider {
     return names.length > 0 ? names.join('、') : '当前没有启用的 MCP manifest';
   }
 
-  private parseHttpToolCallV2(prompt: string, manifest: McpManifestRecord): { toolName: string; args: Record<string, unknown> } | null {
-    const match = prompt.match(/调用\s+.*?mcp\s*工具\s+([A-Za-z0-9_:-]+)\s*(?:参数|params?)\s*([\s\S]+)$/i);
-    if (!match) return null;
-    const toolName = match[1].trim();
-    const rawArgs = match[2].trim();
+  private recordMcpBridgeSummary(
+    mode: LocalRouterMode,
+    decision: typeof LOCAL_PROFILE_DECISION | 'refuse_local',
+    taskKind: LocalTaskKind,
+    text: string,
+    success: boolean,
+  ): void {
     try {
-      const parsed = JSON.parse(rawArgs);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('参数必须是 JSON 对象');
-      }
-      return { toolName, args: parsed as Record<string, unknown> };
-    } catch (error) {
-      throw new Error(`${manifest.displayName || manifest.id} 工具参数 JSON 解析失败：${error instanceof Error ? error.message : String(error)}`);
+      this.persistMcpBridgeSummary(mode, decision, taskKind, text, success);
+    } catch {
+      // Optional status must not cause Hub fallback after a real MCP action.
+      console.warn('[local-agent] mcp_route_summary_unavailable');
     }
   }
 
-  private recordMcpBridgeSummary(
+  private persistMcpBridgeSummary(
     mode: LocalRouterMode,
     decision: typeof LOCAL_PROFILE_DECISION | 'refuse_local',
     taskKind: LocalTaskKind,

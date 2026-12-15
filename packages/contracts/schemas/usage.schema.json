@@ -78,6 +78,13 @@
         "calculatedCostUsd": { "type": "number", "minimum": 0 },
         "knownCostCalls": { "type": "integer", "minimum": 0 },
         "unknownCostCalls": { "type": "integer", "minimum": 0 },
+        "knownCostUsd": { "type": "number", "minimum": 0 },
+        "unknownInputTokenCalls": { "type": "integer", "minimum": 0 },
+        "unknownOutputTokenCalls": { "type": "integer", "minimum": 0 },
+        "unknownTotalTokenCalls": { "type": "integer", "minimum": 0 },
+        "failureRate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "byModel": { "$ref": "#/$defs/ModelUsageSummaryContract/properties/byProvider" },
+        "byDate": { "$ref": "#/$defs/ModelUsageSummaryContract/properties/byProvider" },
         "p50LatencyMs": { "type": ["number", "null"], "minimum": 0 },
         "p95LatencyMs": { "type": ["number", "null"], "minimum": 0 },
         "byProvider": {
@@ -95,12 +102,41 @@
         }
       },
       "additionalProperties": false
+    },
+    "ModelUsageSnapshotContract": {
+      "type": "object",
+      "required": ["protocol", "generatedAt", "records", "summary", "window"],
+      "properties": {
+        "protocol": { "const": "cti-model-usage-snapshot/v1" },
+        "generatedAt": { "type": "string", "minLength": 1 },
+        "status": { "const": "unavailable" },
+        "error": { "type": "string", "minLength": 1, "maxLength": 96 },
+        "records": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/ModelUsageRecordContract" } },
+        "summary": { "oneOf": [{ "$ref": "#/$defs/ModelUsageSummaryContract" }, { "type": "null" }] },
+        "window": {
+          "type": "object",
+          "required": ["maxRetainedRecords", "retainedRecords", "displayLimit", "recordsTruncated", "oldestTimestamp", "newestTimestamp", "dateTimeZone"],
+          "properties": {
+            "maxRetainedRecords": { "type": "integer", "minimum": 0, "maximum": 50000 },
+            "retainedRecords": { "type": "integer", "minimum": 0, "maximum": 50000 },
+            "displayLimit": { "type": "integer", "minimum": 0, "maximum": 200 },
+            "recordsTruncated": { "type": "boolean" },
+            "oldestTimestamp": { "type": ["string", "null"] },
+            "newestTimestamp": { "type": ["string", "null"] },
+            "dateTimeZone": { "const": "UTC" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "allOf": [{ "if": { "required": ["status"] }, "then": { "required": ["error"], "properties": { "records": { "maxItems": 0 }, "summary": { "type": "null" } } }, "else": { "not": { "required": ["error"] }, "properties": { "summary": { "$ref": "#/$defs/ModelUsageSummaryContract" } } } }],
+      "additionalProperties": false
     }
   },
   "oneOf": [
     { "$ref": "#/$defs/ModelUsageRecordContract" },
     { "$ref": "#/$defs/ModelUsagePriceContract" },
     { "$ref": "#/$defs/ModelUsageLedgerContract" },
-    { "$ref": "#/$defs/ModelUsageSummaryContract" }
+    { "$ref": "#/$defs/ModelUsageSummaryContract" },
+    { "$ref": "#/$defs/ModelUsageSnapshotContract" }
   ]
 }

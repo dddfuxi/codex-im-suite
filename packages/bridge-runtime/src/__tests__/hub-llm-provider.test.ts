@@ -483,8 +483,7 @@ describe('hub-llm-provider dispatch contract', () => {
     function makeMockMavisProvider(terminalReturn: 'aborted' | 'timeout'): unknown {
       // Minimal duck-typed object that satisfies what
       // `streamExternalDispatch` actually touches on the provider:
-      //   - `preDispatch(params)` — must not throw
-      //   - `binding` — non-null so streamUntilFinish branch is taken
+      //   - preDispatch returns the binding for this turn.
       //   - `streamUntilFinish(params, binding, controller)` — returns
       //     the structured MavisStreamResult AND mirrors the real
       //     MavisExecutorProvider's behaviour of enqueueing the
@@ -492,7 +491,10 @@ describe('hub-llm-provider dispatch contract', () => {
       //     user-visible signal that the turn failed). Without this
       //     enqueue the integration test would never see the
       //     `aborted` / `timeout` text on the wire.
-      const preDispatch = async () => { /* no-op */ };
+      const preDispatch = async (input: { sessionId: string }, onSubmitting: () => void) => {
+        onSubmitting();
+        return { ...binding, bridgeSessionId: input.sessionId };
+      };
       const binding = {
         bridgeSessionId: 'bridge-v38',
         mvsSessionId: 'mvs_v38_1',

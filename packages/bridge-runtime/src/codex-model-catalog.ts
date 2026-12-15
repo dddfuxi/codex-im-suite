@@ -7,7 +7,10 @@ import readline from 'node:readline';
 import type { CodexModelCatalogContract, CodexModelOptionContract } from '@codex-im-suite/contracts/panel-settings';
 
 import { buildCodexClientOptionsForTest } from './codex-provider.js';
-import { loadConfig } from './config.js';
+import { pinnedSdkCli } from './codex-sdk-cli.js';
+import { loadConfig, type Config } from './config.js';
+import { resolveModelApiEndpoint } from './model-api-endpoints.js';
+import { LocalModelRequestError, requestModelApiJson } from './model-api-transport.js';
 
 const require = createNodeRequire(import.meta.url);
 const PROTOCOL = 'cti-codex-model-catalog/v1' as const;
@@ -32,6 +35,8 @@ export interface CodexModelCatalogChild extends ChildProcessWithoutNullStreams {
 
 export interface CodexModelCatalogDiscoveryOptions {
   source?: 'official' | 'external_api' | 'local_api';
+  /** Bind the model, service and credentials to the same trusted snapshot. */
+  savedConfig?: Config;
   configuredModel?: string;
   baseUrl?: string;
   localKind?: string;
@@ -144,27 +149,14 @@ function sourceName(source: 'official' | 'external_api' | 'local_api', localKind
       : 'openai_compatible';
 }
 
-function configuredValue(source: 'official' | 'external_api' | 'local_api'): string {
-  const config = loadConfig();
+function configuredValue(source: 'official' | 'external_api' | 'local_api', config = loadConfig()): string {
   return source === 'local_api'
     ? (config.localAiModel || config.ollamaModel || '')
     : (config.codexModel || '');
 }
 
 function normalizeModelsEndpoint(baseUrl: string): string {
-  const value = baseUrl.trim().replace(/\/+$/u, '');
-  if (!value) throw new Error('模型服务地址未配置');
-  const url = new URL(value);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-    throw new Error('模型服务地址必须是不含凭据的 HTTP(S) 地址');
-  }
-  let pathName = url.pathname.replace(/\/+$/u, '');
-  // Accept either an OpenAI-compatible root, /v1, or a configured
-  // /v1/chat/completions endpoint while always querying only /v1/models.
-  pathName = pathName.replace(/\/chat\/completions$/iu, '');
-  if (pathName.endsWith('/models')) return url.toString();
-  url.pathname = `${pathName.endsWith('/v1') ? pathName : `${pathName}/v1`}/models`;
-  return url.toString();
+  return resolveModelApiEndpoint(baseUrl, 'models');
 }
 
 function normalizeOllamaTagsEndpoint(baseUrl: string): string {
@@ -219,17 +211,14 @@ async function fetchModelCatalog(
   apiKey: string | undefined,
   timeoutMs: number,
   extraHeaders?: Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<CodexModelCatalogContract> {
   const isOllama = source === 'local_api' && localKind.trim().toLowerCase() === 'ollama';
   const endpoint = isOllama ? normalizeOllamaTagsEndpoint(baseUrl) : normalizeModelsEndpoint(baseUrl);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers: Record<string, string> = { ...extraHeaders, accept: 'application/json' };
     if (!isOllama && apiKey?.trim()) headers.authorization = `Bearer ${apiKey.trim()}`;
-    const response = await fetch(endpoint, { headers, signal: controller.signal });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const body = await response.json() as unknown;
+    const body = await requestModelApiJson(endpoint, { headers, timeoutMs, signal });
     const root = record(body);
     const rows = Array.isArray(root?.data)
       ? root.data
@@ -250,6 +239,7 @@ async function fetchModelCatalog(
       error: '',
     };
   } catch (error) {
+    if (signal?.aborted) throw new LocalModelRequestError('cancelled');
     return {
       protocol: PROTOCOL,
       generatedAt: new Date().toISOString(),
@@ -257,12 +247,10 @@ async function fetchModelCatalog(
       source: sourceName(source, localKind),
       models: [],
       configuredModel: configuredModel.trim(),
-      error: error instanceof Error && error.name === 'AbortError'
+      error: error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')
         ? '读取模型目录超时。'
         : '读取模型目录失败，请检查模型服务地址、登录态和 API Key。',
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -326,6 +314,10 @@ function resolveBundledCodexExecutable(
 ): string {
   const explicit = process.env.CTI_CODEX_APP_SERVER_EXECUTABLE?.trim();
   if (explicit) return path.resolve(explicit);
+  // Use the same verified Windows CLI as ordinary SDK turns. In particular,
+  // the new six-file distribution no longer has a vendor/.../codex directory.
+  const paired = pinnedSdkCli(import.meta.url);
+  if (paired) return paired;
   const target = CODEX_EXECUTABLE_TARGETS[`${platform}-${arch}`];
   if (!target) throw new Error(`不支持的 Codex app-server 平台：${platform}/${arch}`);
   const packageJson = require.resolve(`${target.packageName}/package.json`);
@@ -341,21 +333,23 @@ export async function discoverCodexModelCatalog(
   options: CodexModelCatalogDiscoveryOptions = {},
   cancellationToken?: AbortSignal,
 ): Promise<CodexModelCatalogContract> {
+  if (cancellationToken?.aborted) throw new LocalModelRequestError('cancelled');
   const source = options.source || (process.env.CTI_CODEX_MODEL_SOURCE as 'official' | 'external_api' | 'local_api' | undefined) || 'official';
-  const configuredModel = options.configuredModel || configuredValue(source);
+  const configuredModel = options.savedConfig ? configuredValue(source, options.savedConfig)
+    : options.configuredModel || configuredValue(source);
   const timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const pageLimit = Math.min(500, Math.max(1, options.pageLimit ?? DEFAULT_PAGE_LIMIT));
   const maxPages = Math.min(50, Math.max(1, options.maxPages ?? DEFAULT_MAX_PAGES));
   let child: CodexModelCatalogChild | undefined;
   let readlineInterface: readline.Interface | undefined;
   if (source !== 'official') {
-    const config = loadConfig();
-    const baseUrl = options.baseUrl
+    const config = options.savedConfig ?? loadConfig();
+    const baseUrl = (!options.savedConfig && options.baseUrl)
       || (source === 'local_api' ? config.localAiBaseUrl || config.ollamaBaseUrl || 'http://127.0.0.1:11434' : config.codexBaseUrl || '');
-    const localKind = options.localKind || config.localAiKind || 'ollama';
-    const apiKey = options.apiKey
+    const localKind = (!options.savedConfig && options.localKind) || config.localAiKind || 'ollama';
+    const apiKey = (!options.savedConfig && options.apiKey)
       || (source === 'local_api' ? config.localAiApiKey : config.codexApiKey);
-    return fetchModelCatalog(source, configuredModel, baseUrl, localKind, apiKey, timeoutMs);
+    return fetchModelCatalog(source, configuredModel, baseUrl, localKind, apiKey, timeoutMs, undefined, cancellationToken);
   }
   let detachCancellation: (() => void) | undefined;
   try {
@@ -382,6 +376,7 @@ export async function discoverCodexModelCatalog(
     if (cancellationToken) {
       cancellationToken.addEventListener('abort', onAbort, { once: true });
       detachCancellation = () => cancellationToken.removeEventListener('abort', onAbort);
+      if (cancellationToken.aborted) onAbort();
     }
     const signal = signalController.signal;
     readlineInterface = readline.createInterface({ input: child.stdout });
@@ -419,7 +414,7 @@ export async function discoverCodexModelCatalog(
     const provider = readConfiguredProvider(`${runtime.env.CODEX_HOME || ''}/config.toml`);
     let publicModels = models;
     if (provider) {
-      const providerCatalog = await fetchModelCatalog('external_api', configuredModel, provider.baseUrl, 'custom', provider.apiKey, timeoutMs, provider.headers);
+      const providerCatalog = await fetchModelCatalog('external_api', configuredModel, provider.baseUrl, 'custom', provider.apiKey, timeoutMs, provider.headers, cancellationToken);
       if (providerCatalog.status === 'ready') {
         publicModels = mergeCodexModelOptions([[...models, ...providerCatalog.models]]);
       }
@@ -434,6 +429,7 @@ export async function discoverCodexModelCatalog(
       error: '',
     };
   } catch (error) {
+    if (cancellationToken?.aborted) throw new LocalModelRequestError('cancelled');
     const message = error instanceof Error && error.message.includes('超时')
       ? '读取 Codex 模型目录超时。'
       : '读取 Codex 模型目录失败，请检查 Codex 登录态和 app-server。';

@@ -4,6 +4,8 @@ export const CODEX_MODEL_CATALOG_PROTOCOL = 'cti-codex-model-catalog/v1' as cons
 
 export type PanelSettingsScalar = string | number | boolean;
 export type PanelSettingValueType = 'string' | 'number' | 'boolean' | 'path' | 'path_list' | 'enum' | 'secret_status';
+export const RUNTIME_BACKENDS = ['claude', 'codex', 'auto'] as const;
+export type RuntimeBackend = typeof RUNTIME_BACKENDS[number];
 
 /** Codex app-server model/list 的脱敏只读结果。模型目录不包含凭据或本地路径。 */
 export interface CodexModelOptionContract {
@@ -34,6 +36,7 @@ export interface PanelSettingsStateContract {
   additionalDirs: string;
   replyStyleHint: string;
   defaultExecutorId: string;
+  runtimeBackend: RuntimeBackend;
   localAiKind: string;
   localAiBaseUrl: string;
   ollamaModelsDir: string;
@@ -43,6 +46,12 @@ export interface PanelSettingsStateContract {
   localAiApiKeyMasked: string;
   localAiApiKeySet: boolean;
   localAiTimeoutMs: string;
+  bridgeProcessingTimeoutMs: number | null;
+  localAiToolStepLimit: number;
+  localAiImageInput: boolean;
+  localAiTextFileInput: boolean;
+  localAiPdfInput: boolean;
+  localAiStream: boolean;
   codexModelSource: string;
   codexRoutingMode: string;
   codexApiFallbackChain: string;

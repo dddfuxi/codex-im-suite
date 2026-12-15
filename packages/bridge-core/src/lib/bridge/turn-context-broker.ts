@@ -31,6 +31,8 @@ export interface RetrievedTurnEvidenceInput {
 }
 
 export interface ResolveStructuredTurnContextInput {
+  /** Trusted caller supplies the actual outbound request only for exact de-duplication. */
+  providerPrompt?: string;
   sessionId: string;
   channelType: string;
   chatId: string;
@@ -176,7 +178,7 @@ export async function resolveStructuredTurnContext(
   return {
     envelope,
     decision,
-    prompt: formatStructuredTurnContext(envelope, decision),
+    prompt: formatStructuredTurnContext(envelope, decision, input.providerPrompt),
     hasPlatformEvidence: Boolean(
       input.platformEvidence?.length
       || input.mentions?.length

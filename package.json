@@ -12,11 +12,15 @@
     "apps/control-panel/web"
   ],
   "scripts": {
+    "check": "npm run check:packages && npm run check:prefab-mcp && node --test scripts/__tests__/test-discovery.test.mjs scripts/__tests__/extension-manifest-validation.test.mjs scripts/__tests__/packaged-runtime.test.mjs scripts/__tests__/packaged-daemon-process.test.mjs scripts/__tests__/workflow-lifecycle.test.mjs && npm run test:boundaries && npm run check:boundaries && npm run check:human-docs && npm run validate:extensions",
+    "check:packages": "npm run typecheck:contracts && npm --workspace packages/contracts run build && npm run test:contracts && npm --workspace packages/bridge-core run build && npm run test:core && node packages/bridge-runtime/scripts/build-windows-isolation.mjs && node packages/bridge-runtime/scripts/build-isolated-mcp.mjs && npm --workspace packages/bridge-runtime run typecheck && npm run test:runtime && npm --workspace packages/bridge-runtime run build && npm --workspace apps/control-panel/web test && npm --workspace apps/control-panel/web run build",
     "build": "powershell -ExecutionPolicy Bypass -File ./scripts/build-packages.ps1",
+    "snapshot:dev": "node scripts/inventory-development-changes.mjs --snapshot",
     "test:contracts": "npm --workspace @codex-im-suite/contracts test",
     "typecheck:contracts": "npm --workspace @codex-im-suite/contracts run typecheck",
     "test:core": "npm --workspace packages/bridge-core test",
     "test:runtime": "npm --workspace packages/bridge-runtime test",
+    "check:prefab-mcp": "npm --workspace packages/mcp-unity-prefab run build && npm --workspace packages/mcp-unity-prefab test",
     "test:boundaries": "node --test scripts/__tests__/dependency-boundaries.test.mjs",
     "check:boundaries": "node scripts/check-dependency-boundaries.mjs",
     "check:human-docs": "node scripts/check-human-documentation.mjs",

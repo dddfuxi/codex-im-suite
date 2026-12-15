@@ -56,6 +56,23 @@ function incidentEnvelope() {
 }
 
 describe('Feishu contextual mention resolution', () => {
+  it('does not execute quoted, negated, conditional, or multi-target self mentions', () => {
+    for (const userText of [
+      '你说过“艾特我”', '别艾特我', '测试一下，不要艾特我', '如果成功就艾特我', '艾特我的同事',
+    ]) {
+      assert.equal(resolveFeishuContextualMention({ userText, envelope: incidentEnvelope(), focus }).status, 'not_applicable', userText);
+    }
+  });
+
+  it('does not use a bot or reply author as the current human sender', () => {
+    const envelope = incidentEnvelope();
+    const current = envelope.evidence.find((item) => item.id === 'current-message')!;
+    current.actor = { id: 'ou_bot', type: 'app' };
+    const result = resolveFeishuContextualMention({ userText: '@我', envelope, focus });
+    assert.equal(result.status, 'unresolved');
+    assert.equal(result.candidate, undefined);
+  });
+
   it('accepts the model-selected person only when the id and name bind to current turn evidence', () => {
     const result = resolveFeishuContextualMention({
       userText: '知道是谁么，艾特她',

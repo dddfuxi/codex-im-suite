@@ -7,14 +7,20 @@ import assert from 'node:assert/strict';
 import {
   appendWorkflowEvent,
   completeWorkflowRun,
+  cancelWorkflowRun,
+  completeWorkflowRetry,
+  failWorkflowRetry,
   failWorkflowRun,
   claimNextWorkflowRetry,
   markInterruptedWorkflowRuns,
   readWorkflowStatus,
+  recordDocumentGoal,
   recordWorkflowRecoveryInfo,
+  recordWorkflowDeliveryState,
   requestWorkflowRetry,
   setWorkflowExecutor,
   startWorkflowRun,
+  startProviderWorkflowRun,
 } from '../workflow-status.js';
 
 describe('workflow status store', () => {
@@ -33,6 +39,197 @@ describe('workflow status store', () => {
       fs.rmSync(tempHome, { recursive: true, force: true });
       tempHome = '';
     }
+  });
+
+  it('never upgrades a group-restricted answer into a tool-capable retry', () => {
+    const run = startProviderWorkflowRun({
+      sessionId: 's', prompt: '说明如何整理文件', interactionMode: 'response_only', groupTextOnly: true,
+      sourceUserId: 'ou_sender', sourceMessageId: 'msg', turnId: 'turn', systemPrompt: 'private system data',
+    }, { channelType: 'feishu', chatId: 'oc_group' });
+    assert.equal(run.recovery?.input?.userId, 'ou_sender');
+    assert.doesNotMatch(JSON.stringify(run), /private system data/);
+    markInterruptedWorkflowRuns('restart');
+    assert.equal(requestWorkflowRetry(run.id)?.retry?.status, 'unavailable');
+    assert.equal(claimNextWorkflowRetry('worker'), null);
+  });
+
+  it('never upgrades a failed standalone explanation into an executable retry', () => {
+    const run = startProviderWorkflowRun({
+      sessionId: 's', prompt: '如何新建文件夹', interactionMode: 'response_only', standaloneAdvice: true,
+      sourceMessageId: 'msg', turnId: 'turn', systemPrompt: 'private system data',
+    }, { channelType: 'feishu', chatId: 'chat' });
+    assert.equal(run.recovery?.input?.messageId, 'msg');
+    assert.equal(run.recovery?.input?.turnId, 'turn');
+    assert.doesNotMatch(JSON.stringify(run), /private system data/);
+    markInterruptedWorkflowRuns('restart');
+    assert.equal(requestWorkflowRetry(run.id)?.retry?.status, 'unavailable');
+    assert.equal(claimNextWorkflowRetry('worker'), null);
+  });
+
+  it('never treats a delivered partial draft or reverified document inputs as a completed or replayable task', () => {
+    const source = { sessionId: 'session', chatId: 'chat', messageId: 'source-message' };
+    recordDocumentGoal({ ...source, waiting: true, resumed: false, notice: 'delivered', steps: [
+      { index: 1, resource: 'docx', status: 'read', source: 'tenant', truncated: false },
+      { index: 2, resource: 'docx', status: 'blocked', reason: 'user_oauth' },
+    ] });
+    const [before] = readWorkflowStatus().runs;
+    assert.equal(before.events[0].data?.outcome, 'waiting_authorization');
+    assert.equal(before.events[0].data?.read, 1);
+    assert.equal(before.recovery?.input, undefined);
+    assert.equal(requestWorkflowRetry(before.id)?.retry?.status, 'unavailable');
+    assert.equal(claimNextWorkflowRetry('worker'), null);
+    recordDocumentGoal({ ...source, waiting: false, resumed: true, notice: 'not_applicable', steps: [
+      { index: 1, resource: 'docx', status: 'read', source: 'tenant', truncated: false },
+      { index: 2, resource: 'docx', status: 'read', source: 'user', truncated: false },
+    ] });
+    const rows = readWorkflowStatus().runs;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].events.at(-1)?.data?.outcome, 'inputs_reverified');
+    assert.notEqual(rows[0].status, 'succeeded');
+    assert.doesNotMatch(JSON.stringify(rows), /source-message/);
+  });
+
+  it('does not replay legacy stored cloud evidence even when the pre-dispatch input was complete', () => {
+    const run = startWorkflowRun({ sessionId: 'legacy-document', prompt: 'summarize' });
+    recordWorkflowRecoveryInfo(run.id, { prompt: 'summarize', systemPrompt:
+      'Channel context\nFeishu cloud document evidence prompt (agent context, not a final reply):\nold body' });
+    const [interrupted] = markInterruptedWorkflowRuns('restart');
+    assert.equal(interrupted.status, 'failed');
+    assert.equal(requestWorkflowRetry(run.id)?.retry?.lastError, 'cloud_document_requires_reauthorization');
+    assert.equal(claimNextWorkflowRetry('worker'), null);
+  });
+
+  it('preserves corrupt or incompatible state instead of overwriting it with an empty store', () => {
+    const file = path.join(tempHome, 'runtime', 'workflow-runs.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    for (const original of ['{broken', JSON.stringify({ protocol: 'future/v2', runs: [] })]) {
+      fs.writeFileSync(file, original, 'utf8');
+      assert.throws(() => readWorkflowStatus(), /workflow_state_unreadable/u);
+      assert.throws(() => startWorkflowRun({ sessionId: 'new', prompt: 'new' }), /workflow_state_unreadable/u);
+      assert.equal(fs.readFileSync(file, 'utf8'), original);
+    }
+  });
+
+  it('rejects invalid delivery summaries without erasing the execution replay barrier', () => {
+    const run = startWorkflowRun({ sessionId: 'delivery', prompt: 'done' });
+    const summary = { status: 'pending' as const, resultHash: 'a'.repeat(64), attempts: 0, sentParts: 0, totalParts: 0 };
+    recordWorkflowDeliveryState(run.id, summary);
+    assert.throws(() => completeWorkflowRun(run.id), /workflow_delivery_not_confirmed/);
+    assert.throws(() => completeWorkflowRetry(run.id), /workflow_delivery_not_confirmed/);
+    assert.throws(() => recordWorkflowDeliveryState(run.id, { ...summary, status: 'succeeded' }), /invalid_workflow_delivery_summary/);
+    const file = path.join(tempHome, 'runtime', 'workflow-runs.json');
+    const state = JSON.parse(fs.readFileSync(file, 'utf8')); state.runs[0].delivery = null;
+    const broken = JSON.stringify(state); fs.writeFileSync(file, broken);
+    assert.throws(() => requestWorkflowRetry(run.id), /workflow_state_unreadable/);
+    assert.equal(fs.readFileSync(file, 'utf8'), broken);
+  });
+
+  it('never replays interrupted execution or retries with an observation gap', () => {
+    for (const status of ['running', 'retrying'] as const) {
+      const run = startWorkflowRun({ sessionId: `interrupted-${status}`, prompt: 'create' });
+      recordWorkflowRecoveryInfo(run.id, { prompt: 'create', maxAutoAttempts: 3 });
+      if (status === 'retrying') {
+        failWorkflowRun(run.id, 'transient');
+        requestWorkflowRetry(run.id, 'manual');
+        claimNextWorkflowRetry('worker');
+      } else {
+        appendWorkflowEvent(run.id, 'executing', 'executor.executing', 'started');
+      }
+      const recovered = markInterruptedWorkflowRuns('next').find((item) => item.id === run.id);
+      assert.equal(recovered?.status, 'failed');
+      assert.equal(claimNextWorkflowRetry('other'), null);
+    }
+  });
+
+  it('blocks manual retry after restart even when an interim summary said replay was safe', () => {
+    for (const replaySafety of ['safe_read_only', 'safe_no_tools', 'unsafe_side_effects'] as const) {
+      const run = startWorkflowRun({ sessionId: replaySafety, prompt: 'task' });
+      recordWorkflowRecoveryInfo(run.id, { prompt: 'task' });
+      appendWorkflowEvent(run.id, 'executing', 'executor.executing', 'started');
+      appendWorkflowEvent(run.id, 'finalizing', 'execution.evidence', 'interim evidence', { replaySafety });
+
+      const recovered = markInterruptedWorkflowRuns('restart').find((item) => item.id === run.id);
+      assert.equal(recovered?.status, 'failed');
+      assert.equal(requestWorkflowRetry(run.id, 'manual')?.retry?.status, 'unavailable');
+      assert.equal(requestWorkflowRetry(run.id, 'auto')?.retry?.status, 'unavailable');
+      assert.equal(recovered?.execution?.replaySafety, replaySafety === 'unsafe_side_effects' ? replaySafety : 'unsafe_unknown');
+      assert.equal(claimNextWorkflowRetry('worker'), null);
+    }
+  });
+
+  it('rejects already queued retries from legacy restart recovery without blocking observed read-only failures', () => {
+    const run = startWorkflowRun({ sessionId: 'legacy-interruption', prompt: 'read' });
+    recordWorkflowRecoveryInfo(run.id, { prompt: 'read' });
+    appendWorkflowEvent(run.id, 'executing', 'executor.executing', 'started');
+    markInterruptedWorkflowRuns('old-runtime');
+    const file = path.join(tempHome, 'runtime', 'workflow-runs.json');
+    const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
+    persisted.runs[0].execution = { replaySafety: 'safe_read_only' };
+    delete persisted.runs[0].events.at(-1).data.executionStarted;
+    persisted.runs[0].status = 'retry_pending';
+    persisted.runs[0].retry.status = 'manual_pending';
+    fs.writeFileSync(file, JSON.stringify(persisted), 'utf8');
+    assert.equal(claimNextWorkflowRetry('worker'), null);
+    assert.equal(requestWorkflowRetry(run.id, 'manual')?.retry?.status, 'unavailable');
+
+    const observed = startWorkflowRun({ sessionId: 'observed-failure', prompt: 'read' });
+    recordWorkflowRecoveryInfo(observed.id, { prompt: 'read' });
+    appendWorkflowEvent(observed.id, 'executing', 'executor.executing', 'started');
+    appendWorkflowEvent(observed.id, 'finalizing', 'execution.evidence', 'observed evidence', { replaySafety: 'safe_read_only' });
+    failWorkflowRun(observed.id, 'observed failure');
+    assert.equal(requestWorkflowRetry(observed.id, 'manual')?.retry?.status, 'manual_pending');
+    assert.equal(claimNextWorkflowRetry('worker')?.id, observed.id);
+  });
+
+  it('rejects unsafe retry requests and tampered legacy pending queues at claim time', () => {
+    const run = startWorkflowRun({ sessionId: 'unsafe', prompt: 'create document' });
+    recordWorkflowRecoveryInfo(run.id, { prompt: 'create document' });
+    appendWorkflowEvent(run.id, 'executing', 'execution.tool.started', 'write', { replaySafety: 'unsafe_side_effects' });
+    failWorkflowRun(run.id, 'network failure');
+    assert.equal(requestWorkflowRetry(run.id, 'auto')?.retry?.status, 'unavailable');
+    assert.equal(requestWorkflowRetry(run.id, 'manual')?.retry?.status, 'unavailable');
+    const file = path.join(tempHome, 'runtime', 'workflow-runs.json');
+    const persisted = JSON.parse(fs.readFileSync(file, 'utf8'));
+    persisted.runs[0].status = 'retry_pending';
+    persisted.runs[0].retry.status = 'manual_pending';
+    fs.writeFileSync(file, JSON.stringify(persisted), 'utf8');
+    assert.equal(claimNextWorkflowRetry('worker'), null);
+    assert.equal(readWorkflowStatus().runs[0].status, 'failed');
+    assert.equal(readWorkflowStatus().runs[0].retry?.status, 'unavailable');
+  });
+
+  it('respects a zero automatic retry budget while allowing one explicit manual request', () => {
+    const run = startWorkflowRun({ sessionId: 'zero-budget', prompt: 'read' });
+    recordWorkflowRecoveryInfo(run.id, { prompt: 'read', maxAutoAttempts: 0 });
+    failWorkflowRun(run.id, 'temporary');
+    assert.equal(requestWorkflowRetry(run.id, 'auto')?.status, 'failed');
+    assert.equal(claimNextWorkflowRetry('worker'), null);
+    assert.equal(requestWorkflowRetry(run.id, 'manual')?.status, 'retry_pending');
+    assert.equal(claimNextWorkflowRetry('worker')?.id, run.id);
+  });
+
+  it('records prompt completeness and refuses truncated recovery inputs', () => {
+    for (const length of [12_000, 12_001]) {
+      const run = startWorkflowRun({ sessionId: `bounded-${length}`, prompt: 'read' });
+      recordWorkflowRecoveryInfo(run.id, { prompt: 'x'.repeat(length) });
+      failWorkflowRun(run.id, 'temporary');
+      const updated = requestWorkflowRetry(run.id, 'manual');
+      assert.equal(updated?.recovery?.input?.inputComplete, length === 12_000);
+      assert.equal(updated?.status, length === 12_000 ? 'retry_pending' : 'failed');
+    }
+  });
+
+  it('keeps cancellation terminal after late completion, failure, events or retry', () => {
+    const run = startWorkflowRun({ sessionId: 'cancelled', prompt: 'task' });
+    recordWorkflowRecoveryInfo(run.id, { prompt: 'task', turnId: 'turn-a' });
+    cancelWorkflowRun(run.id);
+    assert.equal(completeWorkflowRun(run.id)?.status, 'cancelled');
+    assert.equal(failWorkflowRun(run.id, 'late')?.status, 'cancelled');
+    assert.equal(completeWorkflowRetry(run.id)?.status, 'cancelled');
+    assert.equal(failWorkflowRetry(run.id, 'late')?.status, 'cancelled');
+    assert.equal(appendWorkflowEvent(run.id, 'executing', 'late', 'late')?.status, 'cancelled');
+    assert.equal(requestWorkflowRetry(run.id, 'auto')?.status, 'cancelled');
+    assert.equal(readWorkflowStatus().runs[0].recovery?.input?.turnId, 'turn-a');
   });
 
   it('records ordered workflow stages and completion', () => {
@@ -262,6 +459,16 @@ describe('workflow status store', () => {
     assert.equal(recovered?.retry?.status, 'auto_pending');
     assert.equal(recovered?.retry?.attempts, 0);
     assert.equal(recovered?.recovery?.input?.prompt, '继续处理这条消息');
+    assert.equal(claimNextWorkflowRetry('worker')?.id, run.id);
+  });
+
+  it('keeps a proved pre-dispatch interruption manually retryable when the automatic budget is zero', () => {
+    const run = startWorkflowRun({ sessionId: 'before-dispatch-zero-budget', prompt: 'read' });
+    recordWorkflowRecoveryInfo(run.id, { prompt: 'read', maxAutoAttempts: 0 });
+    assert.equal(markInterruptedWorkflowRuns('restart')[0].status, 'failed');
+    assert.equal(requestWorkflowRetry(run.id, 'auto')?.retry?.status, 'unavailable');
+    assert.equal(requestWorkflowRetry(run.id, 'manual')?.retry?.status, 'manual_pending');
+    assert.equal(claimNextWorkflowRetry('worker')?.id, run.id);
   });
 
   it('persists Feishu sender metadata for cloud document retry prechecks', () => {

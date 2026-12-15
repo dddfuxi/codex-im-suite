@@ -1,16 +1,21 @@
 import React, { memo, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { WorkspaceReviewPanel } from './components/WorkspaceReviewPanel.js';
+import { FeishuPersonId } from './components/FeishuPersonId.js';
+import { feishuPersonName, permissionConfirmation, permissionWriteName, type PermissionIdentity } from './permission-identity.js';
+import { canDraftWorkspaceHandoff, canRetryWorkflow, workflowRetryLabel, workflowDeliverySummary, retryFromPanel, workflowStatusLabel } from './workflow-control-view-model.js';
 import {
-  CONTROL_COMMAND_SCHEMA,
   CONTROL_PANEL_STATE_SCHEMA,
-  type ControlCommandRequest,
-  type ControlCommandResult as HostResult,
   type ControlPanelStateContract,
+  type WebLiveSyncStatus as LiveSyncState,
+  type LocalIsolationCheckResult,
+  type IsolatedModelCheckResult,
   type RuntimeActionContract as RuntimeAction,
   type RuntimeUnitContract,
 } from '@codex-im-suite/contracts/control-api';
 import type { ProjectRegistrySnapshotContract } from '@codex-im-suite/contracts/project-registry';
-import type { CodexModelCatalogContract } from '@codex-im-suite/contracts/panel-settings';
+import type { CodexModelCatalogContract, PanelSettingsStateContract } from '@codex-im-suite/contracts/panel-settings';
+import { DEFAULT_MODEL_API_TOOL_STEP_LIMIT, MAX_MODEL_API_TOOL_STEP_LIMIT } from '@codex-im-suite/contracts/model-api';
 import type {
   WorkflowPanelRunContract as WorkflowRun,
   WorkflowPanelStateContract as WorkflowStatus,
@@ -78,19 +83,15 @@ import {
   X,
 } from 'lucide-react';
 import {
-  panelNavigation,
-  panelPageMeta,
+  dailyParent, initialPanelMode, type PanelMode,
+  panelPageMeta, panelPageAvailable,
   resolveLegacyServiceTab,
   resolvePageId,
   type PageId,
   type ServiceTabId,
 } from './panel-navigation.js';
-import { ArchitecturePage } from './pages/ArchitecturePage.js';
 import { McpPage } from './pages/McpPage.js';
 import { ModelsPluginsPage } from './pages/ModelsPluginsPage.js';
-import { PromptPage } from './pages/PromptPage.js';
-import { SkillsPage } from './pages/SkillsPage.js';
-import { ScheduledTasksPage } from './pages/ScheduledTasksPage.js';
 import type { PromptSnapshotPanelState } from './prompt-view-model.js';
 import type { SkillGovernancePanelState } from './skill-view-model.js';
 import type { ScheduledTaskPanelState } from './scheduled-task-view-model.js';
@@ -117,13 +118,28 @@ import {
   type StickerRevisionAction,
   type StickerStatusFilter,
 } from './sticker-library-view-model.js';
+import { PanelShell, SectionTabs } from './components/PanelShell.js';
+import { WorkbenchPage } from './pages/WorkbenchPage.js';
+import { taskUsage } from '@codex-im-suite/contracts/workflow';
+import { useHostBridge, isControlPanelWebViewHost } from './use-host-bridge.js';
+import { useBotFleet } from './use-bot-fleet.js';
+import { botPreferenceChanges, deepSeekSetup, executorHint, executorLabel, harnessReadOnly, modelSettingsView } from './bot-fleet-view-model.js';
 import './styles.css';
+import './workbench.css';
+
+const GroupPermissionsPage = React.lazy(() => import('./pages/GroupPermissionsPage.js').then(m => ({ default: m.GroupPermissionsPage })));
+const BotFleetPage = React.lazy(() => import('./pages/BotFleetPage.js').then(m => ({ default: m.BotFleetPage })));
+const ArchitecturePage = React.lazy(() => import('./pages/ArchitecturePage.js').then(m => ({ default: m.ArchitecturePage })));
+const PromptPage = React.lazy(() => import('./pages/PromptPage.js').then(m => ({ default: m.PromptPage })));
+const SkillsPage = React.lazy(() => import('./pages/SkillsPage.js').then(m => ({ default: m.SkillsPage })));
+const ScheduledTasksPage = React.lazy(() => import('./pages/ScheduledTasksPage.js').then(m => ({ default: m.ScheduledTasksPage })));
+const modeKey = 'codex-im-suite-panel-mode';
 
 type StatusKind = 'ok' | 'warning' | 'error' | 'idle';
 type ThemeMode = 'light' | 'dark';
 type CommandNoticeStatus = 'running' | 'success' | 'error';
 
-type ActivityRecord = {
+export type ActivityRecord = {
   level: string;
   title: string;
   message: string;
@@ -139,6 +155,7 @@ type CommandNotice = {
 };
 
 type ServiceItem = {
+  connection?: string;
   id: string;
   title: string;
   status: StatusKind;
@@ -208,38 +225,7 @@ type ExtensionItem = {
   canRemove?: boolean;
 };
 
-type SettingsState = {
-  defaultWorkDir: string;
-  allowedRoots: string;
-  memoryRepo: string;
-  additionalDirs: string;
-  replyStyleHint: string;
-  defaultExecutorId: string;
-  localAiKind: string;
-  localAiBaseUrl: string;
-  ollamaModelsDir: string;
-  localAiModel: string;
-  localAiApiKeyAction: 'keep' | 'set' | 'clear';
-  localAiApiKeyValue: string;
-  localAiApiKeyMasked: string;
-  localAiApiKeySet: boolean;
-  localAiTimeoutMs: string;
-  codexModelSource: 'official' | 'local_api' | 'external_api' | string;
-  codexRoutingMode: 'manual' | 'auto_failover' | string;
-  codexApiFallbackChain: string;
-  codexBaseUrl: string;
-  codexModel: string;
-  codexPassModel: boolean;
-  codexReasoningEffort: string;
-  memoryOptimizerEnabled: boolean;
-  memoryOptimizerIntervalDays: string;
-  memoryOptimizerModelSource: 'codex_primary' | 'local_ai' | 'external_api' | string;
-  codexApiKeyAction: 'keep' | 'set' | 'clear';
-  codexApiKeyValue: string;
-  codexApiKeyMasked: string;
-  codexApiKeySet: boolean;
-  safetyPolicyProfile: 'strict' | 'balanced' | 'fluent' | string;
-};
+type SettingsState = PanelSettingsStateContract;
 
 type AiStrategy = 'official' | 'local_api' | 'external_api' | 'auto_failover';
 type CodexSource = 'local_api' | 'external_api' | 'official';
@@ -272,8 +258,12 @@ function localAiLabel(kind: string): string {
 function localAiCapabilityLabel(kind: string): string {
   const normalized = (kind || '').trim().toLowerCase();
   if (normalized === 'ollama' || normalized === 'lmstudio') return '支持 Codex agent';
-  if (normalized === 'vllm' || normalized === 'openai-compatible' || normalized === 'custom') return '仅 Chat Completions';
+  if (isCompatibleLocalAi(normalized)) return '兼容 HTTP API';
   return '不可用';
+}
+
+function isCompatibleLocalAi(kind: string): boolean {
+  return kind === 'vllm' || kind === 'openai-compatible' || kind === 'custom';
 }
 
 function localAiCapabilityHint(kind: string): string {
@@ -281,7 +271,7 @@ function localAiCapabilityHint(kind: string): string {
   if (normalized === 'ollama' || normalized === 'lmstudio') {
     return '会通过 codex exec --oss --local-provider 使用本地模型，不调用 Codex SDK /v1/responses。';
   }
-  return '该 provider 当前不能作为 Codex CLI OSS agent 执行器；手动本地 API 会直接阻断，自动切换只会继续尝试链里的其他来源。';
+  return '默认使用 Chat Completions；填写以 /responses 结尾的完整接口地址时使用 Responses。文件等工具由 Bridge 受控执行。';
 }
 
 function parseCodexChain(value: string): CodexSource[] {
@@ -881,17 +871,6 @@ type RemoteExtensionPreview = {
   reason: string;
 };
 
-type LiveSyncState = {
-  status: 'current' | 'outdated' | 'diverged' | 'missing' | 'error' | 'unavailable';
-  lastSyncedAt: string;
-  suiteCommit: string;
-  liveCommit: string;
-  summary: string;
-  canSync: boolean;
-  detail: string;
-  legacyEntryPresent?: boolean;
-  legacyEntryPath?: string;
-};
 
 type SkillAssetIndexSnapshot = {
   protocol: string;
@@ -910,7 +889,7 @@ type SkillAssetIndexSnapshot = {
   }>;
 };
 
-type PanelState = ControlPanelStateContract<{
+export type PanelState = ControlPanelStateContract<{
   services: ServiceItem[];
   nodes: NodeSnapshot;
   extensions: {
@@ -965,47 +944,6 @@ type PanelState = ControlPanelStateContract<{
   };
 }>;
 
-type HostStateMessage = {
-  type: 'state';
-  data: PanelState;
-};
-
-type HostActivityMessage = {
-  type: 'activity';
-  level: string;
-  title: string;
-  message: string;
-  timestamp: string;
-};
-
-declare global {
-  interface Window {
-    chrome?: {
-      webview?: {
-        postMessage: (message: unknown) => void;
-        addEventListener: (event: 'message', callback: (event: MessageEvent) => void) => void;
-      };
-    };
-  }
-}
-
-const pageIcons = {
-  overview: Activity,
-  services: Power,
-  sessions: History,
-  scheduledTasks: CalendarClock,
-  architecture: Network,
-  prompts: FileText,
-  memory: Search,
-  skills: Layers3,
-  mcp: PlugZap,
-  modelsPlugins: Bot,
-  permissions: ShieldCheck,
-  release: GitBranch,
-  logs: Terminal,
-  settings: Settings,
-} as const;
-
 const fallbackState: PanelState = {
   schema: CONTROL_PANEL_STATE_SCHEMA,
   generatedAt: '-',
@@ -1043,6 +981,7 @@ const fallbackState: PanelState = {
     additionalDirs: '',
     replyStyleHint: '',
     defaultExecutorId: '',
+    runtimeBackend: 'claude',
     localAiKind: 'ollama',
     localAiBaseUrl: 'http://127.0.0.1:11434',
     ollamaModelsDir: '',
@@ -1052,6 +991,12 @@ const fallbackState: PanelState = {
     localAiApiKeyMasked: '',
     localAiApiKeySet: false,
     localAiTimeoutMs: '45000',
+    bridgeProcessingTimeoutMs: null,
+    localAiToolStepLimit: DEFAULT_MODEL_API_TOOL_STEP_LIMIT,
+    localAiImageInput: false,
+    localAiTextFileInput: false,
+    localAiPdfInput: false,
+    localAiStream: false,
     codexModelSource: 'official',
     codexRoutingMode: 'manual',
     codexApiFallbackChain: 'local_api,external_api',
@@ -1137,20 +1082,24 @@ const fallbackState: PanelState = {
 };
 
 const themeStorageKey = 'codex-im-suite-control-panel-theme';
-const controlApiTokenStorageKey = 'codex-im-suite-control-api-token';
 const commandLabels: Record<string, string> = {
   'live.sync': 'Live 同步',
+  'live.openUpdateCenter': '打开更新中心',
   'release.publishBackup': '一键发布',
   'release.prepareMainRelease': '主干发布预检',
   'history.recallBotMessage': '撤回消息',
   'scheduledTasks.pause': '暂停计划任务',
   'scheduledTasks.resume': '恢复计划任务',
-  'scheduledTasks.runNow': '立即运行计划任务',
-  'scheduledTasks.cancelRun': '取消计划任务运行',
+  'scheduledTasks.runNow': '立即运行请求',
+  'scheduledTasks.cancelRun': '取消运行请求',
   'scheduledTasks.delete': '删除计划任务',
   'scheduledTasks.retryDelivery': '重试计划任务投递',
 };
 const trackedCommands = new Set(Object.keys(commandLabels));
+
+function isScheduledTaskRunControl(command: string): boolean {
+  return command === 'scheduledTasks.runNow' || command === 'scheduledTasks.cancelRun';
+}
 
 function confirmReleaseCommand(command: string): boolean {
   if (command === 'release.publishBackup') {
@@ -1171,33 +1120,13 @@ function getInitialTheme(): ThemeMode {
 
 function getInitialPage(): PageId {
   if (typeof window === 'undefined') return 'overview';
-  return resolvePageId(window.location.hash);
+  const page = resolvePageId(window.location.hash);
+  return panelPageAvailable(page, isControlPanelWebViewHost()) ? page : 'overview';
 }
 
 function getInitialServiceTab(): ServiceTabId {
   if (typeof window === 'undefined') return 'services';
   return resolveLegacyServiceTab(window.location.hash);
-}
-
-function createRequestId() {
-  return `web-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function getControlApiToken() {
-  if (typeof window === 'undefined') return '';
-  const queryToken = new URLSearchParams(window.location.search).get('token') ?? '';
-  if (queryToken) {
-    window.localStorage.setItem(controlApiTokenStorageKey, queryToken);
-    return queryToken;
-  }
-  return window.localStorage.getItem(controlApiTokenStorageKey) ?? '';
-}
-
-function buildApiUrl(path: string, token: string) {
-  if (!token) return path;
-  const url = new URL(path, window.location.origin);
-  url.searchParams.set('token', token);
-  return `${url.pathname}${url.search}`;
 }
 
 function splitPaths(value: string) {
@@ -1209,11 +1138,6 @@ function splitPaths(value: string) {
 
 function joinPaths(values: string[]) {
   return values.filter(Boolean).join(';');
-}
-
-function isControlPanelWebViewHost() {
-  if (typeof window === 'undefined') return false;
-  return window.location.hostname === 'control-panel.local' && !!window.chrome?.webview;
 }
 
 function normalizeChatType(value: string) {
@@ -1304,7 +1228,7 @@ function channelLabel(channelType: string) {
 
 function workflowStatusKind(run: WorkflowRun): StatusKind {
   if (run.status === 'succeeded') return 'ok';
-  if (run.status === 'failed') return run.recovery?.kind === 'recoverable' ? 'warning' : 'error';
+  if (run.status === 'failed') return canRetryWorkflow(run) ? 'warning' : 'error';
   if (run.status === 'retry_pending' || run.status === 'retrying') return 'warning';
   return 'warning';
 }
@@ -1791,23 +1715,14 @@ function buildMemoryRelationGroups(item: KnowledgeSearchItem | undefined, remind
   ];
 }
 
-function workflowStatusLabel(run: WorkflowRun) {
-  if (run.retry?.status === 'auto_pending') return '自动重试排队';
-  if (run.retry?.status === 'manual_pending') return '手动重试排队';
-  if (run.retry?.status === 'retrying') return '重试中';
-  if (run.retry?.status === 'exhausted') return '重试耗尽';
-  if (run.recovery?.kind === 'recoverable' && run.status === 'failed') return '可重试';
-  if (run.recovery?.kind === 'not_recoverable') return '不可恢复';
-  return run.stage || run.status;
-}
-
 function workflowModelLabel(run: WorkflowRun) {
-  return describeCodexWorkflowExecution(run.execution).model;
+  return describeCodexWorkflowExecution(run.execution, run.executorId).model;
 }
 
 function workflowModelSourceLabel(run: WorkflowRun) {
   const executorName = run.execution?.executorName || run.executorId;
   const executorId = run.execution?.executorId || run.executorId;
+  if (executorId === 'deepseek') return executorLabel(executorId);
   if (executorName && executorId && executorName !== executorId) return `${executorName} (${executorId})`;
   return executorName || executorId || run.execution?.provider || run.execution?.modelSource || '未知';
 }
@@ -1841,34 +1756,13 @@ function formatWorkflowTokenPart(value?: number) {
 }
 
 function workflowTokenSummary(run: WorkflowRun) {
-  const usage = run.tokenUsage;
-  if (!usage) return '未知';
-  const input = typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens)
-    ? usage.input_tokens
-    : undefined;
-  const output = typeof usage.output_tokens === 'number' && Number.isFinite(usage.output_tokens)
-    ? usage.output_tokens
-    : undefined;
-  const total = typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens)
-    ? usage.total_tokens
-    : (input !== undefined || output !== undefined)
-      ? (input || 0) + (output || 0)
-      : undefined;
-  if (total === undefined && input === undefined && output === undefined) return '未知';
-  return `总 ${formatWorkflowTokenPart(total)}（入 ${formatWorkflowTokenPart(input)} / 出 ${formatWorkflowTokenPart(output)}）`;
+  const u = taskUsage(run.tokenUsage);
+  return '总 ' + formatWorkflowTokenPart(u.total) + '（入 ' + formatWorkflowTokenPart(u.input) + ' / 出 ' + formatWorkflowTokenPart(u.output) + '）';
 }
 
 function workflowCacheTokenSummary(run: WorkflowRun) {
-  const usage = run.tokenUsage;
-  if (!usage) return '';
-  const cacheRead = typeof usage.cache_read_input_tokens === 'number' && Number.isFinite(usage.cache_read_input_tokens)
-    ? usage.cache_read_input_tokens
-    : 0;
-  const cacheCreation = typeof usage.cache_creation_input_tokens === 'number' && Number.isFinite(usage.cache_creation_input_tokens)
-    ? usage.cache_creation_input_tokens
-    : 0;
-  if (cacheRead <= 0 && cacheCreation <= 0) return '';
-  return `读 ${cacheRead} / 写 ${cacheCreation}`;
+  const u = taskUsage(run.tokenUsage);
+  return '读 ' + formatWorkflowTokenPart(u.read) + ' / 写 ' + formatWorkflowTokenPart(u.write);
 }
 
 function workflowEvidenceSummary(run: WorkflowRun) {
@@ -1928,13 +1822,6 @@ function workflowEvidenceSummaryV2(run: WorkflowRun) {
   if (run.execution?.jsonToolRetryAttempted) return `证据：JSON 工具协议重试后失败（${kind}${toolSuffix}）`;
   if (run.execution?.noEvidenceRetryAttempted) return `证据：重试后仍缺少工具结果（${kind}${toolSuffix}）`;
   return `证据：缺少工具结果（${kind}${toolSuffix}）`;
-}
-
-function canRetryWorkflow(run: WorkflowRun) {
-  return !!run.recovery?.input?.prompt
-    && run.status !== 'succeeded'
-    && run.status !== 'retry_pending'
-    && run.status !== 'retrying';
 }
 
 type WorkflowRunLink = {
@@ -2116,6 +2003,7 @@ function formatCommandResult(result: unknown) {
 }
 
 function getRuntimeCategoryLabel(category: string) {
+  if (category === 'unity-editor') return 'Unity 编辑器';
   return category || '未分类';
 }
 
@@ -2128,182 +2016,25 @@ function normalizeDroppedPath(raw: string) {
   return value.replace(/^"+|"+$/g, '');
 }
 
-function useHostBridge() {
-  const [state, setState] = useState<PanelState>(fallbackState);
-  const [activities, setActivities] = useState<ActivityRecord[]>([]);
-  const [pending, setPending] = useState<Record<string, boolean>>({});
-  const [results] = useState(() => new Map<string, { command: string; resolve: (value: unknown) => void; reject: (reason?: unknown) => void }>());
-  const pageInstanceIdRef = useRef(createRequestId());
-  const isWebViewHost = isControlPanelWebViewHost();
-  const controlApiToken = useMemo(() => getControlApiToken(), []);
-  const [debug, setDebug] = useState(() => ({
-    stateMessageCount: 0,
-    activityMessageCount: 0,
-    sessionDetailRequestCount: 0,
-    sessionDetailResultCount: 0,
-  }));
-
-  useEffect(() => {
-    if (!isWebViewHost) {
-      let disposed = false;
-      const loadState = async () => {
-        try {
-          const response = await fetch(buildApiUrl('/api/state', controlApiToken), {
-            cache: 'no-store',
-            headers: controlApiToken ? { Authorization: `Bearer ${controlApiToken}` } : undefined,
-          });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const data = (await response.json()) as PanelState;
-          if (!disposed) {
-            setDebug((current) => ({ ...current, stateMessageCount: current.stateMessageCount + 1 }));
-            setState(data);
-            setActivities(data.activities ?? []);
-          }
-        } catch (error) {
-          if (!disposed) {
-            setActivities((current) => [...current.slice(-220), {
-              level: 'error',
-              title: 'Control API',
-              message: error instanceof Error ? error.message : '状态读取失败',
-              timestamp: new Date().toLocaleTimeString(),
-            }]);
-          }
-        }
-      };
-      void loadState();
-      const events = new EventSource(buildApiUrl('/api/events', controlApiToken));
-      events.addEventListener('state', (event) => {
-        try {
-          const message = JSON.parse((event as MessageEvent).data) as HostStateMessage;
-          if (message.type === 'state') {
-            setDebug((current) => ({ ...current, stateMessageCount: current.stateMessageCount + 1 }));
-            setState(message.data);
-            setActivities(message.data.activities ?? []);
-          }
-        } catch {
-          // Ignore malformed event frames.
-        }
-      });
-      events.onerror = () => {
-        setActivities((current) => [...current.slice(-220), {
-          level: 'warning',
-          title: 'Control API',
-          message: '事件流已断开，继续使用按需刷新。',
-          timestamp: new Date().toLocaleTimeString(),
-        }]);
-      };
-      return () => {
-        disposed = true;
-        events.close();
-      };
-    }
-    window.chrome?.webview?.addEventListener('message', (event: MessageEvent) => {
-      const message = event.data as HostResult | HostStateMessage | HostActivityMessage;
-      if (!message || typeof message !== 'object') return;
-      if (message.type === 'state') {
-        setDebug((current) => ({ ...current, stateMessageCount: current.stateMessageCount + 1 }));
-        setState(message.data);
-        setActivities(message.data.activities ?? []);
-        return;
-      }
-      if (message.type === 'activity') {
-        setDebug((current) => ({ ...current, activityMessageCount: current.activityMessageCount + 1 }));
-        setActivities((current) => [...current.slice(-220), { level: message.level, title: message.title, message: message.message, timestamp: message.timestamp }]);
-        return;
-      }
-      if (message.type === 'result') {
-        const waiter = results.get(message.id);
-        if (!waiter) return;
-        results.delete(message.id);
-        if (waiter.command === 'history.getSessionDetail') {
-          setDebug((current) => ({ ...current, sessionDetailResultCount: current.sessionDetailResultCount + 1 }));
-        }
-        if (message.ok) waiter.resolve(message.data);
-        else waiter.reject(new Error(message.error || '命令执行失败'));
-      }
-    });
-  }, [controlApiToken, isWebViewHost, results]);
-
-  const sendCommand = async (command: string, payload: Record<string, unknown> = {}) => {
-    const id = createRequestId();
-    const request: ControlCommandRequest<Record<string, unknown>> = {
-      schema: CONTROL_COMMAND_SCHEMA,
-      id,
-      type: 'command',
-      command,
-      payload,
-    };
-    setPending((current) => ({ ...current, [command]: true }));
-    try {
-      if (!isWebViewHost) {
-        if (command === 'state.refresh') {
-          const response = await fetch(buildApiUrl('/api/state', controlApiToken), {
-            cache: 'no-store',
-            headers: controlApiToken ? { Authorization: `Bearer ${controlApiToken}` } : undefined,
-          });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const data = (await response.json()) as PanelState;
-          setState(data);
-          setActivities(data.activities ?? []);
-          return data;
-        }
-        const response = await fetch(buildApiUrl('/api/commands', controlApiToken), {
-          method: 'POST',
-          headers: controlApiToken ? { 'Content-Type': 'application/json', Authorization: `Bearer ${controlApiToken}` } : { 'Content-Type': 'application/json' },
-          body: JSON.stringify(request),
-        });
-        const message = (await response.json()) as HostResult;
-        if (!response.ok || !message.ok) throw new Error(message.error || `HTTP ${response.status}`);
-        if (command === 'history.getSessionDetail') {
-          setDebug((current) => ({ ...current, sessionDetailResultCount: current.sessionDetailResultCount + 1 }));
-        } else {
-          void fetch(buildApiUrl('/api/state', controlApiToken), {
-            cache: 'no-store',
-            headers: controlApiToken ? { Authorization: `Bearer ${controlApiToken}` } : undefined,
-          })
-            .then((stateResponse) => stateResponse.ok ? stateResponse.json() : null)
-            .then((nextState: PanelState | null) => {
-              if (nextState) {
-                setState(nextState);
-                setActivities(nextState.activities ?? []);
-              }
-            })
-            .catch(() => undefined);
-        }
-        return message.data;
-      }
-      return await new Promise((resolve, reject) => {
-        results.set(id, { command, resolve, reject });
-        if (command === 'history.getSessionDetail') {
-          setDebug((current) => ({ ...current, sessionDetailRequestCount: current.sessionDetailRequestCount + 1 }));
-        }
-        if (!window.chrome?.webview) {
-          results.delete(id);
-          reject(new Error('当前不在 WebView2 宿主中运行'));
-          return;
-        }
-        window.chrome.webview.postMessage(request);
-      });
-    } finally {
-      setPending((current) => {
-        const next = { ...current };
-        delete next[command];
-        return next;
-      });
-    }
-  };
-
-  const clearActivities = () => {
-    setActivities([]);
-    setState((current) => ({ ...current, activities: [] }));
-  };
-
-  return { state, activities, pending, sendCommand, clearActivities, debug, pageInstanceId: pageInstanceIdRef.current };
-}
-
 function App() {
-  const { state, activities, pending, sendCommand, clearActivities, debug, pageInstanceId } = useHostBridge();
-  const [page, setPage] = useState<PageId>(() => getInitialPage());
+  const { state, activities, pending, sendCommand, updateScheduledTasks, clearActivities, debug, pageInstanceId } = useHostBridge(fallbackState);
+  const [page, setCurrentPage] = useState<PageId>(() => getInitialPage());
+  const desktop = isControlPanelWebViewHost();
+  const fleet = useBotFleet(sendCommand, desktop && (state.generatedAt !== '-' || page === 'botFleet'), page === 'botFleet');
+  const modelView = modelSettingsView(desktop, state.generatedAt !== '-', fleet.currentBot, fleet.stale, state.settings.defaultExecutorId);
+  const harnessLocked = modelView.kind !== 'standard' || harnessReadOnly(desktop, fleet.snapshot, fleet.stale);
+  const [mode, setMode] = useState<PanelMode>(() => initialPanelMode(window.localStorage.getItem(modeKey), page));
+  const [permissionsTab, setPermissionsTab] = useState<'users' | 'groups'>('users');
+  const setPage = (next: PageId) => {
+    if (!panelPageAvailable(next, desktop)) return;
+    if (!dailyParent(next)) setMode('professional');
+    setCurrentPage(next);
+  };
+  const changeMode = (next: PanelMode) => {
+    if (next === 'daily' && !dailyParent(page)) setCurrentPage('overview');
+    setMode(next);
+    window.localStorage.setItem(modeKey, next);
+  };
   const [serviceTab, setServiceTab] = useState<ServiceTabId>(() => getInitialServiceTab());
   const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
   const [runtimeUnits, setRuntimeUnits] = useState<RuntimeUnit[]>([]);
@@ -2318,6 +2049,7 @@ function App() {
   const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false);
   const [commandNotice, setCommandNotice] = useState<CommandNotice | null>(null);
   const [pageRefreshRevision, setPageRefreshRevision] = useState(0);
+  const sessionSequence = useRef(0);
   const lastLoadedSessionKeyRef = useRef('');
   const sessionsRef = useRef<SessionItem[]>([]);
   const inFlightSessionKeyRef = useRef('');
@@ -2340,7 +2072,7 @@ function App() {
   );
   const selectedServiceUnit = runtimeServiceUnits.find((unit) => unit.unitId === selectedServiceUnitId) ?? runtimeServiceUnits[0];
   const selectedExtensionUnit = runtimeExtensionUnits.find((unit) => unit.unitId === selectedExtensionUnitId) ?? runtimeExtensionUnits[0];
-  const architectureBlueprint = useMemo(() => buildSystemBlueprint(state, runtimeUnits), [state, runtimeUnits]);
+  const architectureBlueprint = useMemo(() => page === 'architecture' ? buildSystemBlueprint(state, runtimeUnits) : [], [page, state, runtimeUnits]);
 
   const filteredSessions = useMemo(() => {
     const query = sessionQuery.trim().toLowerCase();
@@ -2361,9 +2093,15 @@ function App() {
   }
 
   async function refreshPanelState() {
+    if (page === 'botFleet') return fleet.refresh();
+    if (page === 'settings' && desktop) await fleet.refresh();
+    if (page === 'scheduledTasks') {
+      setPageRefreshRevision(current => current + 1);
+      return;
+    }
     await runPanelRefresh({
       refreshState: () => sendCommand('state.refresh'),
-      refreshRuntimeUnits: loadRuntimeUnits,
+      refreshRuntimeUnits: usesUnits ? loadRuntimeUnits : async () => {},
       // 页面内部缓存（例如记忆搜索结果和表情包列表）需要显式收到刷新信号。
       invalidatePageData: () => setPageRefreshRevision((current) => current + 1),
     });
@@ -2390,19 +2128,23 @@ function App() {
     }
 
     inFlightSessionKeyRef.current = sessionKey;
-    lastLoadedSessionKeyRef.current = sessionKey;
+    const sequence = ++sessionSequence.current;
     if (!sessionDetail || selectedSessionKey !== sessionKey) {
       setSessionLoading(true);
     }
     try {
       const detail = await sendCommand('history.getSessionDetail', { chatId: active.chatId, sessionId: active.sessionId, force });
+      if (sequence !== sessionSequence.current) return;
+      lastLoadedSessionKeyRef.current = sessionKey;
       setSessionDetail(detail as SessionDetail);
       setSessionError('');
     } catch (error) {
+      if (sequence !== sessionSequence.current) return;
       setSessionDetail(null);
       setSessionError(error instanceof Error ? error.message : '会话详情加载失败。');
       lastLoadedSessionKeyRef.current = '';
     } finally {
+      if (sequence !== sessionSequence.current) return;
       inFlightSessionKeyRef.current = '';
       setSessionLoading(false);
     }
@@ -2415,6 +2157,7 @@ function App() {
     if (!confirmed) return;
 
     await sendCommand('history.deleteSession', { chatId: sessionDetail.chatId, sessionId: sessionDetail.sessionId });
+    sessionSequence.current++;
     setSessionDetail(null);
     setSessionError('');
     setSelectedSessionKey('');
@@ -2424,7 +2167,8 @@ function App() {
   }
 
   async function setSessionPersonRole(user: FeishuPerson, role: PermissionRole) {
-    const label = user.displayName ? `${user.displayName} (${user.userId})` : user.userId;
+    const person = { ...user, channelType: 'feishu' };
+    const label = permissionConfirmation(person);
     if (needsRoleConfirm(user.role, role)) {
       const confirmed = window.confirm(`把“${label}”设置为 ${roleLabel(role)}？\n\n这会修改权限库和兼容配置，并重启桥接后生效。`);
       if (!confirmed) return;
@@ -2432,7 +2176,7 @@ function App() {
     await sendCommand('permissions.upsert', {
       channelType: 'feishu',
       userId: user.userId,
-      displayName: user.displayName,
+      displayName: permissionWriteName(person, user.role),
       role,
       source: 'session-detail',
     });
@@ -2443,11 +2187,34 @@ function App() {
     await sendCommand('state.refresh');
   }
 
+  const [readFailed, setReadFailed] = useState(false);
   useEffect(() => {
-    void sendCommand('state.refresh').catch(() => undefined);
-    void loadRuntimeUnits().catch(() => undefined);
-    void loadReplyPresets().catch(() => undefined);
-  }, []);
+    if (state.generatedAt !== '-') return;
+    const timeout = window.setTimeout(() => {
+      void sendCommand('state.refresh').catch(() => setReadFailed(true));
+    }, 2500);
+    return () => window.clearTimeout(timeout);
+  }, [state.generatedAt]);
+  const watchRuns = page === 'overview' && isControlPanelWebViewHost() && state.generatedAt !== '-';
+  const running = state.workflow.runs.some(r => r.status === 'running' || r.status === 'retrying' || r.status === 'retry_pending');
+  useEffect(() => {
+    if (!watchRuns) return;
+    let inFlight = false;
+    const update = async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      try { await sendCommand('workflow.listRuns'); setReadFailed(false); }
+      catch { setReadFailed(true); }
+      finally { inFlight = false; }
+    };
+    const timer = window.setInterval(update, running ? 3000 : 15000);
+    document.addEventListener('visibilitychange', update);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', update); };
+  }, [watchRuns, running]);
+  const usesUnits = ['blueprint','services','skills','modelsPlugins','mcp','architecture'].includes(page);
+  useEffect(() => {
+    if (usesUnits) void loadRuntimeUnits().catch(() => undefined);
+  }, [usesUnits]);
 
   useEffect(() => {
     sessionsRef.current = state.history.sessions;
@@ -2489,13 +2256,14 @@ function App() {
   const run = async (command: string, payload: Record<string, unknown> = {}) => {
     const label = commandLabels[command] ?? command;
     const tracked = trackedCommands.has(command);
+    const requestsScheduledRun = isScheduledTaskRunControl(command);
     const startedAt = Date.now();
     if (tracked) {
       setCommandNotice({
         command,
         label,
         status: 'running',
-        message: `${label}正在执行，请不要重复点击。`,
+        message: requestsScheduledRun ? `${label}正在提交，请不要重复点击。` : `${label}正在执行，请不要重复点击。`,
         startedAt,
       });
     }
@@ -2506,13 +2274,16 @@ function App() {
           command,
           label,
           status: 'success',
-          message: `${label}已完成 · 用时 ${formatDuration(Date.now() - startedAt)}`,
+          message: requestsScheduledRun ? `${label}已受理，请查看任务状态。` : `${label}已完成 · 用时 ${formatDuration(Date.now() - startedAt)}`,
           startedAt,
         });
       }
       return result;
     } catch (error) {
-      if (tracked) {
+      if (tracked && command.startsWith('scheduledTasks.')) {
+        // The task page reports the error together with the refreshed, authoritative state.
+        setCommandNotice(current => current?.command === command && current.startedAt === startedAt ? null : current);
+      } else if (tracked) {
         setCommandNotice({
           command,
           label,
@@ -2526,6 +2297,10 @@ function App() {
   };
 
   const syncLive = async () => {
+    if (state.liveSync.canOpenUpdateCenter) {
+      await run('live.openUpdateCenter');
+      return;
+    }
     const confirmed = window.confirm('将执行开发版 suite -> live skill 同步；不会提交、推送或打包。\n\n如果 live skill、portable 或相关发布目录里的 exe 正在运行，脚本会自动关闭这些目标目录内的进程后继续；若当前窗口来自被更新目录，窗口可能关闭。');
     if (!confirmed) return;
     await run('live.sync');
@@ -2550,87 +2325,23 @@ function App() {
   };
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">CI</div>
-          <div>
-            <div className="brand-title">Codex IM Suite</div>
-            <div className="brand-meta">WebView2 Console</div>
-          </div>
-        </div>
-        <nav className="nav-list">
-          {panelNavigation.map((group) => (
-            <section className="nav-group" key={group.id} aria-label={group.label}>
-              <div className="nav-group-label">{group.label}</div>
-              {group.pages.map((pageId) => {
-                const Icon = pageIcons[pageId];
-                const label = panelPageMeta[pageId].label;
-                return (
-                  <button key={pageId} className={page === pageId ? 'nav-item active' : 'nav-item'} onClick={() => setPage(pageId)} title={label}>
-                    <Icon size={17} />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </section>
-          ))}
-        </nav>
-        <div className="sidebar-footer">
-          <StatusPill status={state.suite.gitDirty > 0 ? 'warning' : 'ok'} label={state.suite.gitDirty > 0 ? `${state.suite.gitDirty} 项待提交` : '工作区干净'} />
-          <div className="micro-copy">{state.suite.branch} · {state.suite.commit}</div>
-        </div>
-      </aside>
-
-      <main className="workspace">
-        <header className="topbar">
-          <div className="topbar-title">
-            <div className="eyebrow">Suite {state.suite.version} · 协议 {state.suite.protocol}</div>
-            <h1>{panelPageMeta[page].label}</h1>
-            <LiveSyncBanner liveSync={state.liveSync} pending={pending['live.sync']} onSync={() => void syncLive()} />
-          </div>
-          <div className="topbar-actions">
-            <button className="theme-button" title="切换白天 / 夜晚模式" onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}>
-              {theme === 'dark' ? <SunMedium size={16} /> : <MoonStar size={16} />}
-              <span>{theme === 'dark' ? '夜间' : '白天'}</span>
-            </button>
-            <button className="icon-button" title="刷新状态" onClick={() => void refreshPanelState()} disabled={pending['state.refresh']}>
-              <RefreshCw size={16} className={pending['state.refresh'] ? 'spin' : ''} />
-            </button>
-            <button
-              className="theme-button"
-              title="重启控制面板"
-              onClick={() => {
-                if (window.confirm('重启控制面板？\n\n新面板启动后，当前窗口会自动关闭。')) {
-                  void run('panel.restart');
-                }
-              }}
-              disabled={pending['panel.restart']}
-            >
-              <RotateCw size={16} className={pending['panel.restart'] ? 'spin' : ''} />
-              <span>重启面板</span>
-            </button>
-            <button className="primary-button" onClick={() => {
-              if (confirmReleaseCommand('release.publishBackup')) {
-                void run('release.publishBackup').then(loadRuntimeUnits).catch(() => undefined);
-              }
-            }} disabled={pending['release.publishBackup']}>
-              <Rocket size={16} className={pending['release.publishBackup'] ? 'spin' : ''} />
-              一键发布
-            </button>
-            <button className="primary-button" onClick={() => {
-              if (confirmReleaseCommand('release.prepareMainRelease')) {
-                void run('release.prepareMainRelease').then(loadRuntimeUnits).catch(() => undefined);
-              }
-            }} disabled={pending['release.prepareMainRelease']}>
-              <ListChecks size={16} className={pending['release.prepareMainRelease'] ? 'spin' : ''} />
-              主干发布预检
-            </button>
-          </div>
-        </header>
+    <PanelShell state={state} page={page} mode={mode} dark={theme === 'dark'}
+      desktop={desktop} currentBot={fleet.currentBot}
+      refreshing={!!pending['state.refresh'] || (page === 'botFleet' && fleet.busy) || (page === 'scheduledTasks' && !!(pending['scheduledTasks.list'] || pending['scheduledTasks.status']))} updating={!!pending['live.openUpdateCenter']}
+      navigate={setPage} changeMode={changeMode} toggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+      refresh={() => void refreshPanelState().then(() => setReadFailed(false), () => setReadFailed(true))}
+      update={state.liveSync.canOpenUpdateCenter && isControlPanelWebViewHost() ? () => void syncLive().catch(() => undefined) : undefined}
+      restart={() => { if (window.confirm('确认重启控制面板？')) void run('panel.restart'); }}>
+        {readFailed && <div className="work-notice" role="alert">未能读取最新状态，请点击右上角刷新。</div>}
+        <React.Suspense fallback={<p>正在加载…</p>}>
+        {page === 'botFleet' && desktop && <BotFleetPage fleet={fleet}
+          services={() => { setServiceTab('services'); setPage('services'); }} settings={() => setPage('settings')} />}
+        {page === 'overview' && <WorkbenchPage state={state} run={run} pending={pending} navigate={setPage}
+          desktop={isControlPanelWebViewHost()} openSession={key => {setSessionQuery(''); setPage('sessions'); void openSessionDetail(key);}}/>}
+        {page === 'release' && <LiveSyncBanner liveSync={state.liveSync} pending={pending['live.sync'] || pending['live.openUpdateCenter']} onSync={() => void syncLive()}/>}
         {commandNotice && <CommandStatusBanner notice={commandNotice} onDismiss={() => setCommandNotice(null)} />}
 
-        {page === 'overview' && (
+        {page === 'blueprint' && (
           <OverviewPage
             state={state}
             runtimeUnits={runtimeUnits}
@@ -2646,6 +2357,7 @@ function App() {
         )}
         {page === 'services' && (
           <ServiceWorkspacePage
+            harnessLocked={harnessLocked}
             activeTab={serviceTab}
             setActiveTab={setServiceTab}
             state={state}
@@ -2661,7 +2373,8 @@ function App() {
           <ScheduledTasksPage
             state={state.scheduledTasks}
             run={run}
-            refresh={async () => { await run('state.refresh'); }}
+            publish={updateScheduledTasks}
+            refreshRevision={pageRefreshRevision}
             pending={pending}
           />
         )}
@@ -2673,7 +2386,13 @@ function App() {
             openPath={async (path) => { await run('path.openAny', { path }); }}
           />
         )}
-        {page === 'permissions' && <PermissionsPage state={state} run={run} pending={pending} />}
+        {page === 'permissions' && <>
+          <SectionTabs items={[[ 'users','用户' ],[ 'groups','群聊' ]] as const} active={permissionsTab} select={setPermissionsTab}/>
+          {permissionsTab === 'users' ? <PermissionsPage state={state} run={run} pending={pending} /> :
+            <React.Suspense fallback={<p>正在读取群权限…</p>}>
+              <GroupPermissionsPage sessions={state.history.sessions} directory={state.permissions?.subjects ?? []} run={run}/>
+            </React.Suspense>}
+        </>}
         {page === 'skills' && (
           <SkillsPage
             governance={state.skillGovernance}
@@ -2740,6 +2459,9 @@ function App() {
         {page === 'memory' && <MemoryPage state={state} run={run} pending={pending} refreshRevision={pageRefreshRevision} />}
         {page === 'settings' && (
           <SettingsPage
+            harnessLocked={harnessLocked}
+            modelView={modelView}
+            openFleet={desktop && fleet.snapshot?.canManage ? () => setPage('botFleet') : undefined}
             state={state}
             run={run}
             pending={pending}
@@ -2748,12 +2470,12 @@ function App() {
           />
         )}
         {page === 'logs' && <LogsPage activities={activities} clearActivities={clearActivities} />}
-      </main>
-    </div>
+        </React.Suspense>
+    </PanelShell>
   );
 }
 
-type PageProps = {
+export type PageProps = {
   state: PanelState;
   run: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
   pending: Record<string, boolean>;
@@ -2825,7 +2547,7 @@ function OverviewPage({
           <MiniButton label="刷新" icon={<RefreshCw size={14} />} onClick={refresh} pending={refreshPending} />
         </div>
         <div className="summary-grid wide">
-          <SummaryFact label="Suite" value={state.suite.version} />
+          <SummaryFact label={state.liveSync.canOpenUpdateCenter ? '开发包版本' : 'Suite'} value={state.suite.version} />
           <SummaryFact label="分支" value={state.suite.branch || 'loading'} />
           <SummaryFact label="Commit" value={state.suite.commit || 'loading'} />
           <SummaryFact label="协议" value={state.suite.protocol || 'loading'} />
@@ -3101,6 +2823,7 @@ function SystemBlueprint({ nodes }: { nodes: SystemBlueprintNode[] }) {
 }
 
 function ServiceWorkspacePage({
+  harnessLocked,
   activeTab,
   setActiveTab,
   state,
@@ -3111,6 +2834,7 @@ function ServiceWorkspacePage({
   invokeAction,
   pending,
 }: {
+  harnessLocked: boolean;
   activeTab: ServiceTabId;
   setActiveTab: (value: ServiceTabId) => void;
   state: PanelState;
@@ -3145,7 +2869,7 @@ function ServiceWorkspacePage({
         />
       )}
       {activeTab === 'nodes' && <NodesPage state={state} run={run} pending={pending} />}
-      {activeTab === 'executors' && <ExecutorsPage state={state} run={run} pending={pending} />}
+      {activeTab === 'executors' && <ExecutorsPage harnessLocked={harnessLocked} state={state} run={run} pending={pending} />}
     </section>
   );
 }
@@ -3292,19 +3016,19 @@ function NodesPage({ state, run, pending }: PageProps) {
   );
 }
 
-function ExecutorsPage({ state, run, pending }: PageProps) {
+function ExecutorsPage({ state, run, pending, harnessLocked }: PageProps & { harnessLocked: boolean }) {
   const executors = state.executors?.executors ?? [];
   const runs = state.workflow?.runs ?? [];
   const lastSelection = state.executors?.lastSelection;
   const recentRuns = runs.slice(-40).reverse();
   const [selectedExecutorId, setSelectedExecutorId] = useState('');
   const selectedExecutor = executors.find((executor) => executor.id === selectedExecutorId) ?? executors[0];
-  const defaultExecutorId = (state.executors?.defaultExecutorId || state.settings.defaultExecutorId || '').trim();
+  const defaultExecutorId = (state.settings.defaultExecutorId ?? state.executors?.defaultExecutorId ?? '').trim();
   const defaultExecutor = executors.find((executor) => executor.id === defaultExecutorId);
 
   const saveDefaultExecutor = async (executorId: string) => {
     const result = await run('settings.saveAndRestartBridge', {
-      settings: { ...state.settings, defaultExecutorId: executorId },
+      settings: { defaultExecutorId: executorId },
     });
     await run('state.refresh');
     return result;
@@ -3326,10 +3050,11 @@ function ExecutorsPage({ state, run, pending }: PageProps) {
       <section className="panel">
         <SectionHeader title="执行器目录" />
         <p className="detail-copy">执行器是请求路由候选，不是可启动或停止的服务。</p>
+        {harnessLocked && <p className="detail-copy">请在本机主面板的「机器人管理」中更换默认执行后端。</p>}
         <div className="summary-grid">
           <SummaryFact label="可用执行器" value={`${executors.filter((item) => item.enabled).length}/${executors.length}`} compact />
-          <SummaryFact label="默认执行器" value={defaultExecutor?.displayName || defaultExecutorId || '自动'} compact />
-          <SummaryFact label="最近选择" value={lastSelection?.executorId || '-'} compact />
+          <SummaryFact label="已保存默认执行器" value={executorLabel(defaultExecutorId, defaultExecutor?.displayName) || '自动'} compact />
+          <SummaryFact label="最近选择" value={executorLabel(lastSelection?.executorId || '-')} compact />
           <SummaryFact label="Workflow" value={`${runs.length}`} compact />
           <SummaryFact label="协议" value={state.executors?.protocol || 'executor-runtime/v1'} compact />
         </div>
@@ -3344,7 +3069,7 @@ function ExecutorsPage({ state, run, pending }: PageProps) {
             {executors.map((executor) => (
               <button key={executor.id} type="button" className={selectedExecutor?.id === executor.id ? 'runtime-row active' : 'runtime-row'} onClick={() => setSelectedExecutorId(executor.id)}>
                 <div>
-                  <strong>{executor.displayName}</strong>
+                  <strong>{executorLabel(executor.id, executor.displayName)}</strong>
                   <span>{executor.kind} · {executor.riskLevel} · priority {executor.priority}</span>
                 </div>
                 <div className="runtime-row-status">
@@ -3361,24 +3086,24 @@ function ExecutorsPage({ state, run, pending }: PageProps) {
           {selectedExecutor ? (
             <div className="detail-stack">
               <div className="runtime-tile-head">
-                <strong>{selectedExecutor.displayName}</strong>
+                <strong>{executorLabel(selectedExecutor.id, selectedExecutor.displayName)}</strong>
                 <StatusPill status={selectedExecutor.enabled ? 'ok' : 'idle'} label={selectedExecutor.enabled ? '启用' : '停用'} />
               </div>
-              <p className="detail-copy">{selectedExecutor.description || '暂无说明。'}</p>
+              <p className="detail-copy">{executorHint(selectedExecutor.id, selectedExecutor.description)}</p>
               <div className="command-band dense executor-source-actions">
                 <MiniButton
                   label={selectedExecutor.id === defaultExecutorId ? '当前默认' : '设为默认'}
                   icon={<CheckCircle2 size={14} />}
                   onClick={() => void saveDefaultExecutor(selectedExecutor.id)}
                   pending={pending['settings.saveAndRestartBridge']}
-                  disabled={!selectedExecutor.enabled || selectedExecutor.id === defaultExecutorId}
+                  disabled={harnessLocked || selectedExecutor.id === 'deepseek' || !selectedExecutor.enabled || selectedExecutor.id === defaultExecutorId}
                 />
                 <MiniButton
                   label="恢复自动"
                   icon={<X size={14} />}
                   onClick={() => void saveDefaultExecutor('')}
                   pending={pending['settings.saveAndRestartBridge']}
-                  disabled={!defaultExecutorId}
+                  disabled={harnessLocked || !defaultExecutorId}
                 />
               </div>
               <dl className="kv">
@@ -3420,7 +3145,7 @@ function ExecutorsPage({ state, run, pending }: PageProps) {
             <div key={runItem.id} className="runtime-row">
               <div>
                 <strong>{runItem.promptPreview || runItem.id}</strong>
-                <span>{runItem.stage} · {runItem.executorId || '未选择'} · {runItem.sessionId}</span>
+                <span>{runItem.stage} · {executorLabel(runItem.execution?.executorId || runItem.executorId || '未选择')} · {runItem.sessionId}</span>
                 <span className="workflow-inline-summary">
                   模型：{workflowModelLabel(runItem)}　Token：{workflowTokenSummary(runItem)}　来源：{workflowModelSourceLabel(runItem)}
                 </span>
@@ -3430,6 +3155,7 @@ function ExecutorsPage({ state, run, pending }: PageProps) {
                 <span className="workflow-inline-summary">
                   {workflowEvidenceSummaryV2(runItem)}
                 </span>
+                {runItem.delivery && <p>{workflowDeliverySummary(runItem)}</p>}
                 {(runItem.recovery?.reason || runItem.retry?.lastError || runItem.error) && (
                   <p>{runItem.recovery?.reason || runItem.retry?.lastError || runItem.error}</p>
                 )}
@@ -3437,9 +3163,9 @@ function ExecutorsPage({ state, run, pending }: PageProps) {
               <div className="row-actions">
                 <StatusPill status={workflowStatusKind(runItem)} label={workflowStatusLabel(runItem)} />
                 <MiniButton
-                  label="重试"
+                  label={workflowRetryLabel(runItem)}
                   icon={<RotateCw size={14} />}
-                  onClick={() => void run('workflow.retryRun', { id: runItem.id }).then(() => run('state.refresh'))}
+                  onClick={() => void retryFromPanel(runItem,run)?.then(() => run('state.refresh'))}
                   pending={pending['workflow.retryRun']}
                   disabled={!canRetryWorkflow(runItem)}
                 />
@@ -3451,6 +3177,17 @@ function ExecutorsPage({ state, run, pending }: PageProps) {
       </section>
     </section>
   );
+}
+
+function PermissionPerson({ item }: { item: PermissionIdentity }) {
+  if (item.channelType === 'feishu') return <>
+    <strong>{feishuPersonName(item.displayName, item.userId) || '未获取姓名'}</strong>
+    <FeishuPersonId id={item.userId} />
+  </>;
+  return <>
+    <strong>{item.displayName || item.userId}</strong>
+    <span>{channelLabel(item.channelType)} · {item.userId}</span>
+  </>;
 }
 
 function PermissionsPage({ state, run, pending }: PageProps) {
@@ -3480,7 +3217,7 @@ function PermissionsPage({ state, run, pending }: PageProps) {
     .slice(0, 24);
 
   const saveRole = async (item: PermissionSubject | PermissionCandidate, nextRole: PermissionRole, currentRole: PermissionRole | '' = '') => {
-    const label = item.displayName ? `${item.displayName} (${item.userId})` : item.userId;
+    const label = permissionConfirmation(item);
     if (needsRoleConfirm(currentRole, nextRole)) {
       const confirmed = window.confirm(`把“${label}”设置为 ${roleLabel(nextRole)}？\n\n权限变更会写入本机权限库和兼容 env。Operator/Owner 会扩大可执行范围。`);
       if (!confirmed) return;
@@ -3488,7 +3225,7 @@ function PermissionsPage({ state, run, pending }: PageProps) {
     await run('permissions.upsert', {
       channelType: item.channelType,
       userId: item.userId,
-      displayName: item.displayName,
+      displayName: permissionWriteName(item, currentRole),
       role: nextRole,
       source: 'control-panel',
     });
@@ -3496,7 +3233,7 @@ function PermissionsPage({ state, run, pending }: PageProps) {
   };
 
   const removeSubject = async (item: PermissionSubject) => {
-    const label = item.displayName ? `${item.displayName} (${item.userId})` : item.userId;
+    const label = permissionConfirmation(item);
     const confirmed = window.confirm(`移除“${label}”的 ${channelLabel(item.channelType)} 权限？\n\n这会同步更新兼容 env。`);
     if (!confirmed) return;
     await run('permissions.remove', { channelType: item.channelType, userId: item.userId });
@@ -3549,8 +3286,7 @@ function PermissionsPage({ state, run, pending }: PageProps) {
             {filteredSubjects.map((item) => (
               <div key={permissionKey(item)} className="permission-row">
                 <div className="permission-user">
-                  <strong>{item.displayName || item.userId}</strong>
-                  <span>{channelLabel(item.channelType)} · {item.userId}</span>
+                  <PermissionPerson item={item} />
                   <span>{item.source || 'manual'} · 更新 {item.updatedAt || '-'}</span>
                 </div>
                 <StatusPill status={roleStatus(item.role)} label={roleLabel(item.role)} />
@@ -3576,8 +3312,7 @@ function PermissionsPage({ state, run, pending }: PageProps) {
             {visibleCandidates.map((item) => (
               <div key={permissionKey(item)} className="candidate-row">
                 <div>
-                  <strong>{item.displayName || item.userId}</strong>
-                  <span>{channelLabel(item.channelType)} · {item.userId}</span>
+                  <PermissionPerson item={item} />
                   <span>{item.source || 'history'} · {item.messageCount} 条</span>
                 </div>
                 <div className="role-button-row">
@@ -4049,6 +3784,7 @@ function ExtensionsPage({
                 <div className="detail-meta">{getRuntimeKindLabel(selected.kind)} · {getRuntimeCategoryLabel(selected.category)}</div>
               </div>
               <p className="detail-copy">{selected.description || selected.detail || '暂无说明。'}</p>
+              <McpCredentialStatus unit={selected} />
               <div className="command-band dense">
                 {selected.actions.map((action) => (
                   <MiniButton
@@ -4077,6 +3813,41 @@ function ExtensionsPage({
   );
 }
 
+function McpCredentialStatus({ unit }: { unit: RuntimeUnit }) {
+  if (!unit.credentialStatus?.length) {
+    if (!unit.credentialStatusError) return null;
+    return <p className="detail-copy">{unit.credentialStatusError === 'runtime_unavailable'
+      ? '当前面板版本缺少配套的凭证检查 Runtime。'
+      : '暂时无法读取凭证状态，请检查本机 Runtime 后刷新。'}</p>;
+  }
+  const sources = { user_vault: '本机用户凭证库', windows_user: 'Windows 用户环境', bridge_config: 'Bridge 配置' };
+  const chatServiceId = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(unit.id) ? unit.id : undefined;
+  return (
+    <div>
+      <strong>自动加载凭证</strong>
+      <dl className="kv">
+        {unit.credentialStatus.map((credential) => (
+          <React.Fragment key={credential.name}>
+            <dt>{credential.name}</dt>
+            <dd>{credential.status === 'available' ? `可自动加载 · ${sources[credential.source]}`
+              : credential.status === 'blocked' ? '当前清单不具备加载授权' : '未配置'}</dd>
+          </React.Fragment>
+        ))}
+      </dl>
+      <p className="detail-copy">保存的清单：{unit.enabled ? '已启用' : '已禁用'}。Agent 的实际加载绑定另行判断；凭证状态不代表服务已连通。</p>
+      {chatServiceId && (
+        <>
+          <p className="detail-copy">在飞书 Owner 私聊中发送以下消息，只需提供服务 ID。</p>
+          <dl className="kv">
+            <dt>首次授权</dt><dd><code>授权 {chatServiceId} 凭证维护</code></dd>
+            <dt>修复加载</dt><dd><code>修复 {chatServiceId} 凭证加载</code></dd>
+          </dl>
+        </>
+      )}
+    </div>
+  );
+}
+
 function ReleasePage({ state, run, pending }: PageProps) {
   return (
     <section className="release-layout">
@@ -4092,7 +3863,7 @@ function ReleasePage({ state, run, pending }: PageProps) {
       <section className="panel">
         <SectionHeader title="发布动作" />
         <div className="command-band">
-          <CommandButton label="一键发布" command="release.publishBackup" icon={<Rocket size={16} />} run={run} pending={pending} />
+          <CommandButton label="开发发布（含 Git 提交与推送）" command="release.publishBackup" icon={<Rocket size={16} />} run={run} pending={pending} />
           <CommandButton label="主干发布预检" command="release.prepareMainRelease" icon={<ListChecks size={16} />} run={run} pending={pending} />
           <CommandButton label="打开摘要" command="release.openSummary" icon={<FileText size={16} />} run={run} pending={pending} />
           <CommandButton label="打开历史" command="release.openNotes" icon={<History size={16} />} run={run} pending={pending} />
@@ -4151,13 +3922,13 @@ function SessionsPage({
 }) {
   return (
     <section className="content-stack">
+      <details className="sync-diagnostics"><summary>同步与诊断 · {state.history.sessions.length} 个近期会话</summary>
       <div className="command-band">
         <CommandButton label="同步全部历史" command="history.syncAll" icon={<RefreshCw size={16} />} run={run} pending={pending} />
         <CommandButton label="刷新同步状态" command="history.status" icon={<ListChecks size={16} />} run={run} pending={pending} />
         <CommandButton label="旧查看器" command="history.openConversationViewer" icon={<ExternalLink size={16} />} run={run} pending={pending} />
         <CommandButton label="打开记忆仓库" command="path.openMemoryRepo" icon={<FolderOpen size={16} />} run={run} pending={pending} />
       </div>
-      <section className="sessions-layout">
         <section className="panel">
           <SectionHeader title="同步摘要" />
           <pre className="code-block compact-code">{state.history.status || '暂无同步状态'}</pre>
@@ -4178,6 +3949,8 @@ function SessionsPage({
             <SummaryFact label="索引来源" value="飞书 + 本地" compact />
           </div>
         </section>
+      </details>
+      <section className="sessions-layout suite-sessions">
         <section className="panel list-panel">
           <SectionHeader title="会话列表" />
           <div className="filter-bar">
@@ -4202,6 +3975,7 @@ function SessionsPage({
         </section>
         <SessionDetailPane
           detail={detail}
+          projectRegistry={state.projectRegistry}
           run={run}
           pending={pending}
           detailError={detailError}
@@ -4272,18 +4046,23 @@ function WorkflowRunCard({
   pending,
   refreshDetail,
   linkReason,
+  projectRegistry,
+  ownerHandoffAvailable,
 }: {
   runItem: WorkflowRun;
   run: PageProps['run'];
   pending: Record<string, boolean>;
   refreshDetail: () => void | Promise<void> | undefined;
   linkReason?: WorkflowRunLink['linkReason'];
+  projectRegistry: ProjectRegistrySnapshotContract;
+  ownerHandoffAvailable: boolean;
 }) {
-  const codexExecution = describeCodexWorkflowExecution(runItem.execution);
+  const codexExecution = describeCodexWorkflowExecution(runItem.execution, runItem.executorId);
+  const reviewTurnId = workflowRunMessageId(runItem);
   return (
     <article className="run-card">
       <header>
-        <strong>{runItem.executorId || '未选择执行器'}</strong>
+        <strong>{executorLabel(runItem.execution?.executorId || runItem.executorId || '未选择执行器')}</strong>
         <div className="run-card-status">
           {linkReason && (
             <StatusPill
@@ -4359,11 +4138,16 @@ function WorkflowRunCard({
         <p>{runItem.recovery?.reason || runItem.retry?.lastError || runItem.error}</p>
       )}
       <span>{runItem.id}</span>
+      {runItem.delivery && <p>{workflowDeliverySummary(runItem)}</p>}
+      {reviewTurnId && runItem.sessionId && runItem.endedAt && isControlPanelWebViewHost() && (
+        <WorkspaceReviewPanel key={`${runItem.sessionId}:${reviewTurnId}`} sessionId={runItem.sessionId} turnId={reviewTurnId}
+          run={run} projectRegistry={projectRegistry} ownerHandoffAvailable={ownerHandoffAvailable} />
+      )}
       <div className="command-band tight">
         <MiniButton
-          label="重试"
+          label={workflowRetryLabel(runItem)}
           icon={<RotateCw size={14} />}
-          onClick={() => void run('workflow.retryRun', { id: runItem.id }).then(() => refreshDetail())}
+          onClick={() => void retryFromPanel(runItem,run)?.then(() => refreshDetail())}
           pending={pending['workflow.retryRun']}
           disabled={!canRetryWorkflow(runItem)}
         />
@@ -4383,6 +4167,7 @@ function WorkflowRunCard({
 
 const SessionDetailPane = memo(function SessionDetailPane({
   detail,
+  projectRegistry,
   run,
   pending,
   detailError,
@@ -4394,6 +4179,7 @@ const SessionDetailPane = memo(function SessionDetailPane({
   refreshDetail,
 }: {
   detail: SessionDetail | null;
+  projectRegistry: ProjectRegistrySnapshotContract;
   run: PageProps['run'];
   pending: Record<string, boolean>;
   detailError: string;
@@ -4591,6 +4377,8 @@ const SessionDetailPane = memo(function SessionDetailPane({
                         <WorkflowRunCard
                           key={link.run.id}
                           runItem={link.run}
+                          projectRegistry={projectRegistry}
+                          ownerHandoffAvailable={canDraftWorkspaceHandoff(detail, link.run)}
                           run={run}
                           pending={pending}
                           refreshDetail={refreshDetail}
@@ -4614,6 +4402,8 @@ const SessionDetailPane = memo(function SessionDetailPane({
                 <WorkflowRunCard
                   key={link.run.id}
                   runItem={link.run}
+                  projectRegistry={projectRegistry}
+                  ownerHandoffAvailable={canDraftWorkspaceHandoff(detail, link.run)}
                   run={run}
                   pending={pending}
                   refreshDetail={refreshDetail}
@@ -6088,12 +5878,18 @@ function MemoryGovernancePanel({ initial, run, pending }: { initial?: MemoryOpti
 }
 
 function SettingsPage({
+  harnessLocked,
+  modelView,
+  openFleet,
   state,
   run,
   pending,
   presets,
   reloadPresets,
 }: {
+  harnessLocked: boolean;
+  modelView: ReturnType<typeof modelSettingsView>;
+  openFleet?: () => void;
   state: PanelState;
   run: PageProps['run'];
   pending: Record<string, boolean>;
@@ -6101,7 +5897,15 @@ function SettingsPage({
   reloadPresets: () => void;
 }) {
   const [settings, setSettings] = useState<SettingsState>(state.settings);
+  const [section, changeSection] = useState<'ai' | 'style' | 'safety' | 'path' | 'memory'>('ai');
+  const [savedStatus, setSavedStatus] = useState('');
   const [settingsDirty, setSettingsDirty] = useState(false);
+  const [runtimeBackendDirty, setRuntimeBackendDirty] = useState(false);
+  const [defaultExecutorDirty, setDefaultExecutorDirty] = useState(false);
+  const changedPreferences = useRef(new Set<string>());
+  const [bridgeTimeoutDraft, setBridgeTimeoutDraft] = useState<string | null>(null);
+  const [localIsolationCheck, setLocalIsolationCheck] = useState('');
+  const [isolatedModelCheck, setIsolatedModelCheck] = useState('');
   const [requestText, setRequestText] = useState('');
   const [modelCatalogQuery, dispatchModelCatalogQuery] = useReducer(reduceModelCatalogQuery, initialModelCatalogQuery);
   const [catalogSavedSettings, setCatalogSavedSettings] = useState(state.settings);
@@ -6126,8 +5930,15 @@ function SettingsPage({
   useEffect(() => reloadPresets(), []);
 
   const update = <K extends keyof SettingsState>(key: K, value: SettingsState[K]) => {
+    changedPreferences.current.add(key);
     setSettingsDirty(true);
-    setSettings((current) => ({ ...current, [key]: value }));
+    setSettings((current) => ({
+      ...current,
+      ...((key === 'localAiBaseUrl' || key === 'localAiModel') && String(value).trim() !== String(current[key]).trim()
+        ? { localAiImageInput: false, localAiTextFileInput: false, localAiPdfInput: false }
+        : {}),
+      [key]: value,
+    }));
   };
   const aiStrategy = inferCodexSourceStrategy(settings);
   const localPreset = LOCAL_AI_PRESETS[settings.localAiKind] || LOCAL_AI_PRESETS.custom;
@@ -6165,10 +5976,10 @@ function SettingsPage({
 
   useEffect(() => {
     try { window.localStorage.setItem('cti-model-catalog-auto-load', String(automaticModelDiscovery)); } catch { /* A blocked preference store does not prevent discovery. */ }
-    if (!automaticModelDiscovery) return;
+    if (!automaticModelDiscovery || modelView.kind !== 'standard' || section !== 'ai') return;
     const timer = window.setTimeout(() => void loadModelCatalog(false), 300);
     return () => window.clearTimeout(timer);
-  }, [automaticModelDiscovery, catalogRequestKey]);
+  }, [automaticModelDiscovery, catalogRequestKey, modelView.kind, section]);
   useEffect(() => () => { catalogRequestId.current += 1; }, []);
 
   const setFallbackChain = (chain: CodexSource[]) => {
@@ -6198,6 +6009,7 @@ function SettingsPage({
       localAiKind: kind,
       localAiBaseUrl: preset.baseUrl || current.localAiBaseUrl,
       localAiTimeoutMs: preset.timeoutMs,
+      ...(kind !== current.localAiKind ? { localAiImageInput: false, localAiTextFileInput: false, localAiPdfInput: false } : {}),
     }));
   };
 
@@ -6218,27 +6030,81 @@ function SettingsPage({
     const result = (await run('settings.applyReplyPreset', { name })) as { value: string; settings?: SettingsState };
     if (result.settings) {
       setSettings(result.settings);
+      changedPreferences.current.clear();
       setSettingsDirty(false);
+      setRuntimeBackendDirty(false);
+      setDefaultExecutorDirty(false);
       return;
     }
     update('replyStyleHint', result.value);
   };
 
   const summarize = async () => {
-    const result = await run('settings.summarizeReplyStyle', { text: requestText });
-    setSettings((current) => ({ ...current, replyStyleHint: String(result ?? '') }));
-    setSettingsDirty(false);
+    try {
+      const result = await run('settings.summarizeReplyStyle', { text: requestText });
+      if (typeof result !== 'string' || !result) throw new Error('模型没有返回草稿。');
+      update('replyStyleHint', result);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : '回复风格整理失败。');
+    }
   };
 
-  const testLocalAi = async () => {
-    const result = await run('settings.testLocalAi', { settings });
-    window.alert(formatCommandResult(result));
+  const describeLocalProbe = async (command: 'settings.testLocalAi' | 'settings.testLocalInference' | 'settings.testLocalTools') => {
+    try {
+      const { localAiKind, localAiBaseUrl, localAiModel, localAiApiKeyAction, localAiTimeoutMs, localAiStream } = settings;
+      const result = await run(command, { settings: {
+        localAiKind, localAiBaseUrl, localAiModel, localAiApiKeyAction,
+        localAiApiKeyValue: localAiApiKeyAction === 'set' ? settings.localAiApiKeyValue : '',
+        localAiTimeoutMs, localAiStream,
+      } });
+      return formatCommandResult(result);
+    } catch (error) {
+      return error instanceof Error ? error.message : '模型测试失败。';
+    }
   };
 
+  const testLocalAi = async () => window.alert(await describeLocalProbe('settings.testLocalAi'));
+  const testLocalInference = async () => window.alert(await describeLocalProbe('settings.testLocalInference'));
   const testLocalTools = async () => {
-    const result = await run('settings.testLocalTools', { settings });
-    window.alert(formatCommandResult(result));
+    window.alert(await describeLocalProbe('settings.testLocalTools'));
     await run('state.refresh');
+  };
+
+  const testLocalIsolation = async () => {
+    setLocalIsolationCheck('正在启动本机隔离测试…');
+    try {
+      const result = await run('runtime.checkLocalIsolation', {}) as LocalIsolationCheckResult;
+      const messages: Record<LocalIsolationCheckResult['status'], string> = {
+        passed: '本机隔离自检通过：副本可写、只读挂载拒绝写入、源文件未变，临时副本已回收。',
+        unavailable: '本机隔离不可用：请检查 Windows、.NET 9 和 Runtime 原生组件。',
+        failed: '本机隔离自检失败：未验证读写隔离。',
+        cleanup_unconfirmed: '本机隔离自检未通过：未能确认临时副本回收。',
+      };
+      setLocalIsolationCheck(messages[result.status] || '本机隔离自检返回了未知状态。');
+    } catch (error) {
+      setLocalIsolationCheck(error instanceof Error ? error.message : '本机隔离自检失败。');
+    }
+  };
+
+  const testIsolatedModel = async () => {
+    setIsolatedModelCheck('正在联调已保存的兼容 API 与本机隔离…');
+    try {
+      const result = await run('runtime.checkIsolatedModel', {}) as IsolatedModelCheckResult;
+      const messages: Record<IsolatedModelCheckResult['status'], string> = {
+        passed: '联调通过：隔离副本读取并回收后，模型正确返回了实际测试值。',
+        not_configured: '请先保存 Codex 运行引擎、手动选择的兼容本地 API、地址和模型。',
+        request_failed: '第一条模型请求未成功完成，请检查端点、凭据及流式设置。',
+        plan_rejected: '模型未返回约定的测试工具请求，没有启动隔离工具。',
+        isolation_unavailable: '本机隔离不可用，请检查 Windows、.NET 9 和 Runtime。',
+        isolation_failed: '隔离读取未通过。请检查本机隔离和工具运行时清单；工具结果未发给模型。',
+        cleanup_unconfirmed: '未确认临时副本回收，没有把工具结果发给模型。',
+        answer_failed: '隔离工具已完成，但第二条模型请求未成功结束。',
+        answer_rejected: '隔离工具已完成，但模型没有正确返回工具结果。',
+      };
+      setIsolatedModelCheck(messages[result.status] || '联调返回了未知状态。');
+    } catch (error) {
+      setIsolatedModelCheck(error instanceof Error ? error.message : '联调未通过。');
+    }
   };
 
   const testCodexApi = async () => {
@@ -6249,26 +6115,52 @@ function SettingsPage({
   const testAiStrategy = async () => {
     const results: string[] = [];
     if (aiStrategy === 'local_api' || (aiStrategy === 'auto_failover' && fallbackChain.includes('local_api'))) {
-      const localResult = await run('settings.testLocalAi', { settings });
-      results.push(`本地 API（真实请求）：${formatCommandResult(localResult)}`);
+      results.push(`本地 API 模型目录：${await describeLocalProbe('settings.testLocalAi')}`);
+      if (isCompatibleLocalAi(settings.localAiKind)) {
+        results.push(`本地 API 文本推理：${await describeLocalProbe('settings.testLocalInference')}`);
+      }
     }
     if (aiStrategy === 'external_api' || aiStrategy === 'official' || (aiStrategy === 'auto_failover' && (fallbackChain.includes('external_api') || fallbackChain.includes('official')))) {
       const codexResult = await run('settings.testCodexApi', { settings });
-      results.push(`Codex API（真实请求）：${formatCommandResult(codexResult)}`);
+      results.push(`Codex API 配置检查：${formatCommandResult(codexResult)}`);
     }
     window.alert(results.join('\n\n'));
   };
 
   const saveSettings = async (restartBridge: boolean) => {
-    const result = await run(restartBridge ? 'settings.saveAndRestartBridge' : 'settings.save', { settings });
-    const payload = result as SettingsState | { settings: SettingsState; applySummary?: string };
-    const savedSettings = 'settings' in payload ? payload.settings : payload;
-    setSettings(savedSettings);
-    setSettingsDirty(false);
-    setCatalogSavedSettings(savedSettings);
-    setCatalogSaveRevision((revision) => revision + 1);
-    if ('settings' in payload && payload.applySummary) {
-      window.alert(payload.applySummary);
+    try {
+      const { runtimeBackend, defaultExecutorId, bridgeProcessingTimeoutMs: _bridgeTimeout, ...otherSettings } = settings;
+      let bridgeProcessingTimeoutMs: number | null = null;
+      const seconds = bridgeTimeoutDraft?.trim();
+      if (seconds) {
+        const parts = /^(\d{1,4})(?:\.(\d{1,3}))?$/u.exec(seconds);
+        if (parts) bridgeProcessingTimeoutMs = Number(parts[1]) * 1000 + Number((parts[2] ?? '').padEnd(3, '0'));
+        if (!bridgeProcessingTimeoutMs || bridgeProcessingTimeoutMs > 1_800_000) {
+          throw new Error('整轮任务限时须在 0.001 至 1800 秒之间，最多三位小数。留空沿用运行时默认。');
+        }
+      }
+      const result = await run(restartBridge ? 'settings.saveAndRestartBridge' : 'settings.save', {
+        settings: {
+          ...(modelView.kind === 'standard' ? otherSettings : botPreferenceChanges(settings, changedPreferences.current)),
+          ...(runtimeBackendDirty && !harnessLocked ? { runtimeBackend } : {}),
+          ...(defaultExecutorDirty && !harnessLocked ? { defaultExecutorId } : {}),
+          ...(bridgeTimeoutDraft !== null ? { bridgeProcessingTimeoutMs } : {}),
+        },
+      });
+      const payload = result as SettingsState | { settings: SettingsState; applySummary?: string };
+      const savedSettings = 'settings' in payload ? payload.settings : payload;
+      setSettings(savedSettings);
+      changedPreferences.current.clear();
+      setSettingsDirty(false);
+      setRuntimeBackendDirty(false);
+      setDefaultExecutorDirty(false);
+      setBridgeTimeoutDraft(null);
+      setCatalogSavedSettings(savedSettings);
+      setCatalogSaveRevision((revision) => revision + 1);
+      setSavedStatus('settings' in payload && payload.applySummary ? payload.applySummary :
+        restartBridge ? '已保存，重启状态待核对' : '已保存 · 运行配置需重启后生效');
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : '配置处理失败。');
     }
   };
 
@@ -6278,7 +6170,11 @@ function SettingsPage({
 
   return (
     <section className="settings-layout">
-      <section className="panel panel-span-2">
+      <div className="panel-span-2 setting-status">
+        <SectionTabs items={[['ai','模型'],['style','回复'],['safety','安全'],['path','路径'],['memory','记忆']] as const} active={section} select={changeSection}/>
+        <span role="status">{settingsDirty ? '有未保存的更改' : savedStatus || '当前保存的配置'}</span>
+      </div>
+      {section === 'path' && <section className="panel panel-span-2">
         <SectionHeader
           title="路径配置"
           action={<MiniButton label={settingsDirty ? '保存未应用修改' : '保存'} icon={<CheckCircle2 size={14} />} onClick={() => void saveSettings(false)} pending={pending['settings.save']} />}
@@ -6307,11 +6203,17 @@ function SettingsPage({
           ))}
         </details>
         <div className="project-fact-hint">
-          <strong>项目事实</strong>
-          <span>当前工作区是每轮唯一默认挂载；项目注册根只是权限上界。明确引用其他项目时，Bridge 才会为当前回合建立临时挂载，回合结束即失效。临时附件进入运行态 uploads，长期事实进入 Agent Home/记忆库，二者都不会自动注入工作区。</span>
+          <strong>已注册项目 · {state.projectRegistry.projects.length}</strong>
+          <span>每轮默认只使用当前工作区。要更换项目目录或调整读写权限，请先停止 Bridge，保存后手动启动。不会移动文件或切换已有会话。</span>
+          {isControlPanelWebViewHost()
+            ? <div><MiniButton label="管理项目目录与权限" icon={<FolderOpen size={14} />} disabled={settingsDirty}
+                title={settingsDirty ? '请先保存上方路径设置' : '在本机选择已注册项目并核对更改'}
+                onClick={() => { window.open('/index.html#manage-registered-projects', '_blank', 'noopener'); }} />
+                {settingsDirty && <span className="micro-copy"> 请先保存上方路径设置。</span>}</div>
+            : <span>请在本机桌面面板管理项目。</span>}
         </div>
-      </section>
-      <section className="panel panel-span-2">
+      </section>}
+      {section === 'safety' && <section className="panel panel-span-2">
         <SectionHeader
           title="自适应安全策略"
           action={<MiniButton label="保存并重启 Bridge" icon={<RotateCw size={14} />} onClick={() => void saveAndRestartBridge()} pending={pending['settings.saveAndRestartBridge']} />}
@@ -6342,8 +6244,22 @@ function SettingsPage({
             档位不会信任模型生成的用户 ID，也不会关闭 Owner、平台授权、密钥保护或高风险确认。当前首个接入场景是 Feishu 同群单人 @。
           </p>
         </div>
-      </section>
-      <section className="panel panel-span-2">
+      </section>}
+      {section === 'ai' && modelView.kind === 'deepseek' && <section className="panel panel-span-2">
+        <SectionHeader title="默认执行后端 · DeepSeek" action={openFleet &&
+          <MiniButton label="机器人管理" icon={<Bot size={14} />} onClick={openFleet} disabled={settingsDirty}
+            title={settingsDirty ? '请先保存其他设置' : '在机器人管理中配置接入'} />} />
+        <div className="ai-strategy-shell">
+          <div className="project-fact-hint">
+            <strong>官方 API · {modelView.status}</strong>
+            {modelView.detail && <span>{modelView.detail}</span>}
+          </div>
+          <p className="field-hint">{deepSeekSetup}密钥使用当前 Windows 账户加密保存。</p>
+        </div>
+      </section>}
+      {section === 'ai' && (modelView.kind === 'pending' || modelView.kind === 'unavailable') &&
+        <p className="panel-span-2" role="status">{modelView.kind === 'pending' ? '正在核对当前执行后端…' : '当前执行后端无法核实，请点击右上角刷新。'}</p>}
+      {section === 'ai' && modelView.kind === 'standard' && <section className="panel panel-span-2">
         <SectionHeader
           title="AI 执行与模型来源"
           action={<MiniButton label="保存并重启 Bridge" icon={<RotateCw size={14} />} onClick={() => void saveAndRestartBridge()} pending={pending['settings.saveAndRestartBridge']} />}
@@ -6351,17 +6267,40 @@ function SettingsPage({
         <div className="ai-strategy-shell">
           <label className="stack-field">
             <span>默认执行器</span>
-            <select value={settings.defaultExecutorId || ''} onChange={(event) => update('defaultExecutorId', event.target.value)}>
+            <select disabled={harnessLocked} value={settings.defaultExecutorId || ''} onChange={(event) => {
+              setDefaultExecutorDirty(true);
+              update('defaultExecutorId', event.target.value);
+            }}>
               <option value="">自动选择</option>
+              {settings.defaultExecutorId && !executorOptions.some(item => item.id === settings.defaultExecutorId) &&
+                <option disabled value={settings.defaultExecutorId}>{executorLabel(settings.defaultExecutorId)}（未报告状态）</option>}
               {executorOptions.map((executor) => (
-                <option key={executor.id} value={executor.id} disabled={!executor.enabled}>
-                  {executor.displayName}{executor.enabled ? '' : '（停用）'}
+                <option key={executor.id} value={executor.id} disabled={!executor.enabled || executor.id === 'deepseek'}>
+                  {executorLabel(executor.id, executor.displayName)}{executor.id === 'deepseek' ? '（请在机器人管理中配置）' : executor.enabled ? '' : '（停用）'}
                 </option>
               ))}
             </select>
           </label>
           <label className="stack-field">
-            <span>运行策略</span>
+            <span>Bridge 运行引擎</span>
+            <select disabled={harnessLocked} value={settings.runtimeBackend ?? ''} onChange={(event) => {
+              setRuntimeBackendDirty(true);
+              update('runtimeBackend', event.target.value as SettingsState['runtimeBackend']);
+            }}>
+              {!settings.runtimeBackend && <option value="" disabled>当前面板后端未提供此设置</option>}
+              <option value="codex">Codex</option>
+              <option value="claude">Claude</option>
+              <option value="auto">自动（优先 Claude）</option>
+            </select>
+          </label>
+          {harnessLocked && <p className="field-hint">请在本机主面板的「机器人管理」中编辑默认执行后端。</p>}
+          {settings.defaultExecutorId === 'mavis-agent' ? (
+            <p className="field-hint">默认使用 MiniMax Code。下方模型设置只影响 Codex，实际执行器请看运行历程。</p>
+          ) : settings.runtimeBackend !== 'codex' && (
+            <p className="field-hint">要让默认回合使用下方的模型，请选择 Codex，保存并重启 Bridge。Claude 可用时，自动模式仍优先使用 Claude。</p>
+          )}
+          <label className="stack-field">
+            <span>Codex 模型策略</span>
             <select value={aiStrategy} onChange={(event) => applyAiStrategy(event.target.value as AiStrategy)}>
               <option value="official">官方 Codex</option>
               <option value="local_api">本地 API</option>
@@ -6371,11 +6310,11 @@ function SettingsPage({
           </label>
           <div className="ai-summary-grid">
             <div>
-              <span>当前策略</span>
+              <span>Codex 策略</span>
               <strong>{strategyLabel(aiStrategy)}</strong>
             </div>
             <div>
-              <span>主脑</span>
+              <span>配置的 Codex 模型</span>
               <strong>{aiStrategy === 'local_api' ? `${localAiLabel(settings.localAiKind)} ${settings.localAiModel || ''}`.trim() : aiStrategy === 'external_api' ? (settings.codexModel || '外部 API 默认模型') : aiStrategy === 'auto_failover' ? fallbackChain.map((source) => CODEX_SOURCE_LABELS[source]).join(' -> ') : (settings.codexModel || 'Codex 默认模型')}</strong>
             </div>
             <div>
@@ -6462,6 +6401,32 @@ function SettingsPage({
                 Provider 能力：{localAiCapabilityLabel(settings.localAiKind)}。{localAiCapabilityHint(settings.localAiKind)}
                 可从上方已识别列表选择，也可手动填写模型名。
               </p>
+              {isCompatibleLocalAi(settings.localAiKind) && (
+                <>
+                  <div className="path-grid">
+                    <label>
+                      <input type="checkbox" checked={settings.localAiImageInput === true} onChange={(event) => update('localAiImageInput', event.target.checked)} />
+                      {' '}允许发送图片附件
+                    </label>
+                    <label>
+                      <input type="checkbox" checked={settings.localAiTextFileInput === true} onChange={(event) => update('localAiTextFileInput', event.target.checked)} />
+                      {' '}允许发送 UTF-8 文本附件
+                    </label>
+                    <label>
+                      <input type="checkbox" checked={settings.localAiPdfInput === true} onChange={(event) => update('localAiPdfInput', event.target.checked)} />
+                      {' '}允许发送 PDF 附件
+                    </label>
+                    <label>
+                      <input type="checkbox" checked={settings.localAiStream === true} onChange={(event) => update('localAiStream', event.target.checked)} />
+                      {' '}启用流式回复
+                    </label>
+                  </div>
+                  <p className="field-hint">
+                    启用后，符合条件的当前回合附件会发给上面配置的服务。图片和 PDF 需要服务支持；PDF 仅在手动选择兼容服务时可用。
+                    更改服务、地址或模型后，需重新勾选附件开关。保存并重启 Bridge 后生效。
+                  </p>
+                </>
+              )}
             </>
           )}
           {aiStrategy === 'auto_failover' && (
@@ -6508,7 +6473,7 @@ function SettingsPage({
                   <label className="stack-field">
                     <span>主 API Key · {settings.codexApiKeySet ? `已设置 ${settings.codexApiKeyMasked}` : '未设置'}</span>
                     <select value={settings.codexApiKeyAction} onChange={(event) => update('codexApiKeyAction', event.target.value as SettingsState['codexApiKeyAction'])}>
-                      <option value="keep">保持不变</option>
+                      <option value="keep">沿用当前服务的密钥</option>
                       <option value="set">设置新值</option>
                       <option value="clear">清除</option>
                     </select>
@@ -6526,15 +6491,33 @@ function SettingsPage({
           <details className="advanced-settings">
             <summary>高级设置</summary>
             <div className="path-grid">
+              <div className="settings-subhead">Codex 任务执行</div>
+              <label className="stack-field">
+                <span>整轮任务限时（秒）</span>
+                <input inputMode="decimal" placeholder="留空：沿用运行时默认"
+                  value={bridgeTimeoutDraft ?? (settings.bridgeProcessingTimeoutMs == null ? '' : String(settings.bridgeProcessingTimeoutMs / 1000))}
+                  onChange={(event) => { setBridgeTimeoutDraft(event.target.value); setSettingsDirty(true); }} />
+                <span className="field-hint">覆盖 Codex 任务，以及兼容 API 工具回合的规划、执行和终答。通常为 300 秒，最多 1800 秒；重启 Bridge 后生效。</span>
+              </label>
               <div className="settings-subhead">本地 API（模型来源）</div>
               <label className="stack-field">
-                <span>本地模型 API Timeout(ms)</span>
+                <span>单次本地 API 请求限时（毫秒）</span>
                 <input value={settings.localAiTimeoutMs} onChange={(event) => update('localAiTimeoutMs', event.target.value)} />
               </label>
+              {['custom', 'openai-compatible', 'vllm'].includes(settings.localAiKind) && (
+                <label className="stack-field">
+                  <span>隔离工具每轮最多执行</span>
+                  <select value={settings.localAiToolStepLimit ?? DEFAULT_MODEL_API_TOOL_STEP_LIMIT} onChange={(event) => update('localAiToolStepLimit', Number(event.target.value))}>
+                    {Array.from({ length: MAX_MODEL_API_TOOL_STEP_LIMIT - DEFAULT_MODEL_API_TOOL_STEP_LIMIT + 1 }, (_, index) => DEFAULT_MODEL_API_TOOL_STEP_LIMIT + index)
+                      .map(steps => <option key={steps} value={steps}>{steps} 步</option>)}
+                  </select>
+                  <span className="field-hint">适用于兼容 API 的 Windows 隔离回合，重启 Bridge 后生效。</span>
+                </label>
+              )}
               <label className="stack-field">
                 <span>本地模型 API Key · {settings.localAiApiKeySet ? `已设置 ${settings.localAiApiKeyMasked}` : '未设置'}</span>
                 <select value={settings.localAiApiKeyAction} onChange={(event) => update('localAiApiKeyAction', event.target.value as SettingsState['localAiApiKeyAction'])}>
-                  <option value="keep">保持不变</option>
+                  <option value="keep">沿用当前服务的密钥</option>
                   <option value="set">设置新值</option>
                   <option value="clear">清除</option>
                 </select>
@@ -6545,6 +6528,7 @@ function SettingsPage({
                   <input type="password" value={settings.localAiApiKeyValue} onChange={(event) => update('localAiApiKeyValue', event.target.value)} />
                 </label>
               )}
+              <p className="field-hint">更换服务类型或地址时，请选择「设置新值」或「清除」。只切换同一服务里的模型可继续沿用密钥。</p>
               <div className="settings-subhead">Codex 主 API</div>
               <label className="stack-field">
                 <span>普通 Codex 任务推理强度</span>
@@ -6558,13 +6542,27 @@ function SettingsPage({
           </details>
         </div>
         <div className="command-band tight">
-          <MiniButton label="一键检测" icon={<Bot size={14} />} onClick={() => void testAiStrategy()} pending={pending['settings.testLocalAi'] || pending['settings.testCodexApi']} />
-          <MiniButton label="测试本地 API（真实请求）" icon={<Bot size={14} />} onClick={() => void testLocalAi()} pending={pending['settings.testLocalAi']} />
-          <MiniButton label="测试工具调用" icon={<ListChecks size={14} />} onClick={() => void testLocalTools()} pending={pending['settings.testLocalTools']} />
-          <MiniButton label="测试 Codex API" icon={<Bot size={14} />} onClick={() => void testCodexApi()} pending={pending['settings.testCodexApi']} />
+          <MiniButton label="一键检测" icon={<Bot size={14} />} onClick={() => void testAiStrategy()} pending={pending['settings.testLocalAi'] || pending['settings.testLocalInference'] || pending['settings.testCodexApi']} />
+          <MiniButton label="测试模型目录" icon={<Bot size={14} />} onClick={() => void testLocalAi()} pending={pending['settings.testLocalAi']} />
+          {isCompatibleLocalAi(settings.localAiKind) && (
+            <MiniButton label="测试文本推理" icon={<Bot size={14} />} onClick={() => void testLocalInference()} pending={pending['settings.testLocalInference']} disabled={!settings.localAiModel.trim()} />
+          )}
+          <MiniButton label="测试模型工具格式" icon={<ListChecks size={14} />} onClick={() => void testLocalTools()} pending={pending['settings.testLocalTools']} />
+          <MiniButton label="测试本机隔离" icon={<ListChecks size={14} />} onClick={() => void testLocalIsolation()} pending={pending['runtime.checkLocalIsolation']} />
+          {aiStrategy === 'local_api' && isCompatibleLocalAi(settings.localAiKind) && (
+            <MiniButton label="联调已保存的 API 与隔离" icon={<ListChecks size={14} />} onClick={() => void testIsolatedModel()}
+              pending={pending['runtime.checkIsolatedModel']} disabled={settingsDirty || settings.runtimeBackend !== 'codex'} />
+          )}
+          <MiniButton label="检查 Codex API 配置" icon={<Bot size={14} />} onClick={() => void testCodexApi()} pending={pending['settings.testCodexApi']} />
         </div>
-      </section>
-      <section className="panel">
+        <p className="field-hint">模型工具格式测试只验证模型返回的格式。本机隔离自检用临时文件测试 Windows AppContainer，不请求模型或检查项目。</p>
+        {localIsolationCheck && <p className="field-hint" role="status">{localIsolationCheck}</p>}
+        {aiStrategy === 'local_api' && isCompatibleLocalAi(settings.localAiKind) && (
+          <p className="field-hint">联调只使用已保存的 Codex 配置，会向该端点发送最多两条测试消息，其中包含随机生成的测试数据。</p>
+        )}
+        {isolatedModelCheck && <p className="field-hint" role="status">{isolatedModelCheck}</p>}
+      </section>}
+      {section === 'style' && <><section className="panel">
         <SectionHeader
           title="回复风格快捷设置"
           action={<MiniButton label="保存自定义" icon={<CheckCircle2 size={14} />} onClick={() => void saveSettings(false)} pending={pending['settings.save']} />}
@@ -6580,7 +6578,7 @@ function SettingsPage({
           ))}
         </div>
         <label className="stack-field">
-          <span>当前生效摘要{activePreset ? ` · ${activePreset.name}` : settings.replyStyleHint.trim() ? ' · 自定义' : ''}</span>
+          <span>回复风格{activePreset ? ` · ${activePreset.name}` : settings.replyStyleHint.trim() ? ' · 自定义' : ''}</span>
           <textarea className="text-area compact" value={settings.replyStyleHint} onChange={(event) => update('replyStyleHint', event.target.value)} />
         </label>
       </section>
@@ -6591,16 +6589,18 @@ function SettingsPage({
         />
         <label className="stack-field">
           <span>原始要求</span>
-          <textarea className="text-area compact" value={requestText} onChange={(event) => setRequestText(event.target.value)} placeholder="例如：回复像项目助理，先说结果，再说一句影响，不要解释思考过程。" />
+          <textarea className="text-area compact" value={requestText} maxLength={2000} onChange={(event) => setRequestText(event.target.value)} placeholder="例如：回复像项目助理，先说结果，再说一句影响，不要解释思考过程。" />
         </label>
+        <p className="field-hint">只把这段要求发送给已保存的本地模型 API。草稿可在上方编辑，点击「保存整理结果」后才写入配置。</p>
         <div className="command-band tight">
-          <MiniButton label="本地 AI 整理" icon={<Bot size={14} />} onClick={() => void summarize()} pending={pending['settings.summarizeReplyStyle']} />
+          <MiniButton label="本地 AI 整理" icon={<Bot size={14} />} onClick={() => void summarize()} pending={pending['settings.summarizeReplyStyle']} disabled={!requestText.trim()} />
           <MiniButton label="配置文件" icon={<ExternalLink size={14} />} onClick={() => void run('path.openConfig')} pending={pending['path.openConfig']} />
           <MiniButton label="Manifest 目录" icon={<ExternalLink size={14} />} onClick={() => void run('path.openManifestDir')} pending={pending['path.openManifestDir']} />
           <MiniButton label="记忆仓库" icon={<ExternalLink size={14} />} onClick={() => void run('path.openMemoryRepo')} pending={pending['path.openMemoryRepo']} />
         </div>
       </section>
-      <MemoryGovernancePanel initial={state.memory.optimization} run={run} pending={pending} />
+      </>}
+      {section === 'memory' && <MemoryGovernancePanel initial={state.memory.optimization} run={run} pending={pending} />}
     </section>
   );
 }
@@ -6732,9 +6732,9 @@ function liveSyncStatusKind(status: LiveSyncState['status']): StatusKind {
 }
 
 function LiveSyncBanner({ liveSync, pending, onSync }: { liveSync: LiveSyncState; pending?: boolean; onSync: () => void }) {
-  const canShowSync = liveSync.canSync;
+  const canShowSync = liveSync.canOpenUpdateCenter ? isControlPanelWebViewHost() : liveSync.canSync;
   const summary = liveSync.summary || 'Live 同步状态不可用';
-  const syncLabel = liveSync.status === 'current' ? '重新同步' : liveSync.status === 'diverged' ? '同步开发版' : '一键同步';
+  const syncLabel = liveSync.canOpenUpdateCenter ? '更新中心' : liveSync.status === 'current' ? '重新同步' : liveSync.status === 'diverged' ? '同步开发版' : '一键同步';
   return (
     <div className={`live-sync-banner ${liveSync.status}`} title={liveSync.detail || summary}>
       <StatusPill status={liveSyncStatusKind(liveSync.status)} label={liveSync.status === 'current' ? 'Live' : liveSync.status === 'diverged' ? '版本分叉' : 'Live 待处理'} />
@@ -6755,9 +6755,12 @@ function LiveSyncBanner({ liveSync, pending, onSync }: { liveSync: LiveSyncState
 }
 
 function CommandStatusBanner({ notice, onDismiss }: { notice: CommandNotice; onDismiss: () => void }) {
+  const requestsScheduledRun = isScheduledTaskRunControl(notice.command);
+  const statusLabel = notice.status === 'running' ? (requestsScheduledRun ? '提交中' : '执行中')
+    : notice.status === 'success' ? (requestsScheduledRun ? '已受理' : '完成') : '失败';
   return (
     <div className={`command-status-banner ${notice.status}`}>
-      <StatusPill status={notice.status === 'running' ? 'warning' : notice.status === 'success' ? 'ok' : 'error'} label={notice.status === 'running' ? '执行中' : notice.status === 'success' ? '完成' : '失败'} />
+      <StatusPill status={notice.status === 'running' ? 'warning' : notice.status === 'success' ? 'ok' : 'error'} label={statusLabel} />
       <span>{notice.message}</span>
       {notice.status !== 'running' && (
         <button className="icon-button compact" title="关闭提示" onClick={onDismiss}>
@@ -6924,6 +6927,7 @@ function statusText(status: StatusKind, enabled: boolean) {
 
 function runtimeStatusText(unit: RuntimeUnit) {
   if (!unit.enabled && unit.status !== 'error') return '禁用';
+  if (unit.unitId === 'tool.aibridge') return unit.status === 'ok' ? '已回包' : '待确认';
   if (unit.kind === 'mcp') {
     if (unit.status === 'ok') return unit.detail ? '可用' : '已启用';
     if (unit.status === 'warning') return '需检查';

@@ -1,6 +1,7 @@
 param(
     [string]$ControlPanelArtifactDir,
-    [switch]$NoForceUpdate
+    [switch]$NoForceUpdate,
+    [switch]$IncludeUpdateSymbols
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +39,14 @@ function Remove-FileWithRetry {
     }
 }
 
+if ($IncludeUpdateSymbols) {
+    $symbols = Get-Item -LiteralPath (Join-Path $ControlPanelArtifactDir 'CodexImSuiteControlPanel.pdb') -Force
+    if ($symbols.PSIsContainer -or $symbols.LinkType -or ($symbols.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $symbols.Length -le 0) {
+        throw 'The panel update requires regular, nonempty symbols from this panel build.'
+    }
+}
+$runtimeSource = Join-Path $suiteRoot $manifest.packages.'bridge-runtime'.path
+Assert-SuiteRuntimeDistribution -RuntimeRoot $runtimeSource -Target 'build output for portable'
 Clear-RunningProcessInPathForUpdate -Roots @($portableDir) -Purpose 'assemble portable' -NoForceUpdate:$NoForceUpdate
 if (Test-Path -LiteralPath $portableDir) {
     Remove-PathForUpdate -Path $portableDir -Purpose 'assemble portable cleanup'
@@ -45,7 +54,7 @@ if (Test-Path -LiteralPath $portableDir) {
 New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 
 Get-ChildItem -LiteralPath $ControlPanelArtifactDir -Force |
-    Where-Object { $_.Name -notlike '*.pdb' } |
+    Where-Object { $_.Name -notlike '*.pdb' -or ($IncludeUpdateSymbols -and $_.Name -ceq 'CodexImSuiteControlPanel.pdb') } |
     ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $portableDir -Recurse -Force
     }
@@ -74,6 +83,8 @@ foreach ($pkgName in $manifest.packages.PSObject.Properties.Name) {
     }
 }
 
+Assert-SuiteRuntimeDistribution -RuntimeRoot (Join-Path $packagesDir 'bridge-runtime') -Target 'assembled portable'
+Assert-SuitePackagedMcpResources -PackageRoot $portableDir -Target 'assembled portable'
 $content = Get-SuiteReleaseActualContentMap -SuiteRoot $suiteRoot -TargetRoot $portableDir -Layout 'Portable'
 $fingerprint = New-SuiteReleaseFingerprint `
     -SuiteRoot $suiteRoot `

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { resolveRuntimeCatalogLayout, RUNTIME_CATALOG_PACKAGE_ROOT as RUNTIME_ROOT } from './runtime-catalog-layout.js';
 
 import type { McpToolCallDefinition, ShellArtifactDefinition, UnityMcpExecuteCodeDefinition } from './local-agent-tool-protocol.js';
 
@@ -40,8 +40,6 @@ interface LocalAgentToolManifest {
   };
 }
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const RUNTIME_ROOT = path.resolve(MODULE_DIR, '..');
 const ACTION_MANIFEST_PROTOCOL = 'action-manifest/v1';
 const SUPPORTED_LOCAL_AGENT_TOOL_TYPES = new Set(['unity_mcp_execute_code', 'mcp_tool_call', 'shell_artifact']);
 const emittedDiagnosticKeys = new Set<string>();
@@ -60,18 +58,6 @@ interface ActionManifestDirectory {
   priority: number;
 }
 
-function getSuiteRoot(): string {
-  const candidates = [
-    process.env.CODEX_IM_SUITE_ROOT || '',
-    path.join(os.homedir(), 'Documents', 'New project', 'codex-im-suite'),
-    path.resolve(RUNTIME_ROOT, '..', '..'),
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (fs.existsSync(path.join(candidate, 'suite.manifest.json'))) return path.resolve(candidate);
-  }
-  return path.resolve(RUNTIME_ROOT, '..', '..');
-}
-
 function getCtiHome(): string {
   return process.env.CTI_HOME || path.join(os.homedir(), '.claude-to-im');
 }
@@ -80,7 +66,7 @@ function expandManifestValue(value: string | undefined): string | undefined {
   if (!value) return value;
   const replacements: Record<string, string> = {
     CTI_HOME: getCtiHome(),
-    SUITE_ROOT: getSuiteRoot(),
+    SUITE_ROOT: resolveRuntimeCatalogLayout().resourceRoot,
     RUNTIME_ROOT,
     USERPROFILE: os.homedir(),
   };
@@ -92,11 +78,12 @@ function expandManifestValues(values: string[]): string[] {
 }
 
 function manifestDirs(): ActionManifestDirectory[] {
+  const { configDirectory } = resolveRuntimeCatalogLayout();
   const dirs = [
-    { path: path.join(getSuiteRoot(), 'config', 'action-manifests.d'), kind: 'action' as const, priority: 100 },
+    { path: path.join(configDirectory, 'action-manifests.d'), kind: 'action' as const, priority: 100 },
     { path: path.join(RUNTIME_ROOT, 'config', 'action-manifests.d'), kind: 'action' as const, priority: 110 },
     { path: path.join(getCtiHome(), 'extensions', 'manifests', 'action-manifests.d'), kind: 'action' as const, priority: 120 },
-    { path: path.join(getSuiteRoot(), 'config', 'local-agent-tools.d'), kind: 'legacy-local-agent' as const, priority: 10 },
+    { path: path.join(configDirectory, 'local-agent-tools.d'), kind: 'legacy-local-agent' as const, priority: 10 },
     { path: path.join(RUNTIME_ROOT, 'config', 'local-agent-tools.d'), kind: 'legacy-local-agent' as const, priority: 20 },
     { path: path.join(getCtiHome(), 'extensions', 'manifests', 'local-agent-tools.d'), kind: 'legacy-local-agent' as const, priority: 30 },
   ];

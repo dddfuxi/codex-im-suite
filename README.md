@@ -1,5 +1,159 @@
 # codex-im-suite
 
+## 3.5 在一台电脑上使用多个飞书机器人
+
+本机中控打开 **机器人管理 → 添加机器人**，填写名称，选择 **Codex、DeepSeek、MiniMax Code 或 Claude**。原来的 Bridge 显示为「主机器人」，无需迁移。最多管理 16 个，含主机器人。
+
+**使用 DeepSeek**：新机器人选 DeepSeek；已有机器人先在对应面板停止 Bridge，再回到主面板点「编辑」切换，沿用原飞书应用。点「配置接入」，选择 Flash（默认）或 V4 Pro，填入本人的 [DeepSeek API Key](https://platform.deepseek.com/api_keys)，保存后启动对应 Bridge。可以先保存飞书接入，稍后再补密钥；已有密钥留空保持，勾选清除可移除。不要把密钥发到聊天中。
+
+DeepSeek 通过[官方 API](https://api-docs.deepseek.com/zh-cn/)按量计费，不使用 DeepSeek Harness 桌面版登录。请求会把本轮问题及任务所需上下文发往官方服务。支持问答和当前机器人权限内的工具任务，暂不接收输入附件；「仅本地」模式不会访问官方 API。配置成功不代表已验证余额或推理。首次可在飞书私聊发「请只回复：DeepSeek 已收到」，到运行历程核对实际后端与模型。若主机器人已切换至 DeepSeek，回退到 3.4 前先将其改回旧版支持的后端。
+
+1. 在新机器人旁点 **配置接入**。在本机弹窗填写另一套飞书自建应用的 App ID、App Secret 和本人在该应用下的 Open ID。密钥留空可保留已保存的值。不要把密钥发到聊天中。每个机器人需要不同的应用；绑定后如要换应用，请新建机器人。
+2. 在飞书开放平台启用机器人、所需权限和长连接，配置消息事件及卡片回调并发布。选择 MiniMax Code 时，面板会查找 [官方 MCode CLI](https://github.com/MiniMax-AI/minimax-code/blob/main/README_ZH.md) 0.8.x 的 `mcode.cmd`，也可手动选择官方包的 `cli.js` 或兼容的 Mavis。仅安装桌面应用或 mcode-tools 不能代替命令行入口。可以先保存飞书接入，稍后本人安装、登录再补选。
+3. 点 **打开面板 → 服务 → 启动 Bridge**。回到主面板看飞书连接状态。配置保存、进程运行和飞书连接是三件事。每台机器人在自己的窗口管理权限、项目、会话和计划；关掉窗口不等于停止服务。新机器人只登记一个新建的空白可写工作区，不自动接入主机器人的项目。
+
+运行中可以改名。更换执行后端前先停止对应 Bridge，再到主面板编辑并重新启动。新机器人以及主动换过后端的主机器人遵守所选后端；未切换的主机器人沿用原有路由。MCode CLI 0.8.x 使用轻量模式处理纯文字问答，不开放工具。旧版 Mavis 用于 Owner 在单个可写工作区的开发任务。请求不受支持或执行器离线时会说明原因，不会自动改发给 Codex。多个机器人可以使用同一种后端；第三方客户端自身的登录账号可能共用。
+
+套件更新或回退前，先停止其他机器人并关闭各面板窗口。回退到旧版会保留各自数据，旧版没有多机器人入口。
+
+## 3.2 飞书本人中控
+
+在中控「权限」查看已授权用户，或在飞书 Owner 私聊发「成员角色」。优先显示手填姓名，否则从本机已有飞书历史按本人 ID 补名；重名用短编号区分。缺少可靠记录或姓名有冲突时保留编号。面板可按姓名或完整 ID 搜索，点击短编号可查看、复制原 ID。
+
+用已登记的 Owner 账号私聊机器人，发 **/panel** 或 **打开中控**。选择项目后会先显示影响范围；点确认才修改，五分钟内有效。使用最新一张卡，点取消或发 /stop 可撤销待确认操作。不要在聊天里发密钥。
+
+| 想做什么 | 入口 | 生效范围 |
+| --- | --- | --- |
+| 看会话、切回、新建 | **会话列表** 或 **/sessions**，新建发 **/new** | 仅当前本人私聊的 Bridge 会话。列表和切换按钮显示主题，同名时看项目、时间和短编号。新建沿用项目和模式，旧消息保留。 |
+| 换模型或推理强度 | **/models** → 切换当前私聊模型 / 私聊推理强度 | 手动 SDK 来源下仅当前会话，下次调用使用新线程，重启后恢复默认。全局默认、来源和强度另行确认，重启生效。 |
+| 管理工具 | **/skills**、**/mcp**、**/plugins**，如 /skills search unity | 选择具体条目启用或禁用 Bridge 加载；个人全局配置与原始包保留。目录有记录不代表已安装、已加载或握手成功。 |
+| 调整回复、限时、工具步数、路由或记忆整理 | **/settings** | 保存全局设置后，在「管理与服务」确认重启 Bridge。 |
+| 暂停、恢复、立即运行、取消和看记录 | **/panel tasks** | 沿用计划原目标，可能发到群；运行受理、执行结果和投递分别显示。 |
+| 调整成员与群限制 | **/panel admin** → 成员角色 / 群权限 | 已有非 Owner 成员可在查看者与操作员间调整；群和个人限制叠加。解除限制不会授予原角色没有的能力。 |
+
+会话主题取自本地保留的第一条适合展示的本人提问，旧会话也适用，不调用模型。比如按钮会显示“切换到 1 · 如何创建文本文件”。没有合适内容时显示“暂无主题”，可按时间辨认；项目未登记的旧会话只能查看列表，不能切入。
+
+自动切换模型来源前，在 **/settings → 路由** 先保存已配置来源的顺序，再单独确认开启。确认时请核对哪些服务可能收到私聊与群聊的任务内容。记忆整理和判断的来源偏好仅表示已保存，不代表已经调用服务。
+
+切换工作区仍发 **切换工作区**。凭据、服务地址、项目目录和访问边界、Owner 归属、版本更新及需要安装或强停的服务在电脑中控操作；不需要手改配置文件。
+
+## 3.1 飞书私聊开发
+
+1. 本人用 Owner 账号私聊发送 **切换工作区**，选择可用的读写项目。切换会新建会话，旧会话保留。发送 **/access**，或直接问“项目能不能改读写权限”“为啥还是只读呢”。机器人直接核对当前项目和会话，不调用模型、不改变权限。若当前是问答或计划模式，发送 **/mode code** 后再核对。
+2. 看到“开发模式 · 已登记读写”就可以直接说“先看一下项目结构，再修复登录问题，不要提交”。查权限、看状态时的只读只对那一轮有效；“不要提交”仍然允许按要求修改代码。正常项目内编辑、构建和测试使用原有项目写权限。教程和咨询不会因此取得写权限。项目失效时不会换到默认目录执行。
+3. 联网拉取请单独发 **/pull**，也可发“pull 到最新”。核对项目后，工作区干净时点 **仅允许本次拉取**；有 Git 尚未跟踪的新文件时，点 **保留未跟踪文件并拉取**。第二项只允许保留与上游变更无冲突的新文件。两个选项都会在有已跟踪改动、暂存、路径冲突或分叉时停止。卡片五分钟有效，点任一选项或 **取消** 后整张卡失效。只快进当前分支，不推送、重置或递归更新子模块。私有远端需要本机已有可用的认证方式，不要把凭据发到聊天里。
+4. 目录搬家或登记为只读时，在本机中控停止 Bridge，进入 **设置 → 路径 → 管理项目目录与权限**。选择原项目，重新选择项目根、确认访问方式并保存，启动 Bridge 后再切换。旧的“项目注册根”若仍包含过期目录，先移除该项并保存。Unity 项目保留原来的相对工程目录。
+
+## 3.0 工作台
+
+第一次打开从 **工作台** 开始。先看“需要处理”里的断线、授权和交付问题，再按“进行中 / 待处理 / 计划”筛选最近任务。可搜索任务、会话或任务编号。点开任务能看原因、执行记录、工具和产物、投递回执与用量。**已复核输入** 只说明资料已补齐；**送达待确认** 要先查看原会话，避免重复发送。
+
+- **日常** 只显示工作台、会话、计划任务、能力、权限、设置。能力页可切换 Skills、MCP 和模型与插件。点顶部连接状态检查服务；Bridge 在线和飞书已连接分开显示。
+- **专业** 在侧栏底部切换，保留服务、系统蓝图、机器人架构、提示词注入、记忆索引、发布和日志等入口。手动选择的模式会在本机记住。
+- **任务详情** 根据当前记录提供取消、仅补交或重新执行。补交不会重新调用模型；重新执行可能产生新用量。请求受理后查看状态和分项回执。可定位时，点“原会话”回看消息；本机桌面版还可从有对应私聊派送回执的任务打开“Codex 会话”。
+
+## 飞书群聊权限
+
+在 **权限 → 群聊** 选择飞书群，再选“全群默认”或指定成员。用“仅问答”关闭文档、工具、附件和补交；“只读协作”保留应用可读的文档，关闭工具、附件和补交；“标准协作”沿用原有权限。也可逐项限制问答、文档读取、工具执行、文件与图片交付、取消和补交。点 **保存本群设置** 后，同版本 Bridge 在下次权限检查时读取新规则。
+
+成员只能进一步收紧。关闭文档读取也会关闭能绕过该限制的通用工具；只保留读取时不能创建文档。“恢复继承”清除当前成员的额外限制，“恢复默认”清除群级限制，均须保存。群设置不会提升原有角色、扩大工作区或替用户完成飞书授权。若保存冲突，请重新读取后再编辑。 群限制需要面板和 Bridge 都支持此功能；如果回退到不支持群限制的旧版，保留设置文件也不代表旧版会执行这些限制。
+
+## 运行版更新中心
+
+Windows 默认安装版：在本机中控面板顶部点 **更新中心**。窗口显示受管运行版、Bridge 和面板指纹、SDK 与执行用 CLI、服务状态和更新说明。可选 **立即更新**、**空闲时更新**、**取消排队** 或 **回退版本**。包含面板时，请先关闭主面板，保留独立更新窗口。回退仅换回程序，保留最新的会话、绑定和任务记录，自动更新随之暂停。
+
+**预览版 / 稳定版** 都从这台电脑的已批准发布目录读取。开启自动更新后，发布本通道的新包会触发空闲检查；重开已安装面板可以唤回尚未执行的队列。切换通道不自动降级。没有已批准的新包时不会跟随工作树或下载第三方代码。旧的全局 npm 更新入口仅管理全局 CLI。运行版版本号与源代码包版本、历史全量同步时间分开记录。
+
+维护入口（PowerShell 7.2+）：`./scripts/sync-live-skill.ps1 -SuiteUpdateOnly -SuiteUpdateAction Open`。无界面核查使用 `Status`。从审核过的独立候选用 `scripts/new-suite-update.ps1` 制包，显式选择三段版本号、通道和更新说明。检查清单、独立安装测试和回滚验证后，通过同一同步入口执行 `Publish -SuiteUpdatePackage <包的绝对路径> -ExpectedSuiteManifestHash <审核摘要>`。手动 `Check / Apply / Verify / Rollback` 均传相应受信清单摘要。发布已获准的包可能触发自动更新；不要将未完成的开发工作树当作候选。
+
+常规发行可用 `scripts/package-main-release.ps1 -NoForceUpdate -IncludeUpdateSymbols` 保留本轮面板调试符号，再用 `scripts/new-suite-update-from-release.ps1` 指定发行批次、原 daemon 与面板闭包摘要。它交叉核对便携包和安装载荷，产出**未批准**的 Bridge 与面板候选。CLI 变更需与执行器配对单独验证。只升级面板时无需断开飞书。顶部显示本机受管运行版或更新进度；没有更新中心的环境显示面板构建版本。“面板 3.0.0”和系统蓝图中的开发包版本都不能证明常驻 Bridge 已升级。
+
+## 飞书私聊与 Codex 会话
+
+本机启用自动派送后，Owner 在飞书私聊中发普通文字、`/access` 或 `/inspect`，可在 Codex 的 **飞书私聊 · 自动派送** 查看任务阶段、工具成功与失败次数、耗时和飞书送达情况。快任务可能直接显示结果。点击 **查看本工作区最新进度** 可打开本机自动刷新页；它显示该工作区最近一次任务，旧消息中的链接也指向最新状态。结果正文、授权卡和附件仍在原私聊。
+
+同一个工作区复用一个桌面入口，后台空闲换会话不再另开收件记录。首次升级时优先沿用原记录；若旧版固定回执会话被持续占用，最多新建一次。此后桌面占用时只更新进度页，释放后下一条新任务再续接。已有历史保留。用户已接手、排队或派送结果未知时不会自动重发。引用已关联的联调通知只向原 Codex 会话请求核对回执。群聊、补捞、附件和敏感指令不派送。
+
+问简单教程时，可直接发“只讲怎么创建一个文本文件，不要实际创建。”私聊和群聊中的简短问题，若很快得到普通文字回答，会直接收到一条消息，末尾显示耗时、模型和用量。复杂排版或需要等待的请求仍可用卡片；教程标题优先用「如何创建文本文件」，步骤留在正文。卡片的“模型与用量”默认收起，未上报的数据标为“未知”。只有符合独立教程条件的新鲜私聊才精简模型上下文，引用、附件、记忆或实际操作仍走完整流程。
+
+处理卡出现 **取消本次任务** 时，原发起人可在原会话请求停止；已执行的操作不会撤回。附件投递未完成且有可核验的发送计划时，可用 **仅补交未确认项**。若上次送达结果未知，先检查会话，再在两分钟内点 **确认补交（可能重复）**。按钮已过期、Bridge 已重启或任务发生变化时，请到工作台核对。部分产物补交成功，原执行仍可能未完成。
+
+直接询问运行机器的网络地址时，机器人不会代为执行查询。发送普通文字、进度和卡片时会过滤本机网卡地址；附件内容不在这项过滤范围内。
+
+派送需要本机专用 CLI、匹配的已配置 Responses 提供方和本人私聊绑定。停用时将当前 `CTI_HOME/feishu-desktop-dispatch.json` 的 `enabled` 改为 `false`，后续消息立即停止派送。已有桌面记录保留。
+
+## 模型切换与任务回执
+
+选择“仅本地”后，分类和普通问答也只使用配置的本地来源。若本地路由或附件输入未启用，会直接说明原因。混合模式下，要求联网搜索仍走已配置的执行链。
+
+自动切换只用于可以安全重试的请求。带附件、已开始执行、已经输出内容或上一个执行器未确认清理时，不自动改派。看到“结果未确认”时，先在运行历程或原外部会话核对是否已经执行，避免重复写入。表格超出读取范围时，机器人会标出节选；可缩小范围或分批提供资料。
+
+## 飞书任务被权限卡住时
+
+把多篇飞书文档、表格或多维表格放在同一条消息里，说明你想得到的结果。机器人会逐项读取，标出缺项和原因。比如三篇只读到两篇，会先给出可读部分的草稿；依赖全部输入的最终写入要等资料齐全。群聊只使用应用能读到的内容。个人授权请在本人私聊完成，按卡片说明操作，回调链接只发回原私聊。
+
+- `/authstatus`：在原私聊查看最近的授权续办记录。已交回会话表示任务已重新进入处理流程，最终结果以原任务回复为准。
+- `/authcancel`：在原私聊取消你尚未领取的待续任务；撤回原消息只取消对应项。Operator 及以上可用 `/stop` 同时停止当前任务。涉及附件、临时工作区、过期或权限变化时，按提示重新发起。
+- `/inspect` 或“只读电脑巡检”：Owner 本人在飞书私聊单独发送。读取 CPU、内存、系统盘、显存、进程及近期服务状态，不调用模型。无法确认的指标会显示未知；不会清理文件、结束进程或创建计划。
+
+若附件已生成而投递未确认，在中控的运行历程查看该条记录，使用可用的补交入口。补交只发送未确认的部分；平台回执丢失时可能重复收到。已发起且结果不明的写操作需要先核对结果。
+
+维护分叉的安装版时，PowerShell 7 的 `scripts/sync-live-skill.ps1 -ExecutionRecoveryOnly` 只接受审核过的 daemon 前后哈希。指定 `-ExecutionRecoveryStage` 和 `-ExecutionRecoveryAction Prepare` 后保留计划和备份；后续 `Check / Apply / Verify / Rollback` 必须传同一 `-ExpectedExecutionRecoveryPlanHash`。应用或回滚前先确认无活动任务，再用安装版生命周期脚本停机；复验后单独启动并检查心跳和飞书连接。回滚仅还原 daemon，不恢复旧用户状态。
+
+兼容 API 的本地文件与 Shell 工具默认使用 Windows AppContainer 回合副本（`CTI_TOOL_ISOLATION_MODE=windows_appcontainer`），需要 .NET 9 与构建后的原生 Host；`npm run check` 和 Runtime build 会构建该 Host。纯文件回合只装配 Node；允许 Shell 的回合预装 Node、CMD、Windows PowerShell 与可信工具包，Shell 请使用相对路径。LocalAgent 的读写、搜索和 PowerShell 共用回合副本。正常关闭可写工具回合时，普通文件字节与目录的增删改记录在本地 `scratch/<session>/<turn>/isolation/<requestId>/workspace-review.md`，候选文件按 Hash 留存；开发版支持 Owner 私聊选中写回。显式附件走独立产物链。受保护的凭据文件名在复制前排除。正式 API、manifest 与 LocalAgent 通用 stdio MCP 可通过可信依赖声明共用回合副本，未声明时拒绝宿主启动；HTTP MCP 使用独立远端授权。详情见 [架构](docs/PROJECT-ARCHITECTURE.md)。
+
+在同一隔离设置下手动选择 Ollama 或 LM Studio 的 Codex CLI OSS 时，CLI 只负责推理；本地工具由 Runtime 在回合副本中执行。填写的服务地址须支持 Codex OSS 使用的 Responses 接口。需要 API Key 鉴权时，请选择自定义兼容 API，可填写 Chat Completions 地址或以 `/responses` 结尾的完整推理地址。按配置启用的图片和文本会随回合进入推理，使用 PDF 仍需选择支持它的兼容 HTTP API。
+
+隔离工具目录（含空目录）由清单显式声明，原生 Host 复核目录直接子项摘要，目录路径纳入投影 Hash；私有 Host/turn 协议已升级为 `cti-windows-isolation-host/v2` / `cti-windows-isolation-turn/v2`，旧协议失败关闭。专项入口：`powershell -ExecutionPolicy Bypass -File scripts/test-windows-isolation.ps1 -Mode ToolDirectories`；开发版与旧 live Host 不可混搭。
+
+开发版重启时，可回收满足原生凭证的隔离副本，包括复制途中已确认停止、尚未派发命令的回合。已派发或缺少可信回执的副本保留供检查；恢复过程不会重跑命令。
+
+需要额外工具时，将 `CTI_TOOL_RUNTIME_MANIFEST` 指向可信的本地 UTF-8 JSON 文件。使用完整、独立的安装目录，运行时只把声明的副本目录放进 PATH。下面的目录是示例，请换成实际安装位置：
+
+```json
+{
+  "schema": "cti-isolated-tool-runtimes/v1",
+  "preparationTimeoutMs": 180000,
+  "runtimes": [
+    { "id": "python", "kind": "python", "sourceDirectory": "C:/tools/python", "entryPoint": "python.exe", "pathDirectories": ["."] },
+    { "id": "blender", "kind": "executable", "sourceDirectory": "C:/tools/blender-4.5.15-windows-x64", "entryPoint": "blender.exe", "pathDirectories": ["."] }
+  ]
+}
+```
+
+Python 原生验收使用 `scripts/test-windows-isolation.ps1 -Mode ToolRuntimes`，完整入口 `-Mode All` 包含该项。可用 `-PythonRuntimeRoot` 指定完整安装；省略时只查找本机 Codex 打包依赖目录。原版 MinGit 在容器中访问 `/dev/null` 被拒。开发版可按 [隔离 Git 构建说明](scripts/isolated-git/README.md) 从固定输入重建兼容候选，再使用 `-Mode GitPython -GitRuntimeRoot <path>` 严格验收。运行时不会回退宿主 Git。
+
+Ignis 生成的原始文件可登记为本轮产物。开发版 Windows 隔离模式用受信清单中的 `blender` 条目转换 FBX/PNG。需要在 Unity 导入时，建议要求 ZIP，其中保留 `unity/Model` 和 `unity/Textures` 的目录关系。转换未配置或失败会保留原件，不会启动宿主 Blender。使用 `scripts/test-windows-isolation.ps1 -Mode BlenderExport -BlenderRuntimeRoot <path>` 验收官方便携包；再以 `scripts/test-isolated-blender-unity.ps1 -BlenderReceipt <receipt.json> -UnityExecutable <Unity.exe>` 在临时项目验证网格和贴图。真实飞书交付需另行验收。
+
+Bridge 的 MCP 和动作清单跟随正在运行的版本。已安装 Bridge 读取安装目录的清单；如果外部工具的启动脚本和依赖保存在单独的套件目录，可在 Bridge 的 `config.env` 中显式设置 `CODEX_IM_SUITE_ROOT` 为该套件的绝对路径。这个设置定位工具资源，清单仍来自安装目录。
+
+开发版面板在「MCP → MCP 详情」自动显示所需凭证的名称、是否可用和来源。可在独立状态根中试用本机录入：从套件目录执行 `node .\packages\bridge-runtime\dist\mcp-credential-set-cli.mjs tapdMCP TAPD_TOKEN`，在隐藏提示中输入测试值。不要把令牌写到命令参数或发到飞书聊天。凭证只绑定当前 Windows 账号、状态根和服务；符合原有准入的 MCP 调用会重新读取。现有 TAPD stdio 启动器没有默认隔离回合需要的受信依赖声明，不能用凭证就绪代替 TAPD 联通验收。
+
+飞书 Owner 可直接在机器人私聊里说「授权 TAPD 凭证维护」，然后说「修复 TAPD 凭证加载」「查询 TAPD 凭证状态」或「撤销 TAPD 凭证维护授权」。已签发的替换值用本机 CLI 的 `--stage tapdMCP TAPD_TOKEN` 隐藏暂存，再在私聊说「轮换 TAPD 凭证」。撤销维护会退出委托的清单选择，保留原覆盖和已保存的加密凭证。本机也保留 `--delegate` / `--revoke` 管理入口。只更新面板不会开放飞书维护；平台签发和 TAPD 实际查询须另行核验。
+
+桌面面板的「服务 → Unity AIBridge → 检查编辑器连接」会为项目注册表中的 Unity 工程显示实际 CLI 回包。Unity MCP 默认暂停，可在「MCP → Unity MCP」显式恢复；依赖 Editor MCP 的预览仍需单独恢复并验证编辑器。AIBridge 面板检查与飞书 Agent 的工具路由独立。
+
+stdio MCP 隔离配置在 `config/mcp.d` 的服务 manifest 增加可选 `isolation`，示例如下；目录须包含服务入口和全部依赖：
+
+```json
+"isolation": {
+  "schema": "cti-mcp-isolation/v1",
+  "runtime": "node",
+  "entryPoint": "server/server.cjs",
+  "toolRuntimeIds": [],
+  "roots": [{ "sourceDirectory": "${SUITE_ROOT}/extensions/example-mcp", "targetDirectory": "server" }],
+  "arguments": ["literal argument", { "bundlePath": "server/config.json" }, { "workspacePath": "input/data.txt" }]
+}
+```
+
+`runtime` 支持 `node / powershell / executable`；`executable` 的入口必须是依赖包内的二进制。字符串参数保持字面值，路径参数仅使用上述两种结构。`toolRuntimeIds` 列出该服务需要的额外可信工具 ID（如 `["python"]`）；`[]` 表示无额外依赖，省略则保留旧的完整 PATH 装配。模型不能提供或覆盖此声明，`artifact_root` 由 Runtime 强制指定并登记真实产物。依赖缺失、受保护文件、链接或超限会明确失败，不能回退宿主 PATH。先构建 Contracts，再运行 `npm run validate:extensions`；原生生产场景使用 `powershell -File scripts/test-windows-isolation.ps1 -Mode McpProduction`，包含在 `All` 中。该验收不覆盖外部模型、真实飞书交付或全部第三方工具。
+
+如果 stdio MCP 安装在项目外，在可信 `isolation` 中设置 `"cwdMode": "turn_primary"`。服务从 `roots` 声明的依赖副本启动，在本轮主项目副本的根目录解析相对工作区路径。该模式只能在 AppContainer 回合内发现和执行，缺少主项目时拒绝运行。省略该字段时仍使用 manifest 的 `cwd`。
+
+开发版内置「Unity Prefab 离线盘点」。在 Unity 项目会话里，可以对自定义 API Agent 说「查询 `Assets/Prefabs` 下的预制体路径和 GUID」或「导出该目录的预制体盘点 JSON」。查询支持只读回合；导出需要可写隔离回合，附件单独登记，原项目不写回。这项工具读磁盘文件，不需要打开 Editor。
+
+需要单个缩略图时，可以说「用 Unity 生成 `Assets/Prefabs/Room.prefab` 的缩略图」。该功能需要可写回合和已连接当前项目的本机 Unity Editor MCP，原始 PNG 由 Runtime 登记为附件。Editor 未返回图片时任务会明确失败。批量预览与层级仍由独立的 Editor 服务负责。
+
 ## 项目内 Git 会话存档
 
 本仓库启用了项目内 Git 会话存档，用于把 Codex/AI 维护过程和 Git commit 关联留痕。安装入口只写当前仓库的 `.git/config`：
@@ -28,20 +182,56 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-git-session-archive.p
 - 扩展协议通用化：`config/mcp.d`、`config/skills.d`、`config/plugins.d` 统一升级到 `extension-manifest/v1`，MCP / Skill / Plugin 不再靠硬编码名称驱动。
 - 运行单元协议落地：新增 `config/runtime.d` 和 `runtime-manifest/v1`，把内建服务收口成声明式运行单元；服务页和非 Skill 扩展继续复用通用 `update` 协议与白名单执行模板。
 - Registry 驱动 Skill 治理：`bridge-runtime` 统一维护 Skill Registry、官方创建/校验/安装适配、审批、审计和回滚；飞书与控制面板共用同一 lifecycle，面板不再维护第二套 Skill 安装逻辑。
-- 控制面板重做：面板升级为 `WinForms + WebView2 + React/Vite`，并按“运行 / 机器人 / 能力 / 治理”四域组织服务、会话、计划任务、架构、Prompt Snapshot、Memory、Skills、MCP、模型、插件、权限和设置。
+- 控制面板：`WinForms + WebView2 + React/Vite`，日常模式以任务和会话为入口，专业模式保留运行、机器人、能力、治理分组。
 - Ignis / MCP 能力并入套件：新增 `packages/mcp-ignis`、Ignis manifest、生成结果回传和 GLB 资产后处理链路，MCP 注册和状态发现也统一收口。
 - Workflow / Executor 平台落地：运行时开始记录请求阶段、执行器路由和会话默认 executor，面板可查看 workflow run、executor 状态和单次请求运行历程。
 - 多节点控制面打底：新增共享契约包和控制面板“节点”页，当前先暴露本机 node 与 fake remote node 的 heartbeat、能力清单和可管理状态，为后续多 runtime 管理预留协议边界。
 - Ollama 本地后端落地：旧 `llama.cpp` / GGUF / `127.0.0.1:8080` 默认链路废弃，统一使用 `CTI_OLLAMA_*` 配置，默认 `http://127.0.0.1:11434` 和 `qwen2.5-coder:7b`。
+- 自定义兼容模型：在控制面板设置中把「Bridge 运行引擎」设为「Codex」，把「Codex 模型策略」设为「本地 API」，服务选择「自定义」、OpenAI-compatible 或 vLLM，然后填写地址、模型和密钥。图片附件、UTF-8 文本附件、PDF 和流式回复可以分别勾选，保存并重启 Bridge 后生效。Claude 模式不使用这些 Codex 设置；自动模式在 Claude 可用时优先用 Claude。更改服务、地址或模型后需重新勾选附件；附件会发往配置的端点。也可直接在 `CTI_HOME/config.env` 设置 `CTI_RUNTIME=codex` 并配置 Chat Completions。默认只发送聊天文本；确认端点支持图片后可用 `CTI_LOCAL_AI_IMAGE_INPUT=true` 开启当前回合的 PNG、JPEG、WebP，最多 4 张、单张 5 MiB。模型还要执行文件、MCP 或产物任务时，独立核验实际执行结果。真实外部服务仍需用你的端点验收。
+- 需要分析已收到的 UTF-8 文本附件时，可单独设置 `CTI_LOCAL_AI_TEXT_FILE_INPUT=true`。支持明确声明为纯文本、Markdown、CSV、TSV、JSON 的附件，最多 4 个，单个 32 KiB、合计 64 KiB；只把正文发给所选兼容 API，不发送附件原名和本地路径。飞书返回的 JSON 还须明确标记为文件附件；只返回通用二进制类型的文本文件不会按扩展名推断。
+- PDF 仅在手动选择兼容 API 且启用「允许发送 PDF 附件」（`CTI_LOCAL_AI_PDF_INPUT=true`）时可用。端点与模型都需支持所选协议的 PDF 文件输入；最多 2 份，单份 5 MiB、PDF 合计 8 MiB，图片加 PDF 合计 12 MiB。仅发送本轮收到的 PDF 字节，使用临时名称。Office、音频、视频或未识别格式暂不能走这条输入路径。
+- 兼容 API 流式响应默认关闭。在同一配置文件设置 `CTI_LOCAL_AI_STREAM=true` 后，下次启动 Bridge 时生效。Chat Completions SSE 必须先返回 `finish_reason: stop`，再发送 `[DONE]`；Responses SSE 必须返回同一响应的 `response.completed`。Responses 的 `commentary` 不进入回复或工具规划；网关可返回一条旧式无阶段消息，或明确的唯一 `final_answer`。工具规划只采用完整结果；普通回答可以先显示有限预览。网关若忽略流式参数，仍可读取同一次请求返回的完整 JSON。
+- 面板的「测试本机隔离」使用面板找到的 Runtime 启动真实 Windows AppContainer，检查临时副本可写、只读挂载拒绝写入、源文件未改和副本回收。自检不访问模型、飞书或真实项目。它与「测试模型工具格式」分开，也不代表正在运行的 Bridge 或任意 MCP 已通过验收。
+- 隔离检查、查看隔离变更和运行历程的重试或补交按当前面板窗口选 Runtime：安装版使用自身安装目录，便携版使用自身包目录，开发版使用所在工作树或显式指定的开发根。缺少对应 CLI 时在当前窗口提示构建或更新，不借用其他版本。
+- 已保存 Codex 引擎和手动选择的兼容本地 API 后，可点击「联调已保存的 API 与隔离」。它向该端点发送最多两条测试消息：模型先请求读取临时文件；正式工具执行器使用已保存的工具运行时清单从临时隔离副本读取并确认回收；模型再复述随机测试值。测试不发送项目路径、聊天、附件或真实文件，也不检查飞书投递。
+- 手动选择兼容 API 后，关闭流式或附件选项也会使用同一个模型。服务拒绝请求时会报告失败；只有选择自动切换并配置备用来源，才可能换用其他模型来源。
+- 兼容 API 即使返回 HTTP 200，明确因长度截断、内容过滤、拒答或原生工具调用结束的文本也不会作为成功回复、附件分析凭据或本地工具计划。
+- 兼容 API 回复中的同名 JSON 字段会导致协议失败。升级到使用新校验规则的版本后，旧的模型工具测试结果会显示为未测试；在面板重新运行「测试模型工具格式」即可验证当前端点。
+- 修改项目里的小文本文件时，可以说「读取 `README.md`，把旧标题替换成新标题」。兼容 API 在本轮可写的 Windows 隔离副本中执行，并把结果放进「运行历程 → 查看隔离变更」。同一段旧文本必须唯一匹配；原项目要经单独的 Owner 确认才会写回。若编辑后 API 中断，任务仍显示未完成；已登记且核验通过的改动会提示从运行历程查看。需要可发出的文件时，请明确要求生成附件。
+- 多文件任务可以在「设置 → 高级设置」调整兼容 API 的「隔离工具每轮最多执行」，默认 4 步，可设为 4–12 步（`CTI_LOCAL_AI_TOOL_STEP_LIMIT`），保存后重启 Bridge 生效。该设置适用于兼容 API 的 Windows AppContainer 回合，不延长回合超时时间。达到上限后，只读和文本编辑任务可以核对已有结果，不能再派发工具。
+- 长任务可以在同一处调整「整轮任务限时（秒）」。它适用于 Codex 和兼容 API 工具回合；「单次本地 API 请求限时（毫秒）」另行设置。清空整轮限时会恢复运行时的默认或兼容配置，保存后重启 Bridge 生效。
+- 兼容 API 的模型需要能给出一个明确的 JSON 工具计划。例如模型把动作写进示例正文，或在同一个动作里填两次文件路径。普通回合两次规划仍不合格时，飞书会明确提示未派发工具，运行历程保留失败原因，不自动启动新一轮。
+- Shell、本地 Agent 和可写的隔离 MCP 也会在回复中提示已核验的副本变更。若同一任务同时生成附件，待审阅的副本变更和可补交的附件会分别显示。
+- 开发版在重启后也能找回崩溃前已由隔离进程完整保存的变更审阅。原任务仍显示未完成；在「运行历程 → 查看隔离变更」核对后，仍须单独确认才会写回项目。
+- 在开发版的「仅本地模型 API」路由中，当前模型通过工具探测后，可以在允许写隔离副本的会话里明确要求 PowerShell 生成多份附件。此入口用于没有输入附件的纯 Shell 任务。后续步骤失败时，如果运行历程显示「补交产物」，可以补交已经登记的文件，原任务仍显示未完成。
+- 兼容 API 的服务根默认走 Chat Completions。使用 Responses 时，填写完整 URL，例如 `https://api.example.com/gateway/v1/responses`。路径前缀和查询参数都会保留；运行状态只显示 URL 的协议、主机和端口。更换服务、完整地址、模型或密钥后，需要重新测试工具调用。
+- 「测试工具调用」需要先填写模型名。通过表示该模型返回了完整、唯一的探测调用；实际操作仍由 Runtime 单独执行与验收。
+- Windows 隔离回合在提交清理凭证后崩溃，下次 Bridge 启动会核验并继续回收该回合的临时副本。凭证不全或目录被替换时保留现场，源项目和已登记产物不受影响。
+- 开发版官方和外部 Codex SDK 回合默认最多运行 300 秒，可通过 `CTI_BRIDGE_PROCESSING_TIMEOUT_MS` 配置，上限 30 分钟。达到时限后，飞书会显示具体原因，已执行的步骤不会自动重跑。开启本机隔离的 OSS 回合也会报告失败阶段；如果已经登记了本轮文件，可从运行历程手动补交，原任务仍显示未完成。
+- 如果失败时有本轮工具成功生成并登记的受管文件，且「运行历程」显示「补交产物」，可在那里手动补交。面板区分已排队、正在补交和已补交。文件只发往原飞书会话，原任务保持未完成；项目目录中的普通文件和旧回合不会自动补交。
+- Windows 中控的「重启」走同一条 Bridge 重启命令。运行账本仍有活跃任务或无法读取时，命令会推迟，不会先停止 Bridge；请先查看「运行历程」和命令日志。
+- 隔离变更审批和写回（开发版）：本机桌面面板打开「会话详情 → 运行历程 → 查看隔离变更」。在原飞书私聊的记录中勾选最多 12 项，选择已启用的可写项目，复制预检命令。由在权限面板明确配置为 Owner 的本人，在同一绑定私聊发送该命令。也可手工发送 `/changes preview <原消息ID> <审阅请求ID> <审阅SHA-256> <项目ID> <序号列表>`，序号从 1 开始，用英文逗号分隔。核对飞书返回的预览后，按提示在五分钟内批准；批准只登记选择。确认要修改项目时，在批准后的五分钟内发出提示中的 `/changes apply <原消息ID> <审阅请求ID> <确认码>`。
+- 同一审阅的「查询写回与恢复」可以复制「查询写回状态」和「检查恢复现场」命令，仍需到原飞书私聊发送。无需重新勾选文件或选择项目。写回结果未知时先查状态；只有待核对的恢复或撤销才适合检查现场。
+- 已有目录可以删除或替换成文件，必须一并勾选所有会被移除的子项。若子树中出现未审阅的内容，写回会停止并尽可能恢复原件。项目和运行目录不在同一 Windows 卷时，需要保留的对象留在项目根目录下本事务的 `.cti-writeback-retained-…` 保留目录。请保留该目录供恢复核验，提交项目代码时不要把它提交到 Git。
+- 写回结果未知时，先用 `/changes status <原消息ID> <审阅请求ID>` 对账，不要重发写回命令。若写回确已中断，同一会话的 Owner 可发 `/changes recovery <原消息ID> <审阅请求ID>`，核对审阅后在五分钟内发出提示中的 `/changes recover <原消息ID> <审阅请求ID> <新确认码>`。只有证据完整且无冲突的未结束事务才能回滚。
+- 撤销已提交的写回（开发版）：原私聊的当前 Owner 发送 `/changes reversal <原消息ID> <审阅请求ID>`，在五分钟内发送提示中的 `/changes revert <原消息ID> <审阅请求ID> <新确认码>`。撤销整批处理；发现选中对象有事后修改或身份变化时，预检会拒绝写入。原提交回执和撤销回执分别保留；真实飞书仍待验收。
+- 恢复或撤销进程中断后先查 `/changes status`。临时终态和前序回执齐全且匹配时，状态会给出 `/changes reconcile` 命令。对账复核原件和保留文件后只发布已有回执，不改项目。若缺少可核验的临时回执，请保留现场，不要重发命令。
+- 部分恢复或撤销仍待核对时，原私聊的当前 Owner 可以发 `/changes inspect <原消息ID> <审阅请求ID>`。报告逐项显示当前文件与写回前后是否一致，以及哪些项无法核验。目录只核对本项身份。报告是一份只读观察，不发布回执、不继续撤销；保留目录和原件请先别动。
+- 已手工恢复原对象后，原私聊的当前 Owner 可发 `/changes close-restored <原消息ID> <审阅请求ID>`。系统核对所选项的原身份、文件默认数据流及涉及移除的目录子项，只另记人工结案。它不会替你恢复文件、补发自动回滚回执或清理保留目录。
+- 跨卷写回已确认回滚、撤销或人工结案后，原私聊的当前 Owner 可另发 `/changes archive-retention <原消息ID> <审阅请求ID>`。系统核对保留目录及其中的文件，在同一卷给目录加上 `-archived` 后缀，并保留原回执和全部文件。尚可撤销的提交或待核对的事务不能归档；若中断，请用一条新的原私聊命令核对归档。
+- Runtime stdio MCP 不再继承整个宿主环境；扩展所需服务变量须在 manifest `env` 明确声明。传输默认限制 stdout/stderr 合计 4 MiB，并严格检查 UTF-8 和 JSON-RPC 请求绑定；异常不自动重放工具。MCP 的完整 OS 隔离仍待接入，详见架构文档。
+- HTTP MCP 的初始化、通知和工具响应共用默认 4 MiB 累计预算，严格检查 UTF-8；通知失败会阻断工具派发。模型 API 与 MCP 复用同一个有界响应底座，已派发的 MCP 失败会阻止上层规划自动重放，并返回显式失败终态。
 - 工作区、记忆与自维护分层：每轮只挂载当前工作区，项目注册根只作为权限上界；本轮明确引用的其他项目才进入临时挂载。`E:\cli-md` 使用可见的 Agent Home、memory v3 分区、工作档案、每日反思和纠错档案，`.cti-index` 只保存机器索引。
 - 记忆数据治理：整理草稿、勾选应用、撤销、定期整理和归档恢复/删除统一放在“治理 → 设置”；提醒检查、完成和测试发送放在“运行 → 会话”，旧命令协议保持兼容。
 - 统一计划任务：`notify / agent_turn / controlled_tool` 共用 Scheduler、原子 Store、slot 幂等和运行账本；`cti-reminder` 与 `/remind` 兼容转换为单次 `notify`，周期任务使用 `cti-scheduled-task`。执行成功但飞书投递失败时只重试投递，不重跑 Agent；运行态固定写入 `CTI_HOME\data\scheduled-tasks`，不进入工作区或记忆库。
-- 飞书云文档读取 v1：飞书消息里的 Docx、Sheets、Base 链接会先用应用 `tenant_access_token` 读取，应用无权时再按发起人 OAuth 用户身份读取；缺少用户授权时发送登录卡片，登录后仍无权限则明确提示需要文档所有者分享或导出。
+- 飞书云文档读取 v1：飞书消息里的 Docx、Sheets、Base 链接会先用应用 `tenant_access_token` 读取，仅原私聊可对未读项再按发起人 OAuth 用户身份读取，群聊不使用个人授权；缺少用户授权时发送登录卡片，登录后仍无权限则明确提示需要文档所有者分享或导出。
 - 会话详情升级：飞书图片和文件会下载到本机缓存并在面板里直接预览；详情页同时展示关联 workflow 事件，方便回溯一次请求从接收、路由、执行到交付的完整链路。
 - 能力和 CLI 运维补齐：能力区拆为 Skills、MCP、模型与插件；MCP 状态按健康检查、Codex 注册和托管进程综合判断，Skill 安装只走 lifecycle，其他扩展保留 manifest 和白名单更新模板。
-- 控制面板 HTTP 化：桌面面板会启动同一套本机 Control API，React 前端可在 WebView2 或普通浏览器里通过 HTTP/SSE 读取状态、会话、图片、workflow 和权限数据；远程监听默认关闭，必须显式配置 token。
+- 控制面板提供本机桌面和普通浏览器两种入口。桌面 WebView2 固定加载打包页面并走原生通道；普通浏览器走同一后端的 HTTP/SSE。远程监听默认关闭，必须显式配置 token。
+- 独立运行实例可在启动面板和 Bridge 前为两者设置同一个完整绝对 `CTI_HOME`；未设置时仍使用用户目录下的 `.claude-to-im`。确认面板显示的配置路径后再保存模型或重启该实例。
+- 面板的 Bridge 启停使用当前面板对应版本的 Runtime。要独立试用便携包，请使用独立状态目录；已有进程占用同一个状态目录时，先用它所属版本的入口正常停止。
 - Workflow 契约适配：`workflow-runs.json` 继续作为本地事实来源，runtime 额外提供共享 `WorkflowRunContract` 映射，统一 checkpoint、trace event、recovery 和 delivery 字段。
-- 控制面板共享协议：`PanelState`、`RuntimeUnit`、Control Command/Result、面板消费的完整 Workflow Run 和项目注册表快照统一由 `packages/contracts` 提供；React 只从浏览器安全的 `@codex-im-suite/contracts/control-api|workflow|project-registry` 子路径导入。`control-api.schema.json` 与 `project-registry.schema.json` 是 C# 薄 DTO 的跨语言字段约束，.NET 测试会逐字段检查 schema 对齐；控制面板只读展示项目注册表，不维护第二份项目事实。
+- 控制面板共享协议：`PanelState`、`RuntimeUnit`、Control Command/Result、面板消费的完整 Workflow Run、群聊限制和项目注册表快照统一由 `packages/contracts` 提供；React 只从浏览器安全的 `@codex-im-suite/contracts/control-api|workflow|project-registry|group-permissions` 子路径导入。`control-api.schema.json`、`project-registry.schema.json` 与 `group-permissions.schema.json` 是 C# 薄 DTO 的跨语言字段约束，.NET 测试会逐字段检查 schema 对齐；控制面板只读展示项目注册表，不维护第二份项目事实。
 - AI 执行来源收口：设置页支持选择默认 executor 来源，执行器页可一键设为默认或恢复自动；Codex 内部仍支持官方 Codex、本地 API、外部 API 和自动切换链作为模型来源。Feishu 最终卡片底部会分开展示“来源”（executor/provider）与“模型 / token”，便于确认本轮到底由 Codex、Claude CLI 还是外部 agent 执行。
 - Codex 模型设置真实生效：官方 Codex 的模型可以留空（跟随 Codex 默认）或填写显式模型，普通任务推理强度支持 `minimal / low / medium / high / xhigh`。“保存并重启 Bridge”后后续任务使用新配置；会话页 Workflow 展示本轮已提交给 Codex 的模型、推理强度、受限覆盖和 thread 切换原因。classifier / response-only 固定使用 `low`，并明确标注，不会冒充全局设置失效。
 - 打包链路补齐：portable / installer / live skill 同步都按 suite 目录生成，控制面板 Web 前端和 `wwwroot` 资源会一并进入发布产物。
@@ -49,6 +239,16 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-git-session-archive.p
 
 ## 快速入口
 
+- 交付日志兼容：普通聊天与云操作回执使用 `workflow-delivery/v2`，失败回合的受管产物补交使用 v3。支持 Codex SDK 超时、未收到完成事件或输出后中断，以及兼容 API 工具规划或需原始输入的终答整理遇到超时、断线、HTTP 错误或无效响应。新运行时兼容旧 v1/v2；回退运行版本前需核对未完成投递，不能改写日志版本绕过校验。
+- Windows AppContainer 中，开发版兼容 API、配置动作和 LocalAgent 可运行受信任 stdio MCP 在 `isolation.readOnlyTools` 中按工具名显式声明的查询。回合内所有工作区必须是只读挂载；查询只返回结果，不登记产物。该设置不授权宿主 MCP、HTTP MCP 或 Unity Editor 调用。
+
+- 开发检查：在开发版仓库根执行 `npm run check`，按依赖顺序运行 Contracts/Core/Runtime/Web 类型检查、测试与构建，以及 runner、依赖边界、人类文档和 manifest 门禁；任一失败立即停止。该命令不部署 live，Windows 原生面板与真实平台/隔离验收仍单独执行。
+- Windows 隔离候选验收：开发环境安装 .NET 9 SDK、Node 和仓库依赖后，执行 `./scripts/test-windows-isolation.ps1 -Mode All`。十三模式覆盖真实启动及强杀、工作区与工具目录投影、同回合多命令、取消与磁盘回收、私有 MCP 交换、正式 API/manifest/LocalAgent MCP 路由、纯文件和完整 Python 工具包等；各模式和限制见[架构](docs/PROJECT-ARCHITECTURE.md)。缺失场景或错误回执会阻断验收，未收口的旧准备回调保持 `cleanup_required`。只授权临时副本，不修改真实源 ACL；回执留在仓库外的 `scratch/windows-appcontainer-proof-*/summary.json`。Git 兼容性、完整项目变更集提升、资产脚本、外部网络及全部发布装配不由该结果覆盖。
+- 开发版 Codex 执行默认使用 `CTI_CODEX_SANDBOX_MODE=workspace-write`，网络默认关闭（`CTI_CODEX_NETWORK_ACCESS_ENABLED=false`）；可配置 `read-only / workspace-write / danger-full-access`，非法值会拒绝启动。classifier / response-only 固定只读、禁工具、禁网络。此设置尚不代表所有本地执行器都已完成操作系统隔离验收。
+- 飞书普通 SDK 聊天不要求预先配置 `lark-cli`；未配置时使用发起人独立空配置，需要 CLI 的操作仍需单独配置和授权。缺少真实发起人或隔离配置不可信时拒绝执行，不能回退共享身份。
+- `/start` 与 `/help` 共用中文命令说明，展示当前 Agent 和最低权限；`/docs` 通过 Runtime 文档索引 Host 读取。索引损坏时保留源文件并报告不可用；已生成云文档但索引失败时保留真实文档链接。
+- 模型用量快照：开发版 Runtime 构建后执行 `node packages/bridge-runtime/dist/usage-control.mjs snapshot --json`，读取当前 `CTI_HOME`。`cti-model-usage-snapshot/v1` 由共享 `usage.schema.json` 定义；列表最多 200 条，统计覆盖完整保留窗口，损坏账本显示不可用并保留原文件。
+- Workflow 手动重试：面板区分“重试执行”“重试投递”和“补交产物”。执行结果未知时显示“不可重跑”；如果有可补交的已登记产物，仍可从独立入口补交。任务或投递状态在点击前已经变化时，刷新运行历程后再操作。开发版 CLI 使用当前 `CTI_HOME`，执行用 `node packages/bridge-runtime/dist/workflow-control-cli.mjs retry_execution <runId> --json`；投递类用动作 `retry_delivery` 或 `deliver_partial`，在 runId 后传当前结果 Hash 和投递状态，再加 `--json`。面板和 Bridge 需使用支持同一协议的版本。输入缺失、已发生或未知副作用、恢复附件不可用时拒绝重放。投递只补发未确认部分；结果未知的部分可能重复。普通聊天在最终卡片/正文及附件确认后才标记成功。云文档已创建但最终计划未落盘时，只有创建前已保存恢复模板、平台回执已确认且附件 Hash 匹配，才恢复真实文档链接并说明索引尚未核验。Bridge 离线时返回不可用，CLI 和面板不直接修改账本。
 - Agent 维护规则：[AGENTS.md](./AGENTS.md)
 - 架构说明：[docs/PROJECT-ARCHITECTURE.md](./docs/PROJECT-ARCHITECTURE.md)
 - 开发记录：[docs/DEVELOPMENT-LOG.md](./docs/DEVELOPMENT-LOG.md)
@@ -132,6 +332,22 @@ powershell -ExecutionPolicy Bypass -File .\scripts\memory\migrate-memory-layout.
 powershell -ExecutionPolicy Bypass -File .\scripts\memory\migrate-memory-layout.ps1 -MemoryRoot E:\cli-md -Apply -ReportPath E:\cli-md\reports\记忆迁移结果.json
 ```
 
+### 开发缓存和本地版本快照
+
+在开发仓库根目录执行以下命令。前两条显示或创建当前工作树专用的外部目录，第三条用你指定的版本号标记本次未提交改动：
+
+```powershell
+node scripts/development-path.mjs scratch
+node scripts/development-path.mjs archive
+npm run snapshot:dev -- 3.5.0
+```
+
+Windows 路径为 `%LOCALAPPDATA%\CodexImSuite\development\<工作树标识>\`。临时构建、验收副本和调试日志放 `scratch`，需保留的前像、候选与回执放 `archive`。历史记录的 `tmp/suite…` 优先按外部 `archive/suite…` 同名查找。旧专用部署仍要求真实仓库内的固定暂存目录；不要把整个 `tmp` 做成链接或整批删除。目录被 Git 忽略不表示可以清除。
+
+快照在 `archive/source-snapshots/<版本号>-<时间>/`。先看 `inventory.md`，按需要取出 `source/` 里的文件，与原项目对比后再恢复；只有生成 `inventory.json` 才算完成。快照只记录相对 HEAD 的开发改动和未跟踪开发文件；发布产物、待判断项、删除项仅记状态。它不保存暂存区的独立副本，也不会提交、推送或切换运行版。
+
+### 旧上传缓存与测试夹具
+
 清理工作区旧上传缓存或测试夹具时，先生成中文清单和 Hash：
 
 ```powershell
@@ -179,7 +395,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows-powershell-utf8-profi
 
 `-NoProfile` 不会加载该配置；这类命令仍需在命令体内显式设置 UTF-8 编码，或改用 `apply_patch`、UTF-8 文件、Unicode 环境变量或 base64。
 
-开发版面板入口是 `release\artifacts\control-panel\CodexImSuiteControlPanel.exe`，live 面板入口是 `C:\Users\admin\.codex\skills\claude-to-im\dist\control-panel\CodexImSuiteControlPanel.exe`。旧 `ClaudeToImControlPanel.exe` 已退出发布入口。主窗口按四域组织：运行（总览、服务、会话）、机器人（架构、提示词注入、记忆索引）、能力（Skills、MCP、模型与插件）、治理（权限、发布、日志、设置）。旧 `#extensions` 会进入 Skills，旧节点/执行器地址会进入服务页对应 tab。会话页保留提醒操作，设置页保留记忆整理和归档治理，Memory 只做索引；Skills 页只调用 runtime lifecycle，Prompt 页只展示脱敏只读 Snapshot。
+开发版面板入口是 `release\artifacts\control-panel\CodexImSuiteControlPanel.exe`，live 面板入口是 `C:\Users\admin\.codex\skills\claude-to-im\dist\control-panel\CodexImSuiteControlPanel.exe`。旧 `ClaudeToImControlPanel.exe` 已退出发布入口。日常模式从工作台进入；专业模式下的“运行”包含工作台、会话、计划任务、服务和系统蓝图。旧 `#extensions` 会进入 Skills，旧节点/执行器地址会进入服务页对应 tab。会话页保留提醒操作，设置页保留记忆整理和归档治理，Memory 只做索引；Skills 页只调用 runtime lifecycle，Prompt 页只展示脱敏只读 Snapshot。
+
+窗口标题显示当前面板来自开发目录、安装目录、便携包还是独立副本。开发版还显示二进制所在的目录名，方便区分同时打开的预览。受管安装版请到更新中心复核版本，开发同步的差异和旧指纹在“专业 → 治理 → 发布”查看。
 
 Control API 默认只监听本机：
 
@@ -206,6 +424,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-control-api.ps1 -HostNa
 - `apps/control-panel`：Windows 中控面板。
 - `apps/installer`：Windows 安装器。
 - `config/mcp.d`：MCP manifest，面板和注册脚本都从这里发现 MCP。
+- Runtime 的 MCP 启停会等待受限控制脚本结果，错误不回显脚本输出；健康检查说明 HTTP 可达、协议资源验证或注册待握手。启动后检查失败会返回失败；停止脚本完成仍需核验服务状态。这些服务控制保护不代表 MCP 已运行在 AppContainer 中。
 - `config/skills.d`：随项目备份的 skill manifest。
 - `config/plugins.d`：随项目备份的 plugin manifest。
 - `config/runtime.d`：内建服务的 runtime manifest，声明服务显示信息、来源路径和 update 策略。
@@ -219,6 +438,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-control-api.ps1 -HostNa
 
 ## 当前运行模型
 
+设置页的「测试模型目录」「测试文本推理」「测试工具调用」分别验证三种能力。兼容 API 即使不提供模型目录，也可手动填写模型名并测试推理。文本测试只发送固定短消息；开启流式时会区分收到完整事件流与服务回退普通 JSON。工具测试只有与结束时重新读取的已保存配置一致时才更新能力记录，文本推理不改配置或能力记录。兼容 API 探测与隔离联调都使用当前面板所对应的 Runtime；提示缺少组件时要更新该版本的 Runtime。「检查 Codex API 配置」只做配置校验。共享协议为 `cti-model-api-probe/v2`，边界见 [项目架构](docs/PROJECT-ARCHITECTURE.md)；实际任务仍须有真实工具与产物证据。
+
+已有 API 密钥时，更换服务或编辑保存的地址前，请在密钥下拉框选「设置新值」或「清除」；只切换同一服务里的模型可沿用原密钥。「清除」用于本次无密钥测试，只有点保存才清除原配置。
+
+设置页「本地 AI 整理」只把主动填写的风格要求发送给已保存的本地模型 API。返回的草稿可以编辑，点「保存整理结果」后才写入配置。
+
 默认是 `自动 executor 选择 + Codex CLI agent 模型来源链`：
 
 - 运行时已加入第一阶段 workflow / executor 平台：请求会记录 `received -> authorized -> contextualized -> routed -> executing -> delivered/failed`，执行器目录当前包含 `codex`、`claude-cli` 和实验性的 `codex-oss-ollama`；本地 API 与外部 API 都通过 `codex` 的模型来源接入，不再作为独立本地 agent 或兜底执行器。
@@ -226,9 +451,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-control-api.ps1 -HostNa
 - 用户可用 `@codex`、`@claude`、`@local`、`@本地`、`@ollama` 显式选择执行器；`@local` / `@本地` 表示本轮 Codex 使用 `local_api` 模型来源。控制面板“执行器”页可查看最近 workflow run、executor 状态，并通过按钮设置或清除全局默认 executor；“节点”页可查看本机 node 与 fake remote node 的能力清单。
 - 普通对话、复杂判断、Unity/Blender/MCP 多步任务默认走 Codex。
 - 设置页的“AI 执行与模型来源”可选默认 executor；默认 executor 写入 `CTI_DEFAULT_EXECUTOR_ID`，优先级低于显式 `@hint`、高于历史会话默认值。Codex 模型来源仍可选官方 Codex、本地 API、外部 API或自动切换链；手动模式由 `CTI_CODEX_MODEL_SOURCE` 控制，本地 API 使用 `CTI_LOCAL_AI_*`，外部 API 使用 `CTI_CODEX_BASE_URL`、`CTI_CODEX_API_KEY`、`CTI_CODEX_MODEL`、`CTI_CODEX_PASS_MODEL`。
-- 本地 API 现在作为 Codex CLI 的普通模型来源接入，不再因为工具探测未通过或旧本地兜底键自动转官方 Codex；`ollama` / `lmstudio` 会通过 provider registry 生成 `codex exec --oss --local-provider <provider> --model <CTI_LOCAL_AI_MODEL>`，不会走 Codex SDK 的 `/v1/responses`。`vllm`、`openai-compatible` 和 `custom` 在未接入 Codex CLI OSS agent 前只显示为 Chat Completions 能力，不能伪装执行。
+- 本地 API 通过同一 provider registry 接入：`ollama / lmstudio` 使用 Codex OSS CLI，`vllm / openai-compatible / custom` 使用 Chat Completions 或显式配置的 Responses，复用 Runtime JSON 工具循环及产物交付。旧本地兜底键不会把手动选择改成官方 Codex。外部 Codex SDK 来源使用独立配置。
 - 本地 API 的目录/文件读取、明确工具类任务和产物类任务支持 JSON 工具协议：runtime 会先对可安全推断的只读目标、用户原文明示命令、`config/action-manifests.d` 注册的 MCP / Unity MCP 动作或 `shell_artifact` 产物工具生成确定性工具计划；旧 `config/local-agent-tools.d` 只作为兼容 overlay 读取。模糊请求会把可用 MCP 工具 schema 与工具目录注入给本地模型，让模型自己输出 `tool_request`，并在真实 `tool_result` 后继续规划下一步，最多执行多步工具循环。随后统一按 `requiredToolFamilies` 校验允许工具目录和路径 / cwd / MCP manifest / 产物路径，执行 `list_dir/read_file/search_files/shell/shell_artifact/mcp_call/unity_mcp_execute_code`；MCP、Unity MCP 和 artifact 任务不能绕到普通 shell 假完成。处理期间 bridge-core 会按回复表面选择 Feishu CardKit streaming card：工具链展示当前一步用户可见处理动作，轻量聊天和表情包优先使用轻量 reply surface / prompt profile，必要时只短暂显示“正在回复…”。这些等待态内容只用于卡片，不写入最终回复或会话历史。工具完成后，同一张 streaming card 会关闭流式模式并替换为结果正文优先、底部附状态 / 来源 / 工具轨迹 / 耗时 / 当前模型 / 输入输出 token 的结果卡；最终回复会读取设置页保存的回复风格 `CTI_REPLY_STYLE_HINT`，按该语气生成结果优先的 Markdown/`cti-final`，不再强制固定“处理思路 / 执行结果”模板，也不暴露隐藏推理链、协议 JSON 或原始 MCP 返回。工具结果里出现真实存在的本地图片或文件路径时，会自动封装为 `cti-final.images/files` 交给 Feishu 附件链路发送，而不是只回复路径文本。Workflow 会显示 `JSON 工具协议已满足`、工具计数、具体工具名、shell exitCode 和耗时。
 - 自动切换由 `CTI_CODEX_ROUTING_MODE=auto_failover` 和 `CTI_CODEX_API_FALLBACK_CHAIN` 控制，默认推荐 `local_api,external_api`；官方 Codex 只有显式加入自动链或手动选择官方时才会被调用，避免意外消耗付费流量。
+- 附件收集只接收成功产物工具的实际输出；目录、搜索和文件读取返回的源路径不会自动发送，失败工具也不会贡献附件。
 - 对 `git status`、当前分支、最近提交、暂存区内容、读取文件和搜索文本这类只读固定动作，Codex 模型来源失败后允许走 runtime 自己的受控工具补执行；这不是本地模型直答，也不会用于写入或 Unity/Blender/MCP 多步任务。
 - bridge 的 Codex 会话默认使用独立 `CTI_CODEX_HOME`，只同步认证和受控共享资源，不继承桌面全局 `mcp_servers.*`；个人 skills 会保留正常项，但默认过滤会绕过 memory v3 的旧 `github-memory-protocol`，可用 `CTI_CODEX_BLOCKED_SKILLS` 追加禁用 skill。明确记忆请求由受控 memory v3 预检处理，旧短超时会提升到 30 秒，分类超时会进入无工具 `response_only` 回合并明确说明未保存，不会写入 `C:\Users\admin\.codex\memory`。bridge 会保留健康的 Codex 状态数据库，只有诊断确认不兼容时才使用 `CTI_CODEX_RESET_STATE=true` 显式重置，避免每轮回填历史造成分类器锁死。如确实要继承全局 MCP，可显式设置 `CTI_CODEX_INHERIT_GLOBAL_MCP=true`。
 - live 同步会校验运行副本里的 `@openai/codex-sdk` 版本，避免 package 已更新但 live `node_modules` 仍停在旧 Codex CLI，导致新旧 `CODEX_HOME` 状态库迁移不兼容。
@@ -270,7 +496,7 @@ CTI_EXTENSION_CATALOG_DYNAMIC_REFRESH_HOURS=24
 powershell -ExecutionPolicy Bypass -File .\scripts\build-packages.ps1
 ```
 
-控制面板采用 WinForms 宿主 + WebView2 + React/Vite 前端。`build-packages.ps1` 会先构建 `apps/control-panel/web`，再发布桌面壳；如果本机缺少 WebView2 Runtime，面板启动时会显示安装提示。当前主界面支持四域导航、可操作系统蓝图、机器人架构、Prompt Snapshot、Memory/Skill 索引、统一运行单元动作、计划任务状态/历史/暂停/恢复/删除、会话详情抽屉、面板自重启，以及随窗口宽度自动重排导航、列表、详情区和设置表单。面板会读取 runtime capabilities；尚未接通 daemon 控制面的“立即运行 / 取消运行 / 仅重试投递”保持禁用并显示原因。
+控制面板采用 WinForms 宿主 + WebView2 + React/Vite 前端。`build-packages.ps1` 会先构建 `apps/control-panel/web`，再发布桌面壳；如果本机缺少 WebView2 Runtime，面板启动时会显示安装提示。当前主界面支持日常与专业模式、工作台、可操作系统蓝图、机器人架构、Prompt Snapshot、Memory/Skill 索引、统一运行单元动作、计划任务状态与历史、会话详情抽屉、面板自重启，以及随窗口宽度自动重排导航、列表、详情区和设置表单。支持计划任务暂停、恢复和删除；Bridge 在线并提供计划任务控制时，还可立即运行已启用的任务或取消正在执行的实例。立即运行不改下次计划时间；进入投递后不能撤回。面板确认的是请求已受理，结果请看运行历史。“仅重试投递”仍保持禁用。
 
 打包 portable 和 installer：
 
@@ -279,6 +505,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 ```
 
 `release\codex-im-suite-portable.zip` 是便携版分发包，体积通常超过 GitHub 普通 Git 单文件 100MB 限制；仓库使用 Git LFS 跟踪 `release/*.zip`，首次克隆或发布前请确认本机已安装并启用 `git lfs`。
+
+完整 Windows 发布要求 Runtime 带齐 daemon、两个模型与隔离诊断入口、隔离 MCP worker 和原生 Host 的发布文件。portable、installer 和完整 live 同步都会在覆盖已有目标前检查输入；缺件请重建 Runtime 后再打包。仅同步面板不会更新 Runtime。
+
+手动选择兼容 HTTP API 时，便携包的 Runtime 不需要安装 Claude 或 Codex SDK；使用各自 SDK 的模式仍需对应依赖。Windows AppContainer 仍需要随包发布的隔离 Host 和本机 .NET。
 
 独立检查开发版、live skill、portable 和 installer payload 是否分叉：
 
@@ -412,6 +642,10 @@ CTI_TODO_PUSH_WINDOW_MS=300000
 
 ## 统一计划任务
 
+打开中控 **计划任务**，找到对应计划，点一次 **恢复**。显示“已启用”后看下次运行时间即可。若其他窗口已改过任务，面板会重新读取状态；提示未核实时请先刷新。“上次失败”是历史结果，不表示当前仍暂停。恢复不会立即运行，过期的时段按原计划规则跳过。
+
+已有的飞书群 **互动打卡** 可以恢复。到点后，在原群的卡片上点击打卡按钮才会记入本轮，同一人重复点击只记一次。名称相近的 **固定通知** 是另一条计划；如果只需要打卡卡片，请保持普通通知暂停。这项兼容不开放通过聊天新建互动打卡。
+
 飞书自然语言示例：
 
 ```text
@@ -454,7 +688,7 @@ node .\packages\bridge-runtime\dist\scheduled-task-cli.mjs migrate-direct-remind
 
 审核 `create / skip / blocked` 后先停止 Bridge 和记忆 watcher，再显式加 `--apply`。Apply 会重新校验 source hash、备份旧文件、冲突不覆盖，并记录迁移清单；新提醒不再写入记忆 Markdown。
 
-飞书云文档读取默认支持 Docx、Sheets 和 Base/多维表格。bridge 会先用应用 `tenant_access_token` 读取；只有应用身份无法访问且当前任务确实需要读取发起人的私有资源时，才给该发起人发送飞书 OAuth 登录卡片，使用该用户自己的文档权限读取内容。普通消息、原生 @、reply、reaction、sticker 和机器人卡片继续走 bot 长连接，不向普通用户索权。不使用 owner 代读，也不自动替用户加权限。应用 token 首试不需要公网回调；用户 OAuth fallback 支持公网回调模式，也支持无公网的手动 code/state 回传模式。飞书开放平台需要给应用申请只读权限：
+飞书云文档读取默认支持 Docx、Sheets 和 Base/多维表格。bridge 会先用应用 `tenant_access_token` 读取；只有在原私聊中，应用身份无法访问且当前任务确实需要读取发起人的私有资源时，才给该发起人发送飞书 OAuth 登录卡片，使用该用户自己的文档权限读取内容。普通消息、原生 @、reply、reaction、sticker 和机器人卡片继续走 bot 长连接，不向普通用户索权。不使用 owner 代读，也不自动替用户加权限。应用 token 首试不需要公网回调；用户 OAuth fallback 支持公网回调模式，也支持无公网的手动 code/state 回传模式。飞书开放平台需要给应用申请只读权限：
 
 ```powershell
 CTI_FEISHU_GRANTED_SCOPES=im:message,im:message:receive_v1,im:resource,im:message.group_msg,im:message.reactions:write_only,im:message.reactions:read,cardkit:card:write,cardkit:card:read,im:message:update,docx:document,docx:document:readonly,drive:drive,drive:drive:readonly,offline_access,sheets:spreadsheet:readonly,sheets:spreadsheet:read,bitable:app:readonly,base:table:read,base:field:read,base:record:retrieve
@@ -536,11 +770,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\sync-live-skill.ps1 -ControlP
 
 `-ControlPanelOnly` 只构建控制面板 Web 与桌面发布目录；构建成功后才更新 live 面板，保留 Bridge、core、runtime 和 WebView2 用户数据。部署会在系统临时目录保留旧面板回退副本，并写入 `control-panel-deployment-receipt.json` 的独立内容哈希回执，不更新全量 live `.suite-release.json` 指纹。默认不带该参数的同步流程保持完整 suite -> live 行为。
 
+经哈希复核的预制面板可加装固定的只读凭证状态 CLI，用于「MCP → MCP 详情」自动显示凭证状态。这种窄同步不安装凭证录入 CLI，也不会启用 TAPD 或更新常驻 Bridge。
+
+开发版与 live 已分叉时，互动打卡查询纯策略可用 `scripts/sync-live-skill.ps1 -ScheduledTaskReadPolicyOnly` 先构建并生成备份/候选 plan；通过 live `scripts/daemon.ps1 stop` 停止 Bridge 后，再运行同一同步入口并加 `-PreparedReadPolicy <plan.json>` 应用，最后单独 `start` 并验收。该模式只替换指定策略、runtime 中的同模块和已验证 Manager 的打卡最终输出接线，验证基线 hash、失败回滚，保留其他 live 功能与全量发布指纹；详情见[统一计划任务架构](docs/PROJECT-ARCHITECTURE.md#24-统一计划任务)。
+
 Codex 原生图片漏发的已审核五文件计划使用 `scripts/sync-live-skill.ps1 -NativeImageArtifactsOnly -PreparedNativeImages <plan.json>`；停止 Bridge/supervisor 后应用，成功后单独启动并检查飞书连接。该模式保留其他 live 功能和全量发布指纹，以 `native-image-deployment-receipt.json` 记录本次范围。
 
 飞书发送格式与 CLI 最小权限提示的分叉修复使用 `scripts/sync-live-skill.ps1 -FeishuPresentationOnly` 生成固定范围的审核计划，再通过同一入口加 `-PreparedFeishuPresentation <plan.json>` 应用；Apply 前停止 Bridge/supervisor，成功后单独启动。克隆机器人需复用同版卡片渲染代码和发送入口，仅复制提示词不能保证同样布局。专用交互卡保留各自用途，没有真实运行摘要的消息不补造执行页脚。
 
-设置页提供“自动识别可用模型”和手动刷新，可按已保存的模型来源选择真实候选，也保留手动输入。面板已更新而 Bridge 与开发版存在差异时，顶部会明确显示版本分叉，不将它误报为面板落后。
+记忆分类误接管普通任务的分叉修复使用 `scripts/sync-live-skill.ps1 -MemoryIntentRoutingOnly` 准备固定五文件计划，停止 Bridge/supervisor 后加 `-PreparedMemoryIntentRouting <plan.json>` 应用，再单独启动验收。计划校验、备份及回执见[架构说明](docs/PROJECT-ARCHITECTURE.md)。
+
+设置页提供“自动识别可用模型”和手动刷新，可按已保存的模型来源选择真实候选，也保留手动输入。旧开发同步的“版本分叉”在专业模式的发布页查看，受管运行版以更新中心的组件核验为准。
 
 发布脚本会先构建开发版，再同步 live、组装 portable 和 installer，并用 `test-release-fork-health.ps1` 阻断“开发版”“运行版”和“打包版”漂移。
 

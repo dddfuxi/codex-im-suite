@@ -23,6 +23,7 @@ describe('ProviderTurnReferenceResolverHost', () => {
               supportingEvidenceIds: ['current-message'],
               confidence: 0.88,
               reason: '当前消息延续推测的上一项任务。',
+              clarification: null,
             }),
           })}\n\n`);
           controller.close();
@@ -56,6 +57,7 @@ describe('ProviderTurnReferenceResolverHost', () => {
 
     assert.equal(result.focus, 'continuation');
     assert.deepEqual(result.primaryEvidenceIds, ['message:likely']);
+    assert.equal(result.clarification, undefined);
     assert.ok(captured);
     const capturedParams = captured as StreamChatParams;
     assert.equal(capturedParams.sessionId, 'session-1:turn-reference-resolver');
@@ -65,7 +67,9 @@ describe('ProviderTurnReferenceResolverHost', () => {
     assert.equal(capturedParams.workingDirectory, undefined);
     assert.equal(capturedParams.additionalDirectories, undefined);
     assert.equal(capturedParams.executionRequirement?.kind, 'none');
-    assert.ok(capturedParams.responseSchema && typeof capturedParams.responseSchema === 'object');
+    const schema = capturedParams.responseSchema as { required: string[]; properties: Record<string, { type: unknown }> };
+    assert.deepEqual(new Set(schema.required), new Set(Object.keys(schema.properties)));
+    assert.deepEqual(schema.properties.clarification.type, ['string', 'null']);
     assert.match(capturedParams.systemPrompt || '', /strict JSON/i);
     assert.match(capturedParams.prompt, /message:likely/);
     assert.match(capturedParams.prompt, /不能执行工具/);

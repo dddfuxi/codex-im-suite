@@ -18,6 +18,14 @@ describe('Feishu document request policy', () => {
     assert.equal(isFeishuDocumentListRequest('之前生成过哪些飞书文档'), true);
     assert.equal(isFeishuDocumentGenerationRequestStrict('飞书文档权限为什么失败'), false);
     assert.equal(isFeishuDocumentListRequest('解释一下文档权限'), false);
+    for (const request of [
+      '只总结，不要创建飞书文档 https://example.feishu.cn/docx/docsA',
+      '解释一下怎么生成飞书文档并发链接',
+      '整理修改建议 https://example.feishu.cn/docx/docsB',
+    ]) {
+      assert.equal(isFeishuDocumentGenerationRequest(request) || isFeishuDocumentGenerationRequestStrict(request), false);
+    }
+    assert.equal(isFeishuDocumentGenerationRequest('分别整理成飞书文档 https://example.feishu.cn/docx/docsC'), true);
   });
 
   it('builds deterministic titles and rejects generic generated titles', async () => {
@@ -54,6 +62,8 @@ describe('Feishu document request policy', () => {
     assert.equal(shouldResolveFeishuCloudLinks('telegram', text), false);
     assert.equal(containsFeishuCloudDocumentLink('https://example.feishu.cn.evil.test/docx/doc_abc'), false);
     assert.equal(sanitizeFeishuCloudDocumentLinks(text), '总结 [已读取的飞书云文档] 和 [已读取的飞书云文档]');
+    assert.equal(sanitizeFeishuCloudDocumentLinks('总结 https://a.feishu.cn/docx/a，https://a.feishu.cn/docx/b。不要写入。'),
+      '总结 [已读取的飞书云文档]，[已读取的飞书云文档]。不要写入。');
   });
 
   it('detects Feishu OAuth callback pairs without trusting an unrelated channel', async () => {

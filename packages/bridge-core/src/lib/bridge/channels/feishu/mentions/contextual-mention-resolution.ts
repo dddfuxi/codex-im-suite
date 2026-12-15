@@ -1,6 +1,7 @@
 import {
   extractBareFeishuAtTargets,
   extractExplicitFeishuMentionTargetsFromRequest,
+  isCurrentFeishuSenderMentionRequest,
   isFeishuMentionExecutionRequest,
   normalizeFeishuMentionTargetKey,
   type FeishuMentionIntentOptions,
@@ -146,6 +147,21 @@ function matchesAffectionateReference(content: string, name: string): boolean {
 export function resolveFeishuContextualMention(
   input: ResolveFeishuContextualMentionInput,
 ): FeishuContextualMentionResolution {
+  if (isCurrentFeishuSenderMentionRequest(input.userText, input.mentionIntentOptions)) {
+    const current = input.envelope.evidence.find((item) =>
+      item.id === 'current-message' && item.kind === 'message' && item.relation === 'current'
+      && item.source === 'platform_event' && item.messageId === input.envelope.messageId,
+    );
+    const userId = current?.actor?.id?.trim();
+    if (input.envelope.channelType !== 'feishu' || !current || current.actor?.type !== 'human'
+      || !userId || /^(?:cli_|app_|bot_|_user_|all$)/iu.test(userId)) {
+      return { status: 'unresolved', reason: '本轮缺少真人发送者的平台身份。', candidates: [] };
+    }
+    // 当前消息的 displayName 可能是群名；以成员接口复核返回的姓名为准。
+    const candidate = { ...toCandidate(current), name: '' };
+    return { status: 'resolved', reason: '“我”指向本轮真人发送者，等待当前群成员复核。', candidate, candidates: [candidate] };
+  }
+
   const explicitTargets = extractExplicitFeishuMentionTargetsFromRequest(input.userText, input.mentionIntentOptions);
   if (!isFeishuMentionExecutionRequest(input.userText, input.mentionIntentOptions)
     || explicitTargets.length > 0

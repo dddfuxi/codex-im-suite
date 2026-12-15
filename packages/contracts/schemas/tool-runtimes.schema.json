@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cti-isolated-tool-runtimes/v1",
+  "description": "Trusted host tool bundles; never model input. All dependencies are copied; no host PATH fallback.",
+  "type": "object", "additionalProperties": false, "required": ["schema", "runtimes"],
+  "properties": {
+    "schema": { "const": "cti-isolated-tool-runtimes/v1" },
+    "preparationTimeoutMs": { "type": "integer", "minimum": 1000, "maximum": 900000, "default": 180000 },
+    "workspaceMaxBytes": { "type": "integer", "minimum": 1, "maximum": 2147483648, "default": 536870912 },
+    "maxToolBytes": { "type": "integer", "minimum": 1, "maximum": 6442450944, "default": 2147483648 },
+    "runtimes": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/runtime" } }
+  },
+  "$defs": {
+    "runtime": {
+      "type": "object", "additionalProperties": false, "required": ["id", "kind", "sourceDirectory", "entryPoint", "pathDirectories"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,47}$" },
+        "kind": { "enum": ["git", "python", "executable"] },
+        "sourceDirectory": { "type": "string", "minLength": 3, "maxLength": 32767, "pattern": "^[A-Za-z]:[\\\\/]" },
+        "entryPoint": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "pathDirectories": { "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 512 } }
+      }
+    }
+  }
+}

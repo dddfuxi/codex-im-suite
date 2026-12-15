@@ -48,8 +48,11 @@ describe('local Codex provider registry', () => {
 
     assert.equal(adapter.supportsCodexAgent, false);
     assert.equal(capabilities.supportsCodexAgent, false);
+    assert.equal(capabilities.supportsRuntimeAgent, true);
+    assert.equal(capabilities.inferenceTransport, 'chat_completions');
     assert.match(capabilities.unsupportedReason || '', /Codex CLI OSS agent/);
     assert.throws(() => adapter.buildCommand({ model: 'qwen' }), /Codex CLI OSS agent/);
+    assert.equal(adapter.normalizeBaseUrl('https://example.test/gateway/v2/chat/completions'), 'https://example.test/gateway/v2/chat/completions');
   });
 
   it('extracts token usage from Codex exec JSONL turn.completed events', () => {

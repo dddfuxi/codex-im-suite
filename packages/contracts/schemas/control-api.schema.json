@@ -3,6 +3,100 @@
   "$id": "https://codex-im-suite.local/schemas/control-api.schema.json",
   "title": "Codex IM Suite Control API",
   "$defs": {
+    "BotFleetItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "name", "harness", "pinned", "running", "connected", "configured", "detail", "revision"],
+      "properties": {
+        "id": {"type":"string","pattern":"^(default|[0-9a-f]{32})$"},
+        "name": {"type":"string","minLength":1,"maxLength":32},
+        "harness": {"enum":["codex","deepseek","minimax","claude","custom"]},
+        "pinned": {"type":"boolean"},
+        "running": {"type":"boolean"}, "connected": {"type":"boolean"}, "configured": {"type":"boolean"},
+        "detail": {"type":"string"}, "revision": {"type":"string"}
+      }
+    },
+    "BotFleetSnapshot": {
+      "type": "object", "additionalProperties": false,
+      "required": ["currentId","canManage","bots"],
+      "properties": {
+        "currentId": {"type":"string"}, "canManage": {"type":"boolean"},
+        "bots": {"type":"array","maxItems":16,"items":{"$ref":"#/$defs/BotFleetItem"}}
+      }
+    },
+    "WebLiveSyncStatus": {
+      "type": "object",
+      "required": ["status", "lastSyncedAt", "suiteCommit", "liveCommit", "summary", "canSync", "detail"],
+      "properties": {
+        "status": { "enum": ["current","outdated","diverged","missing","error","unavailable"] },
+        "lastSyncedAt": { "type": "string" }, "suiteCommit": { "type": "string" }, "liveCommit": { "type": "string" },
+        "summary": { "type": "string" }, "canSync": { "type": "boolean" }, "detail": { "type": "string" },
+        "legacyEntryPresent": { "type": "boolean" }, "legacyEntryPath": { "type": "string" },
+        "canOpenUpdateCenter": { "type": "boolean" }
+      }
+    },
+    "LocalIsolationCheckResult": {
+      "type": "object",
+      "required": ["protocol", "status"],
+      "properties": {
+        "protocol": { "const": "cti-local-isolation-check/v1" },
+        "status": { "enum": ["passed", "unavailable", "failed", "cleanup_unconfirmed"] }
+      },
+      "additionalProperties": false
+    },
+    "IsolatedModelCheckResult": {
+      "type": "object",
+      "required": ["protocol", "status"],
+      "properties": {
+        "protocol": { "const": "cti-isolated-model-check/v1" },
+        "status": { "enum": ["passed", "not_configured", "request_failed", "plan_rejected", "isolation_unavailable", "isolation_failed", "cleanup_unconfirmed", "answer_failed", "answer_rejected"] }
+      },
+      "additionalProperties": false
+    },
+    "WorkspaceReviewPanelRequest": {
+      "type": "object",
+      "required": ["sessionId", "turnId", "requestId", "offset"],
+      "properties": {
+        "sessionId": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,180}$" },
+        "turnId": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,180}$" },
+        "requestId": { "type": ["string", "null"], "pattern": "^[a-f0-9]{32}$" },
+        "offset": { "type": "integer", "minimum": 0, "maximum": 2047 }
+      },
+      "additionalProperties": false
+    },
+    "WorkspaceReviewPanelChange": {
+      "type": "object",
+      "required": ["index", "mountIndex", "relativePath", "before", "after"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 1, "maximum": 2048 },
+        "mountIndex": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "relativePath": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "before": { "enum": ["file", "directory", null] },
+        "after": { "enum": ["file", "directory", null] }
+      },
+      "additionalProperties": false
+    },
+    "WorkspaceReviewPanelPage": {
+      "type": "object",
+      "required": ["requestId", "reviewSha256", "offset", "total", "changes"],
+      "properties": {
+        "requestId": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+        "reviewSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "offset": { "type": "integer", "minimum": 0, "maximum": 2047 },
+        "total": { "type": "integer", "minimum": 0, "maximum": 2048 },
+        "changes": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/WorkspaceReviewPanelChange" } }
+      },
+      "additionalProperties": false
+    },
+    "WorkspaceReviewPanelResult": {
+      "type": "object",
+      "required": ["protocol", "requestIds", "review"],
+      "properties": {
+        "protocol": { "const": "cti-workspace-review-panel/v1" },
+        "requestIds": { "type": "array", "maxItems": 32, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-f0-9]{32}$" } },
+        "review": { "anyOf": [{ "$ref": "#/$defs/WorkspaceReviewPanelPage" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
     "ControlCommandRequest": {
       "type": "object",
       "required": ["schema", "id", "type", "command", "payload"],
@@ -41,6 +135,19 @@
       },
       "additionalProperties": false
     },
+    "RuntimeCredentialStatusContract": {
+      "type": "object",
+      "required": ["name", "status", "source"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$" },
+        "status": { "enum": ["available", "missing", "blocked"] },
+        "source": { "enum": ["bridge_config", "windows_user", "user_vault", null] }
+      },
+      "if": { "properties": { "status": { "const": "available" } } },
+      "then": { "properties": { "source": { "enum": ["bridge_config", "windows_user", "user_vault"] } } },
+      "else": { "properties": { "source": { "type": "null" } } },
+      "additionalProperties": false
+    },
     "RuntimeUnitContract": {
       "type": "object",
       "required": ["unitId", "id", "displayName", "kind", "category", "status", "detail", "enabled", "installState", "source", "cwd", "version", "description", "canInstall", "actions"],
@@ -59,7 +166,9 @@
         "version": { "type": "string" },
         "description": { "type": "string" },
         "canInstall": { "type": "boolean" },
-        "actions": { "type": "array", "items": { "$ref": "#/$defs/RuntimeActionContract" } }
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/RuntimeActionContract" } },
+        "credentialStatus": { "type": "array", "items": { "$ref": "#/$defs/RuntimeCredentialStatusContract" } },
+        "credentialStatusError": { "enum": ["runtime_unavailable", "read_failed"] }
       },
       "additionalProperties": false
     },
@@ -119,7 +228,7 @@
         "scheduledTasks": {},
         "mcp": {},
         "release": {},
-        "liveSync": {},
+        "liveSync": { "$ref": "#/$defs/WebLiveSyncStatus" },
         "settings": {},
         "history": {},
         "workflow": {},

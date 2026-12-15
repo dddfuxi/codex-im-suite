@@ -6,6 +6,7 @@ import path from 'node:path';
 import { CTI_HOME, type Config } from '../config.js';
 import {
   probeLocalModelCapabilities,
+  readLocalModelCapabilityProfile,
   shouldTrustLocalApiForExecution,
 } from '../local-model-capability.js';
 
@@ -60,12 +61,27 @@ describe('local model capability probing', () => {
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }) as typeof fetch;
 
-    const profile = await probeLocalModelCapabilities(baseConfig);
+    const address = 'http://127.0.0.1:11434/private-service/v1/chat/completions?token=fixture-query-credential';
+    const settings = { ...baseConfig, localAiBaseUrl: address, localAiApiKey: 'fixture-probe-key' };
+    const profile = await probeLocalModelCapabilities(settings);
 
-    assert.equal(requestedUrl, 'http://127.0.0.1:11434/v1/chat/completions');
+    assert.equal(requestedUrl, address);
     assert.equal(profile.toolCallingState, 'passed');
     assert.equal(profile.recommendedMode, 'agent_verified');
-    assert.equal(shouldTrustLocalApiForExecution(baseConfig), true);
+    assert.equal(shouldTrustLocalApiForExecution(settings), true);
+    assert.equal(profile.baseUrl, 'http://127.0.0.1:11434');
+    for (const endpoint of [capabilityPath, statusPath]) {
+      assert.doesNotMatch(fs.readFileSync(endpoint, 'utf8'), /private-service|fixture-query-credential|fixture-probe-key/u);
+    }
+    for (const changed of [{ localAiBaseUrl: address.replace('token=fixture-query-credential', 'token=replaced') },
+      { localAiApiKey: 'replaced' }, { localAiKind: 'custom' as const }, { localAiModel: 'different-model' }]) {
+      const next = { ...settings, ...changed };
+      assert.equal(readLocalModelCapabilityProfile(next).toolCallingState, 'untested');
+      assert.equal(shouldTrustLocalApiForExecution(next), false);
+    }
+    const saved = JSON.parse(fs.readFileSync(capabilityPath, 'utf8'));
+    fs.writeFileSync(capabilityPath, JSON.stringify({ ...saved, evidence: { ...saved.evidence, toolNames: [] } }), 'utf8');
+    assert.equal(readLocalModelCapabilityProfile(settings).toolCallingState, 'untested');
   });
 
   it('keeps text-only local APIs away from execution tasks', async () => {
@@ -87,5 +103,17 @@ describe('local model capability probing', () => {
 
   it('does not trust local execution without a passed capability probe', () => {
     assert.equal(shouldTrustLocalApiForExecution(baseConfig), false);
+  });
+
+  it('requires a fresh probe for legacy capability records without rewriting them on read', () => {
+    const legacy = JSON.stringify({ schema: 'codex-im-suite/local-model-capabilities/v1', toolCallingState: 'passed',
+      model: baseConfig.localAiModel, baseUrl: 'http://127.0.0.1:11434/v1?token=old-query-fixture' });
+    fs.mkdirSync(path.dirname(capabilityPath), { recursive: true });
+    fs.writeFileSync(capabilityPath, legacy, 'utf8');
+
+    const profile = readLocalModelCapabilityProfile(baseConfig);
+    assert.equal(profile.toolCallingState, 'untested');
+    assert.doesNotMatch(JSON.stringify(profile), /old-query-fixture/u);
+    assert.equal(fs.readFileSync(capabilityPath, 'utf8'), legacy);
   });
 });

@@ -101,6 +101,15 @@ describe('answer review', () => {
     assert.doesNotMatch(decision.replacementText || '', /multi_agent|unsupported|tool/i);
   });
 
+  it('distinguishes tutorial verbs from unsupported success in a partly failed reply', () => {
+    const input = { channelType: 'feishu', chatId: 'oc_group', userText: '如何创建文件？',
+      executionEvidence: { toolUseCount: 0, toolResultCount: 0, successfulToolResultCount: 0,
+        failedToolResultCount: 0, toolNames: [], permissionRequestCount: 0 } };
+    assert.equal(reviewOutboundAnswerRules({ ...input, answerText: '创建文件的方法：打开编辑器，保存文件。' }).verdict, 'pass');
+    assert.ok(reviewOutboundAnswerRules({ ...input, answerText: '文件已生成，上传失败。' })
+      .reasonCodes.includes('unsupported_execution_claim'));
+  });
+
   it('warns when an execution completion claim has no successful tool evidence', () => {
     const decision = reviewOutboundAnswerRules({
       channelType: 'feishu',

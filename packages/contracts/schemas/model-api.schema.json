@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codex-im-suite.local/schemas/model-api.schema.json",
+  "title": "Model API controls",
+  "$defs": {
+    "ModelApiProbeRequest": {
+      "type": "object",
+      "required": ["kind", "baseUrl", "model", "apiKeyAction", "apiKey", "timeoutMs"],
+      "properties": {
+        "kind": { "enum": ["ollama", "lmstudio", "custom", "openai-compatible", "vllm"] },
+        "baseUrl": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "model": { "type": "string", "maxLength": 256 },
+        "apiKeyAction": { "enum": ["keep", "set", "clear"] },
+        "apiKey": { "type": "string", "maxLength": 8192 },
+        "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 120000 }
+      },
+      "if": { "properties": { "apiKeyAction": { "const": "set" } } },
+      "then": { "properties": { "apiKey": { "minLength": 1 } } },
+      "else": { "properties": { "apiKey": { "const": "" } } },
+      "additionalProperties": false
+    },
+    "ModelApiReplyStyleRequest": {
+      "type": "object",
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      },
+      "additionalProperties": false
+    },
+    "ModelApiReplyStyleResult": {
+      "type": "object",
+      "required": ["protocol", "status", "draft"],
+      "properties": {
+        "protocol": { "const": "cti-model-api-reply-style/v1" },
+        "status": { "enum": ["ready", "timeout", "invalid_draft", "request_failed"] },
+        "draft": { "type": "string", "maxLength": 120 }
+      },
+      "if": { "properties": { "status": { "const": "ready" } } },
+      "then": { "properties": { "draft": { "minLength": 4, "pattern": "^回复时[^\\r\\n\\u2028\\u2029]+(?![\\s\\S])" } } },
+      "else": { "properties": { "draft": { "const": "" } } },
+      "additionalProperties": false
+    },
+    "ModelApiProbeResult": {
+      "type": "object",
+      "required": ["protocol", "action", "ok", "state", "recommendedMode", "message", "kind", "baseUrl", "model", "toolCallCount", "toolNames", "persisted"],
+      "properties": {
+        "protocol": { "const": "cti-model-api-probe/v2" },
+        "action": { "enum": ["health", "inference", "inference-stream", "tools"] },
+        "ok": { "type": "boolean" },
+        "state": { "enum": ["ready", "passed", "text_only", "failed"] },
+        "recommendedMode": { "enum": ["text_only", "agent_verified"] },
+        "message": { "type": "string", "maxLength": 512 },
+        "kind": { "enum": ["ollama", "lmstudio", "custom", "openai-compatible", "vllm"] },
+        "baseUrl": { "type": "string", "maxLength": 4096 },
+        "model": { "type": "string", "maxLength": 256 },
+        "toolCallCount": { "type": "integer", "minimum": 0 },
+        "toolNames": { "type": "array", "maxItems": 1, "items": { "const": "cti_probe_echo" } },
+        "persisted": { "type": "boolean" }
+      },
+      "if": { "properties": { "state": { "const": "passed" } } },
+      "then": { "properties": { "toolCallCount": { "const": 1 }, "toolNames": { "minItems": 1 } } },
+      "else": { "properties": { "toolNames": { "maxItems": 0 } } },
+      "additionalProperties": false
+    }
+  }
+}

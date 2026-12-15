@@ -32,6 +32,7 @@ import type {
   VersionedScheduledTask,
 } from './scheduled-tasks/types.js';
 import { buildScheduledTaskCard } from './scheduled-tasks/presentation.js';
+import { isScheduledGroupCheckIn } from './scheduled-tasks/check-in-host.js';
 
 export type ScheduledTaskActorRole = 'viewer' | 'operator' | 'owner';
 
@@ -115,6 +116,8 @@ export type ScheduledToolDefinition = {
   name: string;
   idempotent: boolean;
   requiredRole: 'owner';
+  /** Recheck current identity, destination and fixed arguments on creation and every dispatch. */
+  validate?(task: ScheduledTaskCreate): string | undefined;
   execute(input: unknown, context: ScheduledTaskToolContext): Promise<ScheduledActionResult>;
 };
 
@@ -122,6 +125,9 @@ export type ScheduledTaskDeliveryInput = {
   task: VersionedScheduledTask;
   run: ScheduledTaskRun;
   payload: ScheduledTaskDeliveryPayload;
+  /** True on an explicit recovery or any subsequent send within this execution. */
+  redelivery: boolean;
+  signal?: AbortSignal;
 };
 
 export type ScheduledTaskRunExecutorDependencies = {
@@ -139,18 +145,21 @@ export type ScheduledTaskRunExecutorDependencies = {
 async function runWithTimeout(
   timeoutMs: number,
   operation: (signal: AbortSignal) => Promise<ScheduledActionResult>,
-  runtimeSignal?: AbortSignal,
+  parentSignal?: AbortSignal,
 ): Promise<ScheduledActionResult> {
+  if (parentSignal?.aborted) {
+    return { ok: false, error: '计划任务运行已取消', executionStarted: false };
+  }
   const controller = new AbortController();
-  const relayRuntimeAbort = () => controller.abort(runtimeSignal?.reason || 'scheduled task runtime stopping');
-  if (runtimeSignal?.aborted) relayRuntimeAbort();
-  else runtimeSignal?.addEventListener('abort', relayRuntimeAbort, { once: true });
+  const signal = parentSignal ? AbortSignal.any([controller.signal, parentSignal]) : controller.signal;
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      operation(controller.signal),
+      operation(signal),
       new Promise<ScheduledActionResult>((resolve) => {
         timer = setTimeout(() => {
+          // A run cancellation waits for the actual action to finish its cleanup.
+          if (parentSignal?.aborted) return;
           controller.abort('scheduled task timeout');
           resolve({
             ok: false,
@@ -164,7 +173,6 @@ async function runWithTimeout(
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-    runtimeSignal?.removeEventListener('abort', relayRuntimeAbort);
   }
 }
 
@@ -172,11 +180,29 @@ export function createScheduledTaskRunExecutor(
   dependencies: ScheduledTaskRunExecutorDependencies,
 ): (input: ScheduledTaskExecuteInput) => Promise<ScheduledTaskExecutionResult> {
   return async (input) => {
-    const deliver = (payload: ScheduledTaskDeliveryPayload) => dependencies.deliver({
-      task: input.task,
-      run: input.run,
-      payload,
-    });
+    const signal = input.signal && dependencies.runtimeSignal
+      ? AbortSignal.any([input.signal, dependencies.runtimeSignal])
+      : input.signal ?? dependencies.runtimeSignal;
+    // The durable run stays pending until all in-process transport retries settle.
+    let redelivery = input.mode === 'delivery_only' || input.run.deliveryStatus === 'failed';
+    const deliver = async (payload: ScheduledTaskDeliveryPayload) => {
+      signal?.throwIfAborted();
+      if (input.task.action.kind === 'controlled_tool') {
+        const tool = dependencies.tools.get(input.task.action.toolName);
+        if (!tool) return { ok: false as const, error: '受控工具未注册，拒绝投递', errorKind: 'tool_not_allowed' as const };
+        const error = tool.validate?.(input.task);
+        if (error) return { ok: false as const, error, errorKind: 'permission' as const };
+      }
+      const finishDelivery = input.beginDelivery?.();
+      if (finishDelivery === null) throw new Error('计划任务已结束，未发起投递');
+      try {
+        const retry = redelivery;
+        redelivery = true;
+        return await dependencies.deliver({ task: input.task, run: input.run, payload, redelivery: retry, signal });
+      } finally {
+        finishDelivery?.();
+      }
+    };
 
     if (input.mode === 'delivery_only') {
       const payload = input.previousRun?.deliveryPayload;
@@ -194,6 +220,7 @@ export function createScheduledTaskRunExecutor(
         payload,
         deliver,
         sleep: dependencies.sleep,
+        signal,
       });
     }
 
@@ -211,6 +238,12 @@ export function createScheduledTaskRunExecutor(
       : input.task;
     const executeAction = async (): Promise<ScheduledActionResult> => {
       const action = executionTask.action;
+      if (action.kind === 'check_in') {
+        if (!isScheduledGroupCheckIn(executionTask)) {
+          return { ok: false, errorKind: 'invalid_input', error: '互动打卡缺少有效的飞书群、参与范围或打卡窗口。' };
+        }
+        return { ok: true, deliveryPayload: { text: action.text, parseMode: 'plain' }, summary: '互动打卡' };
+      }
       if (action.kind === 'notify') {
         return {
           ok: true,
@@ -244,10 +277,13 @@ export function createScheduledTaskRunExecutor(
             workspacePlan,
             signal,
           }),
-          dependencies.runtimeSignal,
+          signal,
         );
       }
 
+      if (action.kind !== 'controlled_tool') {
+        return { ok: false, errorKind: 'invalid_input', error: '当前运行版不支持该计划动作，请核对任务类型。' };
+      }
       const tool = requestedTool;
       if (!tool) {
         return {
@@ -257,6 +293,8 @@ export function createScheduledTaskRunExecutor(
           executionStarted: false,
         };
       }
+      const denied = tool.validate?.(executionTask);
+      if (denied) return { ok: false, error: denied, errorKind: 'permission', executionStarted: false };
       return runWithTimeout(
         Math.max(1_000, Math.floor(action.timeoutMs ?? 10 * 60_000)),
         (signal) => tool.execute(action.input, {
@@ -264,7 +302,7 @@ export function createScheduledTaskRunExecutor(
           run: input.run,
           signal,
         }),
-        dependencies.runtimeSignal,
+        signal,
       );
     };
 
@@ -274,6 +312,7 @@ export function createScheduledTaskRunExecutor(
       executeAction,
       deliver,
       sleep: dependencies.sleep,
+      signal,
     });
   };
 }
@@ -281,11 +320,15 @@ export function createScheduledTaskRunExecutor(
 export type ScheduledTaskHostOptions = {
   store: ScheduledTaskStore;
   service: ScheduledTaskService;
+  tools?: ReadonlyMap<string, ScheduledToolDefinition>;
+  inspectComputer?: ScheduledTaskActionHost['inspectComputer'];
+  checkIn?: ScheduledTaskActionHost['checkIn'];
 };
 
 export type ScheduledTaskSchedulerOptions = {
   service: ScheduledTaskService;
   pollMs: number;
+  backgroundFirstTick?: boolean;
   setInterval?: typeof setInterval;
   clearInterval?: typeof clearInterval;
   onError?: (error: unknown) => void;
@@ -312,10 +355,12 @@ export function createScheduledTaskScheduler(options: ScheduledTaskSchedulerOpti
       if (accepting) return;
       accepting = true;
       await options.service.recover();
-      await options.service.tick();
+      if (!accepting) return;
+      if (!options.backgroundFirstTick) await options.service.tick();
       if (!accepting) return;
       timer = setIntervalFn(tick, pollMs);
       timer.unref?.();
+      if (options.backgroundFirstTick) tick();
     },
     stop() {
       accepting = false;
@@ -332,14 +377,18 @@ export type ScheduledTaskCreateRequest = {
 
 export function createScheduledTaskHost(options: ScheduledTaskHostOptions) {
   const canAccess = (task: VersionedScheduledTask, actor: ScheduledTaskActor): boolean => (
-    actor.role === 'owner'
+    task.action.kind === 'controlled_tool'
+      ? actor.role === 'owner' && task.owner.channelType === actor.channelType && task.owner.userId === actor.userId
+        && options.tools?.has(task.action.toolName) === true && !options.tools.get(task.action.toolName)?.validate?.(task)
+      : actor.role === 'owner'
     || actor.role === 'operator'
     || (task.owner.channelType === actor.channelType && task.owner.userId === actor.userId)
   );
-  const requireTask = async (taskId: string, actor: ScheduledTaskActor): Promise<VersionedScheduledTask> => {
+  const requireTask = async (taskId: string, actor: ScheduledTaskActor, expectedVersion?: number): Promise<VersionedScheduledTask> => {
     const task = await options.store.getTask(taskId);
     if (!task) throw new Error(`计划任务不存在：${taskId}`);
     if (!canAccess(task, actor)) throw new Error('无权管理其他用户的计划任务');
+    if (expectedVersion !== undefined && expectedVersion !== task.version) throw new Error("计划版本已变化，请刷新后操作");
     return task;
   };
 
@@ -349,22 +398,28 @@ export function createScheduledTaskHost(options: ScheduledTaskHostOptions) {
         throw new Error('创建受控工具计划任务需要 Owner 权限');
       }
       if (!request.actor.userId.trim()) throw new Error('创建计划任务缺少真实用户身份');
-      const task = await options.store.createTask({
+      const candidate = {
         ...request.task,
         owner: {
           channelType: request.actor.channelType,
           userId: request.actor.userId,
           sourceMessageId: request.actor.messageId ?? request.task.owner.sourceMessageId,
         },
-      });
+      };
+      if (candidate.action.kind === 'controlled_tool') {
+        const tool = options.tools?.get(candidate.action.toolName);
+        if (!tool) throw new Error('受控工具未注册');
+        const denied = tool.validate?.(candidate);
+        if (denied) throw new Error(denied);
+      }
+      const task = await options.store.createTask(candidate);
       const state = await options.service.ensureTaskState(task.id);
       return { task, state };
     },
 
     async list(actor: ScheduledTaskActor) {
       const tasks = await options.store.listTasks();
-      if (actor.role === 'owner' || actor.role === 'operator') return tasks;
-      return tasks.filter((task) => task.owner.channelType === actor.channelType && task.owner.userId === actor.userId);
+      return tasks.filter((task) => canAccess(task, actor));
     },
 
     async get(taskId: string, actor: ScheduledTaskActor) {
@@ -377,21 +432,33 @@ export function createScheduledTaskHost(options: ScheduledTaskHostOptions) {
       };
     },
 
-    async pause(taskId: string, actor: ScheduledTaskActor) {
-      const task = await requireTask(taskId, actor);
+    async pause(taskId: string, actor: ScheduledTaskActor, expectedVersion?: number) {
+      const task = await requireTask(taskId, actor, expectedVersion);
       return options.store.updateTask(task.id, task.version, { enabled: false });
     },
 
-    async resume(taskId: string, actor: ScheduledTaskActor) {
-      const task = await requireTask(taskId, actor);
+    async resume(taskId: string, actor: ScheduledTaskActor, expectedVersion?: number) {
+      const task = await requireTask(taskId, actor, expectedVersion);
       const updated = await options.store.updateTask(task.id, task.version, { enabled: true });
       await options.service.ensureTaskState(task.id);
       return updated;
     },
 
-    async runNow(taskId: string, actor: ScheduledTaskActor) {
-      await requireTask(taskId, actor);
-      return options.service.runNow(taskId);
+    async runNow(taskId: string, actor: ScheduledTaskActor, expectedVersion?: number) {
+      const task = await requireTask(taskId, actor, expectedVersion);
+      if (task.action.kind === 'controlled_tool' && actor.role !== 'owner') {
+        throw new Error('立即运行受控工具计划任务需要 Owner 权限');
+      }
+      if (expectedVersion !== undefined) return options.service.startManualRun(taskId, task.version);
+      return options.service.runNow(taskId, task.version);
+    },
+
+    async cancelRun(taskId: string, runId: string, actor: ScheduledTaskActor, expectedVersion?: number) {
+      if (actor.role !== 'owner') throw new Error('取消计划任务运行需要 Owner 权限');
+      await requireTask(taskId, actor, expectedVersion);
+      if (!await options.service.cancelRun(taskId, runId)) {
+        throw new Error('指定运行不可取消：运行已变化、已开始投递，或正在收尾');
+      }
     },
 
     async delete(taskId: string, actor: ScheduledTaskActor) {
@@ -481,11 +548,11 @@ export function createBridgeScheduledTaskActionHost(
   };
 
   const mutateTask = async (
-    input: { taskId: string; actor: ScheduledTaskActorInput },
-    operation: (taskId: string, actor: ScheduledTaskActor) => Promise<unknown>,
+    input: { taskId: string; actor: ScheduledTaskActorInput; expectedVersion?: number },
+    operation: (taskId: string, actor: ScheduledTaskActor, expectedVersion?: number) => Promise<unknown>,
   ): Promise<ScheduledTaskMutationResult> => {
     try {
-      const result = await operation(input.taskId, toRuntimeActor(input.actor));
+      const result = await operation(input.taskId, toRuntimeActor(input.actor), input.expectedVersion);
       const task = result && typeof result === 'object' && 'name' in result
         ? result as { name?: string }
         : await options.store.getTask(input.taskId);
@@ -504,6 +571,8 @@ export function createBridgeScheduledTaskActionHost(
 
   return {
     create,
+    inspectComputer: options.inspectComputer,
+    checkIn: options.checkIn,
     async list(input) {
       try {
         return { ok: true, tasks: await host.list(toRuntimeActor(input.actor)) };
@@ -525,7 +594,12 @@ export function createBridgeScheduledTaskActionHost(
     resume: (input) => mutateTask(input, host.resume),
     runNow: (input) => mutateTask(input, host.runNow),
     async cancelRun(input) {
-      return { ok: false, taskId: input.taskId, error: '当前运行取消接口尚未接入 active-run controller' };
+      try {
+        await host.cancelRun(input.taskId, input.runId, toRuntimeActor(input.actor), input.expectedVersion);
+        return { ok: true, taskId: input.taskId, message: '已请求取消本次计划任务运行，最终结果请查看运行记录。' };
+      } catch (error) {
+        return mutationFailure(error);
+      }
     },
     async delete(input) {
       try {

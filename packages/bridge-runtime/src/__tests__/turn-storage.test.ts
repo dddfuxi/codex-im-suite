@@ -3,8 +3,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import type { TurnWorkspacePlan } from 'claude-to-im/workspace';
 
 import { RuntimeTurnStorage, stageProviderInputFiles } from '../turn-storage.js';
+
+function workspacePlan(workspace: string, denied: string[] = []): TurnWorkspacePlan {
+  return {
+    version: 'cti-turn-workspace/v1', resolvedFrom: 'session_binding', createdAt: new Date().toISOString(), expiresAfterTurn: true,
+    primaryWorkspace: { path: workspace, accessMode: 'read_write', reason: 'fixture', evidenceIds: [], expiresAfterTurn: true },
+    temporaryMounts: [], deniedRoots: denied.map(path => ({ path, reason: 'protected' })),
+  };
+}
 
 describe('RuntimeTurnStorage', () => {
   it('stages transient inputs under normalized session and turn directories with a hash manifest', () => {
@@ -159,7 +168,7 @@ describe('RuntimeTurnStorage', () => {
   it('registers tool-result artifacts with stable ids and promotes them through the structured host boundary', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-turn-storage-artifact-host-'));
     const projectRoot = path.join(root, 'project');
-    const generated = path.join(root, 'legacy-output.png');
+    const generated = path.join(projectRoot, 'legacy-output.png');
     fs.mkdirSync(projectRoot, { recursive: true });
     fs.writeFileSync(generated, 'generated');
 
@@ -177,9 +186,10 @@ describe('RuntimeTurnStorage', () => {
         sessionId: 'session-1',
         turnId: 'turn-1',
         toolUseId: 'tool-1',
-        toolName: 'JsonTool:mcp_call',
+        toolName: 'legacy_capture',
+        workspacePlan: workspacePlan(projectRoot),
         content: JSON.stringify({
-          tool: 'mcp_call',
+          tool: 'legacy_capture',
           ok: true,
           data: { artifacts: { images: [generated] } },
         }),
@@ -199,6 +209,44 @@ describe('RuntimeTurnStorage', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('registers only the current turn outputs and allowed workspace files', (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-turn-storage-artifact-scope-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const workspace = path.join(root, 'workspace');
+    const denied = path.join(workspace, 'excluded');
+    const storage = new RuntimeTurnStorage({ uploadRoot: path.join(workspace, 'uploads'),
+      artifactRoot: path.join(root, 'artifacts'), scratchRoot: path.join(root, 'scratch') });
+    const scope = { sessionId: 'session-1', turnId: 'current' };
+    const file = (directory: string, name: string) => {
+      fs.mkdirSync(directory, { recursive: true });
+      const destination = path.join(directory, name);
+      fs.writeFileSync(destination, name);
+      return destination;
+    };
+    const managed = file(storage.getArtifactDirectory(scope), 'current.txt');
+    const project = file(workspace, 'project.txt');
+    const linked = path.join(workspace, 'hard-link.txt');
+    fs.linkSync(file(root, 'link-source.txt'), linked);
+    const files = [managed, project, file(root, 'outside.txt'), file(denied, 'excluded.txt'),
+      file(workspace, '.ENV'), file(path.join(workspace, 'uploads'), 'incoming.txt'), linked,
+      file(storage.getArtifactDirectory({ ...scope, turnId: 'previous' }), 'previous.txt')];
+    const admission = { ...scope, toolUseId: 'tool-1', toolName: 'legacy_capture', content: { files }, isError: false };
+    assert.deepEqual(storage.registerToolResultArtifacts(admission).map(record => record.filePath), [managed]);
+    files.push(...['产物清单.json', '回合元数据.json'].map(name => path.join(storage.getArtifactDirectory(scope), name)));
+    const records = storage.registerToolResultArtifacts({ ...admission, workspacePlan: workspacePlan(workspace, [denied]) });
+    assert.deepEqual(records.map(record => [fs.readFileSync(record.filePath, 'utf8'), record.recoverableManagedOutput]),
+      [['current.txt', true], ['project.txt', undefined]]);
+
+    const mcp = { ...admission, toolName: 'JsonTool:mcp_call', workspacePlan: workspacePlan(workspace, [denied]) };
+    const rawOnly = file(storage.getArtifactDirectory(scope), 'raw-reply-only.txt');
+    assert.deepEqual(storage.registerToolResultArtifacts({ ...mcp, content: { tool: 'mcp_call', ok: true, files: [rawOnly],
+      data: { artifacts: [managed, project], files: [rawOnly], result: { artifacts: [rawOnly] } } },
+    }).map(record => record.filePath), [managed]);
+    assert.deepEqual(storage.registerToolResultArtifacts({ ...mcp, toolName: 'JsonTool:shell', content: {
+      tool: 'shell', ok: true, data: { artifacts: [rawOnly], stdout: JSON.stringify({ files: [rawOnly] }) },
+    } }), []);
   });
 
   it('does not register arbitrary read-tool paths as generated artifacts', () => {

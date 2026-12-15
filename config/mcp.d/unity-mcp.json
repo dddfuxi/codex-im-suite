@@ -12,7 +12,7 @@
   "installState": "external",
   "source": "external:unity-editor-http-mcp",
   "aliases": ["unity", "unity mcp", "unitymcp"],
-  "enabled": true,
+  "enabled": false,
   "launcher": "${SUITE_ROOT}\\scripts\\launch-unity-mcp.ps1",
   "stopLauncher": "${SUITE_ROOT}\\scripts\\stop-unity-mcp.ps1",
   "cwd": "${CTI_UNITY_PROJECT_PATH}",
