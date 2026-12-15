@@ -45,8 +45,8 @@ export function classifyStandaloneAdvice(message: InboundMessage, settings: Pick
 /** Text-only replies cannot select media or reactions. Keep just the channel identity. */
 export function standaloneAdviceIdentity(displayName?: string): string {
   const name = displayName?.trim();
-  return name ? `飞书助手显示名：${JSON.stringify(name)}。仅被问及底层引擎时提及 Codex。`
-    : '你是飞书助手。仅被问及底层引擎时提及 Codex。';
+  return name ? `飞书助手显示名：${JSON.stringify(name)}。不要用模型或执行器名称代替。`
+    : '你是飞书助手。不要猜测显示名或底层引擎。';
 }
 
 /** Rebuild the envelope before any storage, action parsing or implicit file discovery. */

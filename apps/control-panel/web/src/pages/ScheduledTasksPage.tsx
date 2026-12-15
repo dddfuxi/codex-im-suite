@@ -1,3 +1,4 @@
+import { confirmAction } from '../panel-feedback.js';
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CalendarClock, History, Pause, Play, RefreshCw, RotateCw, Trash2 } from 'lucide-react';
 
@@ -176,8 +177,8 @@ export function ScheduledTasksPage({ state: initial, run, publish, refreshRevisi
                       <Pause size={14} />取消运行
                     </button>
                     <button className="mini-button" disabled={runControlsBusy || capabilities.history !== true} onClick={() => void loadHistory(item)}><History size={14} />历史</button>
-                    <button className="mini-button danger" disabled={runControlsBusy || capabilities.delete !== true} onClick={() => {
-                      if (window.confirm(`永久删除计划任务“${item.task.name}”？`)) void mutate('scheduledTasks.delete', { taskId: item.task.id, expectedVersion: item.task.version });
+                    <button className="mini-button danger" disabled={runControlsBusy || capabilities.delete !== true} onClick={async () => {
+                      if (await confirmAction(`永久删除计划任务“${item.task.name}”？`)) void mutate('scheduledTasks.delete', { taskId: item.task.id, expectedVersion: item.task.version });
                     }}><Trash2 size={14} />删除</button>
                   </div>
                 </article>

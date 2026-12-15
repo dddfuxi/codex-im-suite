@@ -249,19 +249,18 @@
     },
     "ControlPanelStateContract": {
       "type": "object",
-      "required": ["schema", "generatedAt", "suite", "services", "nodes", "extensions", "skillGovernance", "promptSnapshots", "scheduledTasks", "mcp", "release", "liveSync", "settings", "history", "workflow", "projectRegistry", "memory", "memorySkillAssets", "memoryReminders", "executors", "permissions", "paths", "activities"],
+      "required": ["schema", "generatedAt", "suite", "services", "nodes", "extensions", "skillGovernance", "promptSnapshots", "scheduledTasks", "mcp", "liveSync", "settings", "history", "workflow", "projectRegistry", "memory", "memorySkillAssets", "memoryReminders", "executors", "permissions", "paths", "activities"],
       "properties": {
-        "schema": { "const": "codex-im-suite/control-panel-state/v1" },
+        "schema": { "const": "codex-im-suite/control-panel-state/v2" },
         "generatedAt": { "type": "string" },
         "suite": {
           "type": "object",
-          "required": ["version", "protocol", "branch", "commit", "gitDirty", "suiteRoot", "skillDir"],
+          "required": ["version", "protocol", "branch", "commit", "suiteRoot", "skillDir"],
           "properties": {
             "version": { "type": "string" },
             "protocol": { "type": "string" },
             "branch": { "type": "string" },
             "commit": { "type": "string" },
-            "gitDirty": { "type": "integer", "minimum": 0 },
             "suiteRoot": { "type": "string" },
             "skillDir": { "type": "string" }
           },
@@ -274,7 +273,6 @@
         "promptSnapshots": {},
         "scheduledTasks": {},
         "mcp": {},
-        "release": {},
         "liveSync": { "$ref": "#/$defs/WebLiveSyncStatus" },
         "settings": {},
         "history": {},

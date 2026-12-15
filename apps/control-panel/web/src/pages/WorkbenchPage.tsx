@@ -1,9 +1,11 @@
+import { confirmAction } from '../panel-feedback.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Check, ChevronRight, CircleAlert, Clock3, Inbox, Search, X, CircleDashed, CalendarClock, Ban, MessageSquare } from 'lucide-react';
 import { projectTaskState, taskUsage, type WorkflowPanelRunContract as Run } from '@codex-im-suite/contracts/workflow';
 import type { PageProps } from '../main.js';
 import type { PageId } from '../panel-navigation.js';
 import { elapsed, connectionStatus, workbenchItems, type InboxItem } from '../workbench-model.js';
+import { serviceAttention } from '../service-workspace-model.js';
 import { retryFromPanel, workflowDeliverySummary } from '../workflow-control-view-model.js';
 import { SectionTabs } from '../components/PanelShell.js';
 
@@ -88,8 +90,7 @@ export function WorkbenchPage({ state, run, pending, navigate, openSession, desk
   const selected = items.find(x => x.key === selection);
   const busy = pending['workflow.retryRun'] || pending['workflow.cancelActiveReply'];
   const connection = connectionStatus(state.services);
-  const problems = state.services.filter(s => s.id !== 'version' && (s.status === 'error' ||
-    (s.id === 'bridge' && (s.status === 'warning' || connection.ws === '已断开'))));
+  const problems = serviceAttention(state);
   const attention = items.filter(i => i.attention);
   const total = problems.length + attention.length;
   const search = query.trim().toLowerCase();
@@ -101,9 +102,9 @@ export function WorkbenchPage({ state, run, pending, navigate, openSession, desk
     const r = item.run;
     if (busy || !r) return;
     const cancel = projectTaskState(r).action === 'cancel';
-    if (cancel && !window.confirm('取消「'+item.title.slice(0,60)+'」？已经完成的操作不会撤回。')) return;
+    if (cancel && !await confirmAction('取消「'+item.title.slice(0,60)+'」？已经完成的操作不会撤回。')) return;
     try {
-      const submitted = cancel ? run('workflow.cancelActiveReply',{id:r.id}) : retryFromPanel(r,run);
+      const submitted = cancel ? run('workflow.cancelActiveReply',{id:r.id}) : (await retryFromPanel(r,run))?.submitted;
       if (!submitted) return;
       const result = await submitted as {disposition?:string};
       setNotice(result?.disposition === 'already_terminal' ? '任务已结束。' : '请求已受理，正在核对结果。');

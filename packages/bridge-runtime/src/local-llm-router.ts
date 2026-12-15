@@ -1,4 +1,5 @@
 import type { StreamChatParams } from 'claude-to-im/host';
+import { renderBotBehavior } from 'claude-to-im/architecture';
 export { LIGHT_CONVERSATION_COORDINATOR_RESPONSE_SCHEMA, type LightConversationDecision } from './light-conversation-contract.js';
 
 import type { Config } from './config.js';
@@ -311,6 +312,7 @@ export function buildLightChatParams(params: StreamChatParams, config: Config): 
   const replyStyle = params.replyPresentation?.replyStyleHint?.trim();
   const systemPrompt = [
     identity,
+    renderBotBehavior(params, identity, true),
     // Actor context is small but important: it tells the agent who spoke, how the bot was woken,
     // and when quoted/third-person bot talk should be treated as context instead of a command.
     actorContext,

@@ -48,7 +48,7 @@ import {
   shouldReplaceWithNoExecutionEvidenceText,
   type ExecutionRequirement,
 } from './execution-requirement.js';
-import { getAgentPolicyPromptLines } from './agent-architecture.js';
+import { getAgentPolicyPromptLines, projectBotBehavior } from './agent-architecture.js';
 import { standaloneAdviceReply } from './application/standalone-advice.js';
 import { ownerAccessBlocker } from './application/owner-development.js';
 import { createBridgeMemoryArtifactStore } from './memory-artifact-store.js';
@@ -148,6 +148,7 @@ export interface ConversationProcessOptions {
   storedUserText?: string;
   historyLimit?: number;
   memoryMode?: 'auto' | 'off' | 'recall' | 'augment';
+  assistantDisplayName?: string;
   extraSystemPrompt?: string;
   /** Runtime 生成的独立策略 section；不得拼进 Agent Home 或记忆正文。 */
   additionalPromptSections?: PromptSection[];
@@ -937,6 +938,7 @@ export async function processMessage(
       userId: options?.memoryUserId,
       workingDirectory: workspacePlan.primaryWorkspace.path,
     });
+    const botBehavior = projectBotBehavior(agentHomeSections, options?.assistantDisplayName, textOnly || options?.responseOnly);
     const shouldRetrieveMemory = shouldRetrieveMemoryForTurn(
       options?.memoryMode || 'auto',
       executionRequirement,
@@ -1037,6 +1039,7 @@ export async function processMessage(
       interactionMode: textOnly || options?.responseOnly ? 'response_only' : 'agent',
       model: effectiveModel,
       systemPrompt: composedPrompt.text,
+      botBehavior,
       cloudDocumentEvidence: options?.cloudDocumentEvidence,
       priorityTurnContext: standaloneAdvice ? undefined : options?.priorityTurnContext,
       selectedWorkProfile: !textOnly && !options?.responseOnly && !options?.cloudDocumentEvidence

@@ -1219,6 +1219,8 @@ export interface StreamChatParams {
   priorityTurnContext?: string;
   /** A trusted local excerpt already in systemPrompt, for providers that truncate that field. */
   selectedWorkProfile?: string;
+  /** In-process only. Never derive a bot profile from workflow text, history or a client payload. */
+  botBehavior?: import('./agent-architecture.js').BotBehavior;
   workingDirectory?: string;
   additionalDirectories?: string[];
   /** 所有 Provider 和工具必须优先使用的本轮工作区计划。 */

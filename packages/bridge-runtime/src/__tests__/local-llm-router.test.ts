@@ -127,6 +127,7 @@ describe('decideConservativeRoute', () => {
 
   it('builds a light chat prompt profile without long tool context', () => {
     const params = makeParams('收到啦', {
+      botBehavior: { identity: '本机器人独立身份', safety: '本机器人行为准则', tools: '本地工具路径' },
       systemPrompt: [
         'Channel assistant identity: 小虾米',
         'Feishu emoji presentation: do not default to SMILE',
@@ -148,6 +149,8 @@ describe('decideConservativeRoute', () => {
     assert.match(light.systemPrompt || '', /Feishu emoji presentation/);
     assert.match(light.systemPrompt || '', /Feishu sticker library/);
     assert.match(light.systemPrompt || '', /Light chat reply contract/);
+    assert.match(light.systemPrompt || '', /本机器人独立身份[\s\S]*本机器人行为准则/);
+    assert.doesNotMatch(light.systemPrompt || '', /本地工具路径/);
     assert.doesNotMatch(light.systemPrompt || '', /Bridge channel context/);
     assert.doesNotMatch(light.systemPrompt || '', /MCP|Unity|workspace|artifacts/i);
   });

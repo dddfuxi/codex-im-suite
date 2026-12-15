@@ -1,3 +1,4 @@
+import { confirmAction, trackDraft } from '../panel-feedback.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import {
@@ -43,8 +44,9 @@ export function GroupPermissionsPage({ sessions, directory, run }: Props) {
   const participants = useMemo(() => groupParticipants(people, group.members, directory, userId, query),
     [people, group.members, directory, userId, query]);
 
+  useEffect(() => dirty ? trackDraft('群聊权限') : undefined, [dirty]);
   async function load() {
-    if (dirty && !window.confirm('重新读取会放弃本群尚未保存的修改，继续吗？')) return;
+    if (dirty && !await confirmAction('重新读取会放弃本群尚未保存的修改，继续吗？')) return;
     setLoading(true);
     setError('');
     setNotice('');
@@ -80,8 +82,8 @@ export function GroupPermissionsPage({ sessions, directory, run }: Props) {
     return () => { current = false; };
   }, [chatId, sessionId]);
 
-  function selectGroup(next: string) {
-    if (dirty && !window.confirm('切换群聊会放弃当前修改，继续吗？')) return;
+  async function selectGroup(next: string) {
+    if (dirty && !await confirmAction('切换群聊会放弃当前修改，继续吗？')) return;
     setSelected(next);
     setDraft(undefined);
     setUserId('');

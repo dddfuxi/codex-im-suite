@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import { initBridgeContext } from 'claude-to-im';
+import { projectBotBehavior, renderBotBehavior } from 'claude-to-im/architecture';
 import { getGroupAccess } from 'claude-to-im/policy';
 import { createFeishuGroupLimits } from './feishu-group-permissions.js';
 import { createOwnerDevelopmentHost } from './projects/owner-development.js';
@@ -933,7 +934,8 @@ class HubLlmProvider implements LLMProvider {
             let answer: Awaited<ReturnType<OllamaProvider['complete']>> | undefined;
             try {
               answer = await this.localProvider.complete([
-                { role: 'system', content: '只处理当前文本，简洁回答。不得执行操作、输出动作协议或声称已操作外部资源。' },
+                { role: 'system', content: [renderBotBehavior(params, '', true),
+                  '只处理当前文本，简洁回答。不得执行操作、输出动作协议或声称已操作外部资源。'].filter(Boolean).join('\n\n') },
                 { role: 'user', content: params.prompt },
               ], { temperature: 0, maxTokens: 384, timeoutMs: this.config.localLlmRouterTimeoutMs ?? 12000, signal: params.abortController?.signal });
               if (!answer.text.trim() || /\x60\x60\x60cti-|<at\b|!\[.*?\]\(/iu.test(answer.text)) {
@@ -2519,6 +2521,14 @@ async function main(): Promise<void> {
   settings.set('bridge_tooling_fingerprint', toolingFingerprint);
 
   const store = new JsonFileStore(settings);
+  const readCurrentAgentHome = (input: { query?: string; workingDirectory?: string }) =>
+    config.memoryRepoDir ? readAgentHomePromptSections(config.memoryRepoDir, {
+      query: input.query,
+      maxDocumentChars: Number.parseInt(store.getSetting('bridge_agent_home_document_max_chars') || '4000', 10) || 4000,
+      maxWorkProfileChars: Number.parseInt(store.getSetting('bridge_agent_home_work_profile_max_chars') || '3000', 10) || 3000,
+      maxTotalChars: Number.parseInt(store.getSetting('bridge_agent_home_total_max_chars') || '10000', 10) || 10000,
+      workingDirectory: input.workingDirectory,
+    }) : [];
   const knowledgeWatcher = config.memoryRepoDir
     ? startKnowledgeIndexWatcher(config.memoryRepoDir)
     : null;
@@ -2635,6 +2645,7 @@ async function main(): Promise<void> {
             throw new Error('群聊权限不允许计划任务执行工具。');
           }
           const roots = getWorkspacePlanRoots(effectiveWorkspacePlan);
+          const botBehavior = projectBotBehavior(readCurrentAgentHome({}));
           executionStarted = true;
           return collectScheduledTaskAgentResponse(llm, {
             prompt: task.action.kind === 'agent_turn' ? task.action.prompt : '',
@@ -2648,7 +2659,9 @@ async function main(): Promise<void> {
             sourceMessageId: task.owner.sourceMessageId,
             sourceChannelType: task.delivery.channelType,
             sourceChatId: task.delivery.chatId,
+            botBehavior,
             systemPrompt: [
+              renderBotBehavior({ botBehavior }),
               '这是统一计划任务触发的后台 Agent 回合。',
               '必须基于运行时当前状态生成新结果；不得声称已投递，投递由独立 Delivery 层完成。',
               '如果需要新的交互授权，必须失败关闭，不得等待或伪造授权。',
@@ -2873,13 +2886,7 @@ async function main(): Promise<void> {
     memoryIntents: new ProviderMemoryIntentHost(llm, config.memoryIntentTimeoutMs),
     stickerSemantics,
     agentHome: config.memoryRepoDir ? {
-      readPromptSections: async (input) => readAgentHomePromptSections(config.memoryRepoDir!, {
-        query: input.query,
-        maxDocumentChars: Number.parseInt(store.getSetting('bridge_agent_home_document_max_chars') || '4000', 10) || 4000,
-        maxWorkProfileChars: Number.parseInt(store.getSetting('bridge_agent_home_work_profile_max_chars') || '3000', 10) || 3000,
-        maxTotalChars: Number.parseInt(store.getSetting('bridge_agent_home_total_max_chars') || '10000', 10) || 10000,
-        workingDirectory: input.workingDirectory,
-      }),
+      readPromptSections: async (input) => readCurrentAgentHome(input),
     } : undefined,
     selfMaintenance: config.memoryRepoDir ? new ProviderSelfMaintenanceHost(llm, {
       memoryRoot: config.memoryRepoDir,

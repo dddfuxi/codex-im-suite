@@ -8,14 +8,14 @@ internal sealed partial class MainForm
     private readonly BotFleet _fleet;
     internal void RunFleetWindow()
     {
-        if (!_fleet.IsChild) { Application.Run(this); return; }
         var key = BotFleet.WindowKey(_ctiHome);
         using var gate = new Mutex(false, key);
         using var focus = new EventWaitHandle(false, EventResetMode.AutoReset, key + ".show");
-        // A normal in-place panel restart creates its replacement just before closing.
-        try { if (!gate.WaitOne(3000)) { focus.Set(); return; } }
+        // Only an explicit restart needs time to let the previous owner exit.
+        var restarting = Environment.GetCommandLineArgs().Contains("--panel-relaunch", StringComparer.Ordinal);
+        try { if (!gate.WaitOne(restarting ? 5000 : 0)) { focus.Set(); return; } }
         catch (AbandonedMutexException) { }
-        using var poll = new System.Windows.Forms.Timer { Interval = 500 };
+        using var poll = new System.Windows.Forms.Timer { Interval = 250 };
         poll.Tick += (_, _) =>
         {
             if (!focus.WaitOne(0)) return;
@@ -28,9 +28,9 @@ internal sealed partial class MainForm
         finally { gate.ReleaseMutex(); }
     }
 
-    internal static Dictionary<string, string> FleetRequest(string command, JsonElement payload, bool local, bool child)
+    internal static Dictionary<string, string> FleetRequest(string command, JsonElement payload, bool local, bool child, bool hosted = false)
     {
-        if (!local || (child && command != "botFleet.list"))
+        if (!local || (child && command != "botFleet.list" && !(hosted && command == "botFleet.open")))
             throw new InvalidOperationException("请在本机主面板管理机器人。");
         string[] keys = command switch
         {
@@ -53,13 +53,13 @@ internal sealed partial class MainForm
 
     private async Task<object> ExecuteFleetAsync(string command, JsonElement payload, bool local)
     {
-        var input = FleetRequest(command, payload, local, _fleet.IsChild);
+        var input = FleetRequest(command, payload, local, _fleet.IsChild, _desktopOwner != null);
         try
         {
             switch (command)
             {
                 case "botFleet.list":
-                    return _fleet.List();
+                    return _desktopOwner?._fleet.Switcher(_fleet) ?? _fleet.List();
                 case "botFleet.create":
                     _fleet.Create(input["name"], input["harness"]);
                     break;
@@ -68,21 +68,12 @@ internal sealed partial class MainForm
                     break;
                 case "botFleet.configure":
                     var bot = _fleet.ForSetup(input["id"], input["revision"]);
-                    await Task.Yield(); // leave WebView2's message callback before opening a native modal
-                    AskForBotAccount(bot);
+                    await Task.Yield();
+                    await AskForBotAccountAsync(bot);
                     break;
                 case "botFleet.open":
-                {
-                    var key = input["id"];
-                    var info = _fleet.StartInfo(key);
-                    if (EventWaitHandle.TryOpenExisting(BotFleet.WindowKey(_fleet.Home(key)) + ".show", out var focus))
-                    {
-                        using (focus) focus.Set();
-                        return "opened";
-                    }
-                    using var process = Process.Start(info) ?? throw new InvalidOperationException("未能打开独立面板。");
+                    await (_desktopOwner ?? this).SwitchViewAsync(this, input["id"]);
                     return "opened";
-                }
             }
             if (input.GetValueOrDefault("id") == _fleet.CurrentId)
             {
@@ -95,10 +86,10 @@ internal sealed partial class MainForm
         catch { throw new InvalidOperationException("无法核实机器人目录或配置。请检查本机文件与权限后重试。"); }
     }
 
-    private void AskForBotAccount(BotFleet.Profile bot)
+    private async Task AskForBotAccountAsync(BotFleet.Profile bot)
     {
         using var dialog = BuildAccountDialog(_fleet, bot, Font);
-        dialog.ShowDialog(this);
+        await ShowEditorAsync(dialog);
     }
 
     internal static Form BuildAccountDialog(BotFleet fleet, BotFleet.Profile bot, Font font, HttpMessageHandler? handler = null)
@@ -158,7 +149,7 @@ internal sealed partial class MainForm
             help.LinkClicked += (_, _) =>
             {
                 try { Process.Start(new ProcessStartInfo("https://platform.deepseek.com/api_keys") { UseShellExecute = true }); }
-                catch { MessageBox.Show(dialog, "请在浏览器打开 platform.deepseek.com/api_keys。"); }
+                catch { LocalEditorError(dialog, "请在浏览器打开 platform.deepseek.com/api_keys。"); }
             };
             dialog.Controls.Add(help);
             if (saved)
@@ -193,7 +184,7 @@ internal sealed partial class MainForm
             help.LinkClicked += (_, _) =>
             {
                 try { Process.Start(new ProcessStartInfo("https://github.com/MiniMax-AI/minimax-code/blob/main/README_ZH.md") { UseShellExecute = true }); }
-                catch { MessageBox.Show(dialog, "请在浏览器打开 github.com/MiniMax-AI/minimax-code 查看官方说明。"); }
+                catch { LocalEditorError(dialog, "请在浏览器打开 github.com/MiniMax-AI/minimax-code 查看官方说明。"); }
             };
             dialog.Controls.Add(help);
             y += 30;
@@ -222,13 +213,13 @@ internal sealed partial class MainForm
                 var model = deepSeekModel?.SelectedIndex switch { 0 => DeepSeek.Flash, 1 => DeepSeek.Pro, _ => "" };
                 fleet.Configure(bot.Id, bot.Revision, new(app.Text, secret.Text, owner?.OpenId ?? "", mavis?.Text ?? "",
                     model, deepSeekKey?.Text ?? "", clearDeepSeek?.Checked == true), owner?.Candidate);
-                dialog.DialogResult = DialogResult.OK;
+                CompleteLocalEditor(dialog);
             }
             catch (InvalidOperationException ex)
             {
-                MessageBox.Show(dialog, ex.Message, "接入未保存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                LocalEditorError(dialog, ex.Message);
             }
-            catch { MessageBox.Show(dialog, "请核对本机的配置与权限，刷新后重试。", "接入未保存", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            catch { LocalEditorError(dialog, "请核对本机的配置与权限，刷新后重试。"); }
         };
         return dialog;
     }

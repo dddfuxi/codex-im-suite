@@ -2,17 +2,16 @@ export const panelPageMeta = {
   overview: { label: '工作台' },
   botFleet: { label: '机器人管理' },
   blueprint: { label: '系统蓝图' },
-  services: { label: '服务' },
+  services: { label: '服务与执行器' },
   sessions: { label: '会话' },
   scheduledTasks: { label: '计划任务' },
   architecture: { label: '机器人架构' },
   prompts: { label: '提示词注入' },
-  memory: { label: '记忆索引' },
+  memory: { label: '行为与记忆' },
   skills: { label: 'Skills' },
   mcp: { label: 'MCP' },
   modelsPlugins: { label: '模型与插件' },
   permissions: { label: '权限' },
-  release: { label: '发布' },
   logs: { label: '日志' },
   settings: { label: '设置' },
 } as const;
@@ -24,7 +23,7 @@ export const panelNavigation = [
   { id: 'run', label: '运行', pages: ['overview', 'sessions', 'scheduledTasks', 'services', 'blueprint'] },
   { id: 'robot', label: '机器人', pages: ['botFleet', 'architecture', 'prompts', 'memory'] },
   { id: 'capability', label: '能力', pages: ['skills', 'mcp', 'modelsPlugins'] },
-  { id: 'governance', label: '治理', pages: ['permissions', 'release', 'logs', 'settings'] },
+  { id: 'governance', label: '治理', pages: ['permissions', 'logs', 'settings'] },
 ] as const satisfies ReadonlyArray<{
   id: string;
   label: string;
@@ -32,7 +31,7 @@ export const panelNavigation = [
 }>;
 
 export type PanelMode = 'daily' | 'professional';
-export const dailyPages: PageId[] = ['overview', 'botFleet', 'sessions', 'scheduledTasks', 'skills', 'permissions', 'settings'];
+export const dailyPages: PageId[] = ['overview', 'botFleet', 'sessions', 'scheduledTasks', 'services', 'memory', 'skills', 'permissions', 'settings'];
 export function panelPageAvailable(page: PageId, desktop: boolean) {
   return page !== 'botFleet' || desktop;
 }

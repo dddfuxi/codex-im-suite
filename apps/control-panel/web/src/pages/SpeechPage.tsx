@@ -1,3 +1,4 @@
+import { confirmAction, askText } from '../panel-feedback.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -225,12 +226,12 @@ function VoiceProfileActions({
         <CheckCircle2 size={14} />{profile.active ? '当前音色' : '切换音色'}
       </button>
       {profile.kind === 'reference' && (
-        <button className="mini-button" disabled={pending[rename.id]} onClick={() => {
+        <button className="mini-button" disabled={pending[rename.id]} onClick={async () => {
           if (!rename.enabled) {
             showDiagnostic(describeSpeechDiagnostic(rename.diagnosticCode));
             return;
           }
-          const nextName = window.prompt('输入新的克隆音色名称（最多 100 个字符）', profile.displayName)?.trim();
+          const nextName = (await askText('输入新的克隆音色名称（最多 100 个字符）', profile.displayName))?.trim();
           if (nextName === undefined) return;
           if (!nextName || nextName.length > 100) {
             showDiagnostic('音色名称必须为 1–100 个非空字符。');
@@ -243,7 +244,7 @@ function VoiceProfileActions({
         </button>
       )}
       {profile.kind === 'reference' && (
-        <button className="mini-button" disabled={pending[remove.id]} onClick={() => {
+        <button className="mini-button" disabled={pending[remove.id]} onClick={async () => {
           if (!remove.enabled) {
             showDiagnostic(describeSpeechDiagnostic(remove.diagnosticCode));
             return;
@@ -251,7 +252,7 @@ function VoiceProfileActions({
           const impact = profile.active
             ? '该音色当前已启用；说话音色会优先回退到兼容默认预设，无兼容预设时清空，歌声音色会清空。'
             : '删除后会清理受管参考音频和相似度验收记录。';
-          if (window.confirm(`确定删除参考音色“${profile.displayName}”吗？\n${impact}\n此操作不可撤销。`)) {
+          if (await confirmAction(`确定删除参考音色“${profile.displayName}”吗？\n${impact}\n此操作不可撤销。`)) {
             void runAction(remove.id, { voiceProfileId: profile.id });
           }
         }}>

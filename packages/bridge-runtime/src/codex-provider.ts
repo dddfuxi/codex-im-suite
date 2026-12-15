@@ -16,7 +16,7 @@ import path from 'node:path';
 
 import { formatPriorityTurnContext, type CodexSdkFailure, type LLMProvider, type StreamChatParams } from 'claude-to-im/host';
 import { buildProviderInputEvidenceReceipt } from 'claude-to-im/evidence';
-import { getAgentPolicyPromptLines } from 'claude-to-im/architecture';
+import { getAgentPolicyPromptLines, renderBotBehavior } from 'claude-to-im/architecture';
 import type { PendingPermissions } from './permission-gateway.js';
 import { CTI_HOME } from './config.js';
 import { blockedBridgeSkills, extensionCodexHome, projectBridgePlugins, projectBridgeSkills, readExtensionSelections, type ExtensionSelection } from './owner-panel/extension-state.js';
@@ -862,6 +862,7 @@ export function buildTurnPrompt(params: StreamChatParams): string {
     const style = getReplyStyleHint(params);
     return [
       system ? `System instructions:\n${system}` : '',
+      renderBotBehavior(params, system, true),
       style ? `Reply style preference (subject to the instructions above): ${style}` : '',
       `Current user request:\n${params.prompt.trim()}`,
     ].filter(Boolean).join('\n\n');
@@ -879,6 +880,8 @@ export function buildTurnPrompt(params: StreamChatParams): string {
     sections.push(`System instructions:\n${systemPrompt}`);
   }
   sections.push(`Bridge reply style:\n${buildBridgeReplyGuardrails(params)}`);
+  const behavior = renderBotBehavior(params, systemPrompt);
+  if (behavior) sections.push(behavior);
   // The system budget can cut off a relevant hit even after local ranking.
   // Preserve the original identity/policy prefix and the full native evidence budget.
   const profileHit = params.selectedWorkProfile;

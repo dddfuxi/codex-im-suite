@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 import type { SDKMessage, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import { formatPriorityTurnContext, type LLMProvider, type StreamChatParams, type FileAttachment } from 'claude-to-im/host';
+import { renderBotBehavior } from 'claude-to-im/architecture';
 import {
   buildProviderInputEvidenceReceipt,
   type ProviderInputEvidenceReceipt,
@@ -557,8 +558,9 @@ export class SDKLLMProvider implements LLMProvider {
             }
 
             const priorityTurnContext = formatPriorityTurnContext(params.priorityTurnContext);
-            const promptText = priorityTurnContext
-              ? [priorityTurnContext, `Current user request:\n${params.prompt}`].join('\n\n')
+            const behavior = renderBotBehavior(params, '', restrictedMode);
+            const promptText = priorityTurnContext || behavior
+              ? [behavior, priorityTurnContext, `Current user request:\n${params.prompt}`].filter(Boolean).join('\n\n')
               : params.prompt;
             const prompt = buildPrompt(promptText, params.files);
             const inputEvidenceReceipt = buildClaudeInputEvidenceReceipt(params.files);

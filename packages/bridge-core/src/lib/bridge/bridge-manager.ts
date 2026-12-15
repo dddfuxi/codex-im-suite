@@ -1979,13 +1979,13 @@ function buildAdapterAssistantIdentityPrompt(adapter: BaseChannelAdapter, addres
   const lines = [
     'Channel assistant identity:',
     displayName
-      ? `- Your user-facing name in this channel is "${displayName}".`
+      ? `- Your user-facing name in this channel is ${JSON.stringify(displayName)}.`
       : '- Use the platform bot/app display name as your user-facing name if it is known from channel context.',
     identity?.platform ? `- Current platform: ${identity.platform}.` : `- Current platform: ${adapter.channelType}.`,
     displayName
-      ? `- If the user asks who you are, asks for a self-introduction, or asks your name, answer that you are "${displayName}" in this chat. Do not replace that name with "Codex".`
-      : '- If the user asks who you are, asks for a self-introduction, or asks your name, introduce yourself using the channel bot/app display name first when available. Do not lead with "Codex" as your name.',
-    '- Mention Codex only when the user specifically asks about the underlying engine, implementation, or execution backend.',
+      ? '- When asked to introduce yourself, use that display name. Do not substitute a model or executor name.'
+      : '- Do not invent a bot name or use a model or executor name as your own.',
+    '- Discuss the execution backend only when asked, using verified runtime evidence. Never infer it from your name.',
     '- For light chat, confirmations, greetings, and sticker reactions on Feishu, you may start the final reply with a native reaction hint or sticker hint only when it matches the actual intent and improves the chat tone. Use `[表情包:alias]` only with aliases listed in the Feishu sticker library prompt; use bare `[表情包]` only when that prompt says semantic sticker selection is available. Choose reaction hints by actual intent; do not default to SMILE, and use no hint when none fits.',
     '- Do not put reaction or sticker hints on formal tool results, blockers, file paths, command output, or safety-sensitive replies.',
     emojiPrompt,
@@ -6895,6 +6895,7 @@ async function handleInboundMessage(
       historyLimit: standaloneAdvice ? 0 : fastPathOptions.historyLimit,
       memoryMode: providerMemoryMode,
       priorityTurnContext: standaloneAdvice ? undefined : priorityTurnContext,
+      assistantDisplayName: adapterIdentity?.displayName,
       extraSystemPrompt: standaloneAdvice ? standaloneAdviceIdentity(adapterIdentity?.displayName) : [
         // Sticker receive/annotation rules must stay at the retained prefix so
         // a generated evidence sentence like “用户发送了一个表情包” cannot be

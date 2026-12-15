@@ -84,8 +84,6 @@ internal sealed partial class MainForm : Form
     private readonly object _extensionInstallJobLock = new();
     private readonly Dictionary<string, ExtensionInstallJobState> _extensionInstallJobs = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _suiteRoot;
-    private readonly string _publishBackupScript;
-    private readonly string _mainReleaseScript;
     private readonly string _syncLiveSkillScript;
     private readonly string _localLlmStartScript;
     private readonly string _localLlmStopScript;
@@ -128,7 +126,8 @@ internal sealed partial class MainForm : Form
     private readonly TextBox _mcpDetails = new();
     private readonly TextBox _log = new();
     private readonly TextBox _historySyncStatus = new();
-    private readonly WebView2 _webView = new();
+    private WebView2 _webView = new();
+    private readonly Panel _webShell = new() { Dock = DockStyle.Fill, BackColor = Color.FromArgb(247, 248, 250) };
     private readonly Panel _webFallback = new();
     private readonly List<WebActivityRecord> _activities = [];
     private readonly Dictionary<string, WebSessionDetail> _sessionDetailCache = new(StringComparer.OrdinalIgnoreCase);
@@ -154,15 +153,16 @@ internal sealed partial class MainForm : Form
         ["严格短句"] = "尽量使用严格短句，只保留结果和必要结论，不加铺垫。",
     };
 
-    public MainForm()
+    public MainForm() : this(new BotFleet(SuiteTargetResolver.ResolveRuntimeHome(
+        Environment.GetEnvironmentVariable("CTI_HOME"), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))), null) { }
+
+    private MainForm(BotFleet fleet, MainForm? desktopOwner)
     {
         _skillDir = FindSkillDir();
         _suiteRoot = FindSuiteRoot(_skillDir);
-        _ctiHome = SuiteTargetResolver.ResolveRuntimeHome(
-            Environment.GetEnvironmentVariable("CTI_HOME"), Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-        _fleet = new BotFleet(_ctiHome);
-        if (_fleet.IsChild)
-            Environment.SetEnvironmentVariable("LARKSUITE_CLI_CONFIG_DIR", Path.Combine(_ctiHome, "runtime", "lark-cli"));
+        _desktopOwner = desktopOwner;
+        _fleet = fleet;
+        _ctiHome = fleet.Home(fleet.CurrentId);
         _configPath = Path.Combine(_ctiHome, "config.env");
         _catalogTarget = SuiteTargetResolver.ResolvePanelCatalog(AppContext.BaseDirectory,
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -184,8 +184,6 @@ internal sealed partial class MainForm : Form
         _extensionCatalogSeedPath = _catalogTarget is null ? "" : Path.Combine(_catalogTarget.ConfigRoot, "extension-catalog.json");
         _extensionCatalogDynamicCachePath = Path.Combine(_ctiHome, "runtime", "extension-catalog-dynamic-cache.json");
         _extensionLockPath = Path.Combine(_userExtensionRoot, "installed-lock.json");
-        _publishBackupScript = string.IsNullOrWhiteSpace(_suiteRoot) ? "" : Path.Combine(_suiteRoot, "scripts", "publish-backup.ps1");
-        _mainReleaseScript = string.IsNullOrWhiteSpace(_suiteRoot) ? "" : Path.Combine(_suiteRoot, "scripts", "prepare-main-release.ps1");
         _syncLiveSkillScript = string.IsNullOrWhiteSpace(_suiteRoot) ? "" : Path.Combine(_suiteRoot, "scripts", "sync-live-skill.ps1");
         var localLlmScriptRoot = string.IsNullOrWhiteSpace(_suiteRoot)
             ? Path.Combine(_skillDir, "scripts", "local-llm")
@@ -234,34 +232,39 @@ internal sealed partial class MainForm : Form
         legacyRoot.Controls.Add(BuildWorkspacePanel(), 0, 2);
         Controls.Add(BuildWebShellPanel());
 
-        Load += async (_, _) =>
-        {
-            LoadConfig();
-            LoadManifests();
-            RenderMcpList();
-            InitializeManifestWatcher();
-            await StartControlApiAsync();
-            await InitializeWebViewAsync();
-            if (SuiteUpdateLauncher.IsTarget(AppContext.BaseDirectory, _skillDir, _ctiHome))
-            {
-                try { await SuiteUpdateLauncher.LaunchAsync(false, AppContext.BaseDirectory, _skillDir, _ctiHome); }
-                catch { AddWebActivity("warning", "更新检查未启动", "请打开更新中心核对本机组件。"); }
-            }
-            await RefreshAllAsync();
-            await PushWebStateAsync();
-            InitializeBridgeStatusRefresh();
-        };
+        Disposed += (_, _) => StopViewResources();
+        if (desktopOwner is not null) return; // Embedded views never start an API or an update check.
+        Load += async (_, _) => await StartDesktopAsync();
         FormClosed += async (_, _) =>
         {
-            _panelCommandLifetime.Cancel();
-            _bridgeStatusRefreshTimer?.Stop();
-            _bridgeStatusRefreshTimer?.Dispose();
+            StopViewResources();
             if (_controlApi is not null)
             {
                 await _controlApi.StopAsync();
                 await _controlApi.DisposeAsync();
             }
         };
+    }
+
+    private async Task StartDesktopAsync()
+    {
+        try { LoadConfig(); }
+        catch (InvalidOperationException ex)
+        {
+            ShowWebFallback("请核对当前机器人的记忆目录", ex.Message, _configPath, StartDesktopAsync);
+            return;
+        }
+        LoadManifests();
+        RenderMcpList();
+        InitializeManifestWatcher();
+        await StartControlApiAsync();
+        await InitializeWebViewAsync();
+        if (SuiteUpdateLauncher.IsTarget(AppContext.BaseDirectory, _skillDir, _ctiHome))
+        {
+            try { await SuiteUpdateLauncher.LaunchAsync(false, AppContext.BaseDirectory, _skillDir, _ctiHome); }
+            catch { AddWebActivity("warning", "更新检查未启动", "请打开更新中心核对本机组件。"); }
+        }
+        await RefreshViewAsync();
     }
 
     public async Task RunControlApiOnlyAsync()
@@ -278,13 +281,12 @@ internal sealed partial class MainForm : Form
 
     private Control BuildWebShellPanel()
     {
-        var host = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(247, 248, 250) };
         _webView.Dock = DockStyle.Fill;
         _webFallback.Dock = DockStyle.Fill;
         _webFallback.Visible = false;
-        host.Controls.Add(_webView);
-        host.Controls.Add(_webFallback);
-        return host;
+        _webShell.Controls.Add(_webView);
+        _webShell.Controls.Add(_webFallback);
+        return _webShell;
     }
 
     private async Task StartControlApiAsync(bool required = false)
@@ -572,7 +574,6 @@ internal sealed partial class MainForm : Form
             return "owner";
         }
         if (command.StartsWith("permissions.", StringComparison.OrdinalIgnoreCase)
-            || command.StartsWith("release.", StringComparison.OrdinalIgnoreCase)
             || command.StartsWith("live.", StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, "security.addFeishuOwner", StringComparison.OrdinalIgnoreCase))
         {
@@ -656,7 +657,7 @@ internal sealed partial class MainForm : Form
         return expectedBytes.Length == actualBytes.Length && CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
     }
 
-    private async Task InitializeWebViewAsync()
+    private async Task InitializeWebViewAsync(bool forSwitch = false)
     {
         try
         {
@@ -664,6 +665,7 @@ internal sealed partial class MainForm : Form
         }
         catch
         {
+            if (forSwitch) throw new InvalidOperationException("无法启动 WebView2，已保留原面板。");
             ShowWebFallback(
                 "缺少 WebView2 Runtime",
                 "新版控制面板需要 Microsoft Edge WebView2 Runtime。请安装后重启面板。",
@@ -674,6 +676,7 @@ internal sealed partial class MainForm : Form
         var webRoot = ResolveWebRootPath();
         if (string.IsNullOrWhiteSpace(webRoot) || !Directory.Exists(webRoot))
         {
+            if (forSwitch) throw new InvalidOperationException("未找到面板资源，已保留原面板。");
             ShowWebFallback(
                 "前端资源未构建",
                 "未找到 wwwroot/index.html。请先运行 scripts/build-packages.ps1 或在 apps/control-panel/web 执行 npm run build。",
@@ -683,10 +686,13 @@ internal sealed partial class MainForm : Form
 
         try
         {
+            var view = _webView;
+            var navigation = forSwitch ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
             var environment = _fleet.IsChild
                 ? await CoreWebView2Environment.CreateAsync(null, Path.Combine(_ctiHome, "runtime", "webview2"))
                 : null;
-            await _webView.EnsureCoreWebView2Async(environment);
+            await view.EnsureCoreWebView2Async(environment);
+            if (IsDisposed || view != _webView || view.IsDisposed) throw new OperationCanceledException();
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             _webView.CoreWebView2.Settings.AreDevToolsEnabled = true;
             Directory.CreateDirectory(_mediaCacheDir);
@@ -703,26 +709,32 @@ internal sealed partial class MainForm : Form
             _webView.CoreWebView2.NewWindowRequested += OnProjectEditorRequested;
             _webView.CoreWebView2.WebMessageReceived += async (_, args) =>
             {
-                if (ControlPanelDesktopOrigin.IsPanelDocument(args.Source))
+                if (IsCurrentBrowser(view) && ControlPanelDesktopOrigin.IsPanelDocument(args.Source))
                     await HandleWebMessageAsync(args.WebMessageAsJson);
             };
             _webView.CoreWebView2.NavigationCompleted += async (_, args) =>
             {
+                if (view.IsDisposed || view != _webView || IsDisposed) return;
                 var navigationCount = Interlocked.Increment(ref _webNavigationCount);
                 AppendWebDiagnostics($"navigation completed success={args.IsSuccess} count={navigationCount} status={args.WebErrorStatus} desktopTransport={ControlPanelDesktopOrigin.IsPanelDocument(_webView.CoreWebView2.Source)}");
+                if (navigation?.TrySetResult(args.IsSuccess && ControlPanelDesktopOrigin.IsPanelDocument(view.CoreWebView2.Source)) == true) return;
                 if (!args.IsSuccess)
                 {
                     ShowWebFallback("前端加载失败", $"WebView2 无法加载控制面板页面：{args.WebErrorStatus}", webRoot);
                     return;
                 }
 
-                await PushWebStateAsync();
+                try { await PushWebStateAsync(); }
+                catch (Exception ex) { AppendWebDiagnostics($"navigation state failed: {ex.GetType().Name}"); }
             };
             _webReady = true;
-            _webView.Source = ControlPanelDesktopOrigin.Entry;
+            view.Source = forSwitch ? new Uri(ControlPanelDesktopOrigin.Entry, "#settings") : ControlPanelDesktopOrigin.Entry;
+            if (navigation != null && !await navigation.Task.WaitAsync(TimeSpan.FromSeconds(20), _panelCommandLifetime.Token))
+                throw new InvalidOperationException();
         }
         catch (Exception ex)
         {
+            if (forSwitch) throw new InvalidOperationException("加载目标机器人失败，已保留原面板。");
             ShowWebFallback("WebView2 初始化失败", ex.Message, "");
         }
     }
@@ -737,7 +749,7 @@ internal sealed partial class MainForm : Form
         return candidates.FirstOrDefault(Directory.Exists) ?? "";
     }
 
-    private void ShowWebFallback(string title, string detail, string target)
+    private void ShowWebFallback(string title, string detail, string target, Func<Task>? retry = null)
     {
         _webFallback.Controls.Clear();
         _webFallback.Visible = true;
@@ -776,7 +788,8 @@ internal sealed partial class MainForm : Form
         {
             _webFallback.Visible = false;
             _webView.Visible = true;
-            await InitializeWebViewAsync();
+            if (retry != null) await retry();
+            else await InitializeWebViewAsync();
         };
         buttonBar.Controls.Add(openTarget);
         buttonBar.Controls.Add(refresh);
@@ -788,6 +801,7 @@ internal sealed partial class MainForm : Form
 
     private async Task HandleWebMessageAsync(string json)
     {
+        var browser = _webView;
         ControlCommandRequest? request;
         try
         {
@@ -805,9 +819,16 @@ internal sealed partial class MainForm : Form
             return;
         }
 
+        var guarded = RequiresSettledView(request.Command);
+        if (_viewSwitchPending || (guarded && !IsSelectedView))
+        {
+            PostWebMessage(ControlCommandResult.Failure(request.Id, "正在切换机器人，请稍后再试。"));
+            return;
+        }
+        if (guarded) _activeOperations++;
+        var quietCommand = IsQuietWebCommand(request.Command);
         try
         {
-            var quietCommand = IsQuietWebCommand(request.Command);
             if (request.Command != "workflow.listRuns")
                 AppendWebDiagnostics($"command received quiet={quietCommand} command={request.Command}");
             if (!quietCommand)
@@ -815,23 +836,28 @@ internal sealed partial class MainForm : Form
                 AddWebActivity("info", "开始执行", request.Command);
             }
             var data = await ExecuteWebCommandAsync(request.Command, request.Payload, localWebView: true);
+            if (!IsCurrentBrowser(browser)) return;
             PostWebMessage(ControlCommandResult.Success(request.Id, data));
-            // The schedule view reconciles its own list and status, including after a conflict.
-            if (!quietCommand && ScheduledTaskCommandPolicy.GetRequiredRole(request.Command) is null)
-            {
-                await PushWebStateAsync();
-            }
         }
         catch (Exception ex)
         {
-            if (!IsQuietWebCommand(request.Command))
+            if (!IsCurrentBrowser(browser)) return;
+            if (!quietCommand)
             {
                 AddWebActivity("error", request.Command, ex.Message);
             }
             PostWebMessage(ControlCommandResult.Failure(request.Id, ex.Message));
-            if (!IsQuietWebCommand(request.Command) && ScheduledTaskCommandPolicy.GetRequiredRole(request.Command) is null)
+        }
+        finally { if (guarded) _activeOperations--; }
+
+        // A slow background refresh must neither lock a finished operation nor
+        // turn a confirmed write into a second, conflicting failure receipt.
+        if (!quietCommand && IsCurrentBrowser(browser) && ScheduledTaskCommandPolicy.GetRequiredRole(request.Command) is null)
+        {
+            try { await PushWebStateAsync(); }
+            catch (Exception ex)
             {
-                await PushWebStateAsync();
+                if (IsCurrentBrowser(browser)) AppendWebDiagnostics($"command state failed: {ex.GetType().Name}");
             }
         }
     }
@@ -945,21 +971,6 @@ internal sealed partial class MainForm : Form
             case "mcp.openLocation":
                 SelectMcpById(ReadPayloadString(payload, "id", ""));
                 OpenSelectedMcpPath();
-                return "opened";
-            case "release.publishBackup":
-                await PublishSuiteAsync(requireConfirmation: false);
-                return "publish backup finished";
-            case "release.prepareMainRelease":
-                await PrepareMainReleaseAsync(requireConfirmation: false);
-                return "main release preflight finished";
-            case "release.openSummary":
-                OpenLatestPublishSummary();
-                return "opened";
-            case "release.openNotes":
-                OpenReleaseNotes();
-                return "opened";
-            case "release.openSuite":
-                OpenPath(_suiteRoot);
                 return "opened";
             case "settings.read":
                 return GetSettingsSnapshot();
@@ -1290,6 +1301,7 @@ internal sealed partial class MainForm : Form
 
     private async Task PushWebStateAsync()
     {
+        if (IsDisposed || Disposing || !_webReady) return;
         if (InvokeRequired)
         {
             var completion = new TaskCompletionSource();
@@ -1308,10 +1320,12 @@ internal sealed partial class MainForm : Form
             await completion.Task;
             return;
         }
-        if (!_webReady || _webView.CoreWebView2 is null) return;
+        var browser = _webView;
+        if (!IsCurrentBrowser(browser) || browser.CoreWebView2 is null) return;
         var pushCount = Interlocked.Increment(ref _webStatePushCount);
         AppendWebDiagnostics($"push state count={pushCount}");
         var state = await BuildWebStateAsync(localWebView: true);
+        if (!IsCurrentBrowser(browser)) return;
         PostWebMessage(new { type = "state", data = state });
     }
 
@@ -1319,12 +1333,6 @@ internal sealed partial class MainForm : Form
     {
         var branch = !string.IsNullOrWhiteSpace(_suiteRoot) ? await RunGitTextAsync("branch --show-current") : "unknown";
         var commit = !string.IsNullOrWhiteSpace(_suiteRoot) ? await RunGitTextAsync("rev-parse --short HEAD") : "unknown";
-        var status = !string.IsNullOrWhiteSpace(_suiteRoot)
-            ? await RunProcessAsync("powershell.exe", "-NoLogo -NoProfile -Command \"git status --short\"", _suiteRoot)
-            : new ProcessResult(1, "", "");
-        var statusLines = status.ExitCode == 0
-            ? status.Stdout.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries)
-            : Array.Empty<string>();
         var suite = ReadSuiteVersionInfo();
         var extensions = ReadExtensionStatus();
         var mcpItems = BuildMcpItems();
@@ -1350,7 +1358,6 @@ internal sealed partial class MainForm : Form
                 protocol = suite.Protocol,
                 branch,
                 commit,
-                gitDirty = statusLines.Length,
                 suiteRoot = _suiteRoot,
                 skillDir = _skillDir,
             },
@@ -1375,14 +1382,6 @@ internal sealed partial class MainForm : Form
                 selectedId = (_mcpList.SelectedItem as McpManifest)?.Id,
                 runtimeStatus = _mcpRuntimeStatus.Text,
                 details = _mcpDetails.Text,
-            },
-            Release: new
-            {
-                publishSummaryExists = File.Exists(Path.Combine(_suiteRoot, "publish-summary.md")),
-                releaseNotesExists = File.Exists(Path.Combine(_suiteRoot, "release-notes.md")),
-                prepareMainReleaseExists = File.Exists(_mainReleaseScript),
-                tagScriptExists = File.Exists(Path.Combine(_suiteRoot, "scripts", "create-main-release-tag.ps1")),
-                pendingChanges = statusLines.Take(80).ToArray(),
             },
             LiveSync: BuildLiveSyncStatus(commit),
             Settings: GetSettingsSnapshot(),
@@ -1595,7 +1594,7 @@ internal sealed partial class MainForm : Form
     private WebServiceItem CurrentBridgeService()
     {
         var current = ReadCurrentBridgePanelStatus();
-        return BuildServiceItem("bridge", "飞书桥接", current.Text) with { Connection = current.Connection };
+        return BuildServiceItem("bridge", "飞书桥接", current.Text) with { Connection = current.Connection, LastMessageEventAt = current.LastMessageEventAt };
     }
 
     private WebServiceItem BuildServiceItem(string id, string title, string text)
@@ -1710,7 +1709,7 @@ internal sealed partial class MainForm : Form
                         sourceExists,
                         ReadJsonString(root, "description"),
                         file,
-                        canInstall,
+                        canInstall && (!_fleet.IsChild || manifestKind == "skill"),
                         canRemove));
                 }
                 catch (Exception ex)
@@ -4286,8 +4285,8 @@ internal sealed partial class MainForm : Form
                 ResolveManifestDirectory(manifest.Cwd, manifest),
                 manifest.Version ?? "",
                 manifest.Description ?? "",
-                canInstall,
-                actions.ToArray(),
+                canInstall && !_fleet.IsChild,
+                ViewActions(actions, manifest.ManifestPath),
                 credentialStatus,
                 localWebView && credentialManaged ? credentials?.Error : null));
         }
@@ -4323,7 +4322,7 @@ internal sealed partial class MainForm : Form
                 "",
                 item.Description,
                 item.CanInstall,
-                actions.ToArray()));
+                ViewActions(actions, item.ManifestPath, item.ManifestKind == "skill")));
         }
 
         return units.ToArray();
@@ -5297,6 +5296,7 @@ internal sealed partial class MainForm : Form
                 StandardErrorEncoding = Encoding.UTF8,
                 CreateNoWindow = true,
             };
+            if (_fleet.IsChild) BotFleet.ApplyChildEnvironment(process.StartInfo.Environment, _ctiHome);
             process.StartInfo.ArgumentList.Add("pull");
             process.StartInfo.ArgumentList.Add(job.Model);
             foreach (var pair in environment) process.StartInfo.Environment[pair.Key] = pair.Value ?? "";
@@ -6231,6 +6231,7 @@ exit $LASTEXITCODE
 
     private Task<string> RestartControlPanelAsync()
     {
+        if (_desktopOwner is not null) return _desktopOwner.RestartControlPanelAsync();
         var executablePath = GetOfficialControlPanelPath();
         if (string.IsNullOrWhiteSpace(executablePath) || !File.Exists(executablePath))
         {
@@ -6243,10 +6244,11 @@ exit $LASTEXITCODE
             WorkingDirectory = AppContext.BaseDirectory,
             UseShellExecute = false,
         };
-        foreach (var argument in Environment.GetCommandLineArgs().Skip(1))
+        foreach (var argument in Environment.GetCommandLineArgs().Skip(1).Where(arg => arg != "--panel-relaunch"))
         {
             startInfo.ArgumentList.Add(argument);
         }
+        startInfo.ArgumentList.Add("--panel-relaunch");
 
         var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("新控制面板进程启动失败。");
@@ -6294,6 +6296,7 @@ exit $LASTEXITCODE
 
     private async Task SetExtensionEnabledAsync(string manifestPath, bool enabled)
     {
+        RequireViewAction(enabled ? "enable" : "disable", manifestPath);
         var root = LoadManifestNode(manifestPath);
         root["enabled"] = enabled;
         SaveManifestNode(manifestPath, root);
@@ -6319,6 +6322,7 @@ exit $LASTEXITCODE
 
     private async Task InstallExtensionAsync(string manifestPath)
     {
+        RequireViewAction("install");
         var root = LoadManifestNode(manifestPath);
         var installer = root["installer"]?.GetValue<string?>() ?? root["bootstrap"]?.GetValue<string?>();
         if (string.IsNullOrWhiteSpace(installer))
@@ -6450,6 +6454,7 @@ exit $LASTEXITCODE
 
     private void TryPostWebMessage(string json)
     {
+        if (!IsCurrentBrowser(_webView)) return;
         var browser = _webView.CoreWebView2;
         if (_webReady && browser is not null && ControlPanelDesktopOrigin.IsPanelDocument(browser.Source))
             browser.PostWebMessageAsJson(json);
@@ -6514,8 +6519,6 @@ exit $LASTEXITCODE
         host.Controls.Add(strip);
 
         AddToolAction(strip, "刷新状态", async () => await RefreshAllAsync());
-        AddToolAction(strip, "本机备份发布", async () => await PublishSuiteAsync());
-        AddToolAction(strip, "主干发布预检", async () => await PrepareMainReleaseAsync());
         AddToolAction(strip, "设置", ShowSettingsDialog);
         AddToolAction(strip, "查看会话", async () => await ShowConversationViewerAsync());
         AddToolAction(strip, "同步全部历史", async () => await SyncAllFeishuHistoryAsync());
@@ -6527,8 +6530,6 @@ exit $LASTEXITCODE
         AddToolAction(strip, "打开记忆仓库", () => OpenPath(_memoryRepo.Text));
         if (!string.IsNullOrWhiteSpace(_suiteRoot))
         {
-            AddToolAction(strip, "打开最近发布摘要", OpenLatestPublishSummary);
-            AddToolAction(strip, "打开发布历史", OpenReleaseNotes);
             AddToolAction(strip, "打开 Suite", () => OpenPath(_suiteRoot));
         }
         return host;
@@ -7870,6 +7871,7 @@ exit $LASTEXITCODE
 
     private async Task RegisterAllMcpsAsync()
     {
+        RequireViewAction("register");
         if (_catalogTarget is null || !File.Exists(_registerMcpScript))
             throw new InvalidOperationException("当前面板没有配套的全局 MCP 注册脚本。请打开完整的开发版或便携版。");
         var result = await RuntimeCliProcess.ExecuteAsync(new RuntimeCliInvocation(McpPanelProcessEnvironment.PowerShellPath,
@@ -8033,30 +8035,6 @@ exit $LASTEXITCODE
         {
             OpenPath(Path.GetDirectoryName(launcher) ?? launcher);
         }
-    }
-
-    private void OpenLatestPublishSummary()
-    {
-        if (string.IsNullOrWhiteSpace(_suiteRoot)) return;
-        var path = Path.Combine(_suiteRoot, "publish-summary.md");
-        if (File.Exists(path))
-        {
-            OpenPath(path);
-            return;
-        }
-        MessageBox.Show(this, "还没有生成 publish-summary.md。请先执行一次一键发布。", "暂无发布摘要", MessageBoxButtons.OK, MessageBoxIcon.Information);
-    }
-
-    private void OpenReleaseNotes()
-    {
-        if (string.IsNullOrWhiteSpace(_suiteRoot)) return;
-        var path = Path.Combine(_suiteRoot, "release-notes.md");
-        if (File.Exists(path))
-        {
-            OpenPath(path);
-            return;
-        }
-        MessageBox.Show(this, "还没有生成 release-notes.md。请先执行一次一键发布。", "暂无发布历史", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private async Task StartSelectedMcpAsync()
@@ -8509,113 +8487,6 @@ exit $LASTEXITCODE
         return Path.GetFullPath(Path.Combine(baseDir, expanded));
     }
 
-    private async Task PublishSuiteAsync(bool requireConfirmation = true)
-    {
-        if (string.IsNullOrWhiteSpace(_publishBackupScript) || !File.Exists(_publishBackupScript))
-        {
-            throw new InvalidOperationException("未找到 publish-backup.ps1。");
-        }
-
-        var preflight = await ValidatePowerShellScriptAsync(_publishBackupScript);
-        if (!preflight.Success)
-        {
-            AppendLog($"发布前语法预检失败：{preflight.Message}");
-            if (requireConfirmation)
-            {
-                MessageBox.Show(
-                    this,
-                    $"发布前语法预检失败，已阻止继续发布。\n\n{preflight.Message}",
-                    "发布预检失败",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-            }
-            throw new InvalidOperationException($"发布前语法预检失败：{preflight.Message}");
-        }
-        AppendLog("发布前语法预检通过：PARSE_OK");
-
-        if (requireConfirmation)
-        {
-            var preview = await BuildPublishPreviewAsync();
-            var confirm = MessageBox.Show(
-                this,
-                preview,
-                "一键发布预览",
-                MessageBoxButtons.OKCancel,
-                MessageBoxIcon.Information);
-            if (confirm != DialogResult.OK)
-            {
-                AppendLog("已取消一键发布。");
-                return;
-            }
-        }
-
-        var publishEnvironment = new Dictionary<string, string?>();
-        var runningPanelPath = Environment.ProcessPath;
-        var defaultPanelOutputDir = Path.Combine(_suiteRoot, "release", "artifacts", "control-panel");
-        if (!string.IsNullOrWhiteSpace(runningPanelPath)
-            && IsSameOrChildPath(runningPanelPath, defaultPanelOutputDir))
-        {
-            publishEnvironment["CTI_RELEASE_CONTROL_PANEL_DIR"] = Path.Combine(_suiteRoot, "release", "artifacts", "control-panel-publish");
-        }
-
-        var result = await RunPowerShellFileAsync(_publishBackupScript, "", _suiteRoot, 900000, publishEnvironment.Count > 0 ? publishEnvironment : null);
-        AppendCommand("本机备份发布", result);
-        await RefreshBuildInfoAsync();
-        if (result.ExitCode != 0)
-        {
-            var error = string.IsNullOrWhiteSpace(result.Stderr) ? result.Stdout : result.Stderr;
-            throw new InvalidOperationException($"一键发布失败 exit={result.ExitCode}: {TrimForStatus(error)}");
-        }
-    }
-
-    private async Task PrepareMainReleaseAsync(bool requireConfirmation = true)
-    {
-        if (string.IsNullOrWhiteSpace(_mainReleaseScript) || !File.Exists(_mainReleaseScript))
-        {
-            throw new InvalidOperationException("未找到 prepare-main-release.ps1。");
-        }
-
-        var preflight = await ValidatePowerShellScriptAsync(_mainReleaseScript);
-        if (!preflight.Success)
-        {
-            AppendLog($"主干发布预检脚本语法失败：{preflight.Message}");
-            if (requireConfirmation)
-            {
-                MessageBox.Show(
-                    this,
-                    $"主干发布预检脚本语法失败，已阻止继续执行。\n\n{preflight.Message}",
-                    "主干发布预检失败",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-            }
-            throw new InvalidOperationException($"主干发布预检脚本语法失败：{preflight.Message}");
-        }
-
-        if (requireConfirmation)
-        {
-            var confirm = MessageBox.Show(
-                this,
-                "将执行主干发布预检：扩展协议校验、架构文档检查、构建、打包和发布摘要生成。\n\n不会同步 live skill，不会自动 git commit、push 或打标签。\n\n如果目标发布目录、portable 或 installer 里的 exe 正在运行，脚本会自动关闭这些目标目录内的进程后继续。",
-                "主干发布预检",
-                MessageBoxButtons.OKCancel,
-                MessageBoxIcon.Information);
-            if (confirm != DialogResult.OK)
-            {
-                AppendLog("已取消主干发布预检。");
-                return;
-            }
-        }
-
-        var result = await RunPowerShellFileAsync(_mainReleaseScript, "", _suiteRoot, 900000);
-        AppendCommand("主干发布预检", result);
-        await RefreshBuildInfoAsync();
-        if (result.ExitCode != 0)
-        {
-            var error = string.IsNullOrWhiteSpace(result.Stderr) ? result.Stdout : result.Stderr;
-            throw new InvalidOperationException($"主干发布预检失败 exit={result.ExitCode}: {TrimForStatus(error)}");
-        }
-    }
-
     private async Task<WebLiveSyncStatus> SyncLiveSkillAsync()
     {
         if (string.IsNullOrWhiteSpace(_syncLiveSkillScript) || !File.Exists(_syncLiveSkillScript))
@@ -8660,60 +8531,6 @@ exit $LASTEXITCODE
         return (false, details);
     }
 
-    private async Task<string> BuildPublishPreviewAsync()
-    {
-        var cwd = string.IsNullOrWhiteSpace(_suiteRoot) ? _skillDir : _suiteRoot;
-        var result = await RunProcessAsync("powershell.exe", "-NoLogo -NoProfile -Command \"git status --short\"", cwd);
-        var lines = result.ExitCode == 0
-            ? result.Stdout.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries)
-            : Array.Empty<string>();
-
-        if (lines.Length == 0)
-        {
-            return "当前没有待发布改动。继续执行会触发本机 live 同步和打包，不会生成新的 git 提交。";
-        }
-
-        var mcpLines = lines.Where(line => Regex.IsMatch(line, @"config[\\/]+mcp\.d[\\/].+\.json|scripts[\\/]+(launch|stop)-.+-mcp\.ps1|extensions[\\/]+blender|packages[\\/]+mcp-")).ToList();
-        var panelLines = lines.Where(line => Regex.IsMatch(line, @"apps[\\/]+control-panel[\\/]|packages[\\/]+bridge-runtime[\\/]+scripts[\\/]+build-control-panel\.ps1|scripts[\\/]+sync-live-skill\.ps1")).ToList();
-        var otherLines = lines.Where(line => !mcpLines.Contains(line) && !panelLines.Contains(line)).ToList();
-
-        var builder = new StringBuilder();
-        builder.AppendLine("发布前摘要");
-        builder.AppendLine();
-
-        builder.AppendLine("MCP 相关改动：");
-        if (mcpLines.Count == 0) builder.AppendLine("- 无");
-        else
-        {
-            foreach (var line in mcpLines.Take(12)) builder.AppendLine("- " + line.Trim());
-            if (mcpLines.Count > 12) builder.AppendLine($"- ... 其余 {mcpLines.Count - 12} 条");
-        }
-
-        builder.AppendLine();
-        builder.AppendLine("面板相关改动：");
-        if (panelLines.Count == 0) builder.AppendLine("- 无");
-        else
-        {
-            foreach (var line in panelLines.Take(10)) builder.AppendLine("- " + line.Trim());
-            if (panelLines.Count > 10) builder.AppendLine($"- ... 其余 {panelLines.Count - 10} 条");
-        }
-
-        if (otherLines.Count > 0)
-        {
-            builder.AppendLine();
-            builder.AppendLine("其他改动：");
-            foreach (var line in otherLines.Take(10)) builder.AppendLine("- " + line.Trim());
-            if (otherLines.Count > 10) builder.AppendLine($"- ... 其余 {otherLines.Count - 10} 条");
-        }
-
-        builder.AppendLine();
-        builder.AppendLine("确认后将执行：开发版 -> live skill 同步、打包、git add/commit、git push");
-        builder.AppendLine("如果目标发布目录、live skill、portable 或 installer 里的 exe 正在运行，脚本会自动关闭这些目标目录内的进程后继续。");
-        builder.AppendLine("若当前面板窗口来自被更新目录，窗口可能在更新过程中关闭。");
-        builder.AppendLine("git 提交信息会自动整理包含 MCP/面板更新摘要。");
-        return builder.ToString().TrimEnd();
-    }
-
     private void ShowHelp()
     {
         var helpText = string.Join(Environment.NewLine, new[]
@@ -8723,7 +8540,6 @@ exit $LASTEXITCODE
             "2. 改路径后先保存配置，再重启飞书。",
             "3. 注册全部 MCP 用于重新加载外部 MCP。",
             "4. 查看会话优先读取飞书远端会话，再叠加本地 session / 工作目录 / 记忆信息。",
-            "5. 本机备份发布会用开发版生成 live skill、构建并推送当前分支；主干发布预检只验证和打包，不会自动同步 live 或推送。发布或同步时若目标目录内 exe 正在运行，会自动关闭后继续。",
         });
         MessageBox.Show(this, helpText, "中控面板帮助", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
@@ -10475,7 +10291,7 @@ exit $LASTEXITCODE
             .Distinct(StringComparer.OrdinalIgnoreCase);
     }
 
-    private static async Task<ProcessResult> RunPowerShellFileAsync(
+    private async Task<ProcessResult> RunPowerShellFileAsync(
         string scriptPath,
         string trailingArgs,
         string workingDirectory,
@@ -10501,7 +10317,7 @@ exit $LASTEXITCODE
     private static string QuotePowerShellLiteral(string value)
         => "'" + value.Replace("'", "''") + "'";
 
-    private static async Task<ProcessResult> RunProcessAsync(
+    private async Task<ProcessResult> RunProcessAsync(
         string fileName,
         string arguments,
         string workingDirectory,
@@ -10509,13 +10325,25 @@ exit $LASTEXITCODE
         int timeoutMs = 30000,
         bool preserveManagedChildrenOnTimeout = false)
     {
+        if (_fleet.IsChild)
+        {
+            var childEnvironment = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            BotFleet.ApplyChildEnvironment(childEnvironment, _ctiHome);
+            if (environment != null)
+                foreach (var pair in environment)
+                    if (!pair.Key.Equals("CTI_HOME", StringComparison.OrdinalIgnoreCase) &&
+                        !pair.Key.Equals("LARKSUITE_CLI_CONFIG_DIR", StringComparison.OrdinalIgnoreCase))
+                        childEnvironment[pair.Key] = pair.Value;
+            environment = childEnvironment;
+        }
         var result = await FileCaptureProcessRunner.RunAsync(
             fileName,
             arguments,
             workingDirectory,
             environment,
             timeoutMs,
-            preserveManagedChildrenOnTimeout);
+            preserveManagedChildrenOnTimeout,
+            inheritEnvironment: !_fleet.IsChild);
         return new ProcessResult(result.ExitCode, NormalizeProcessOutput(result.Stdout), NormalizeProcessOutput(result.Stderr));
     }
 
@@ -10749,6 +10577,7 @@ exit $LASTEXITCODE
 
     private string ResolveEffectiveMemoryRepoPath(string configuredPath, string defaultWorkDir, bool appendLog = false)
     {
+        _fleet.ValidateMemoryRoot(configuredPath);
         var fallback = Path.GetFullPath(GetDefaultMemoryRepoPath());
         var normalized = string.IsNullOrWhiteSpace(configuredPath) ? fallback : Path.GetFullPath(configuredPath.Trim());
         var blockedRoots = new[] { defaultWorkDir }
@@ -10812,7 +10641,7 @@ exit $LASTEXITCODE
 
 internal sealed record WebActivityRecord(string Level, string Title, string Message, string Timestamp);
 internal sealed record WebSkillGovernanceState(bool Available, string Error, JsonElement? Snapshot);
-internal sealed record WebServiceItem(string Id, string Title, string Status, string Detail, string? Connection = null);
+internal sealed record WebServiceItem(string Id, string Title, string Status, string Detail, string? Connection = null, string? LastMessageEventAt = null);
 internal sealed record WebNodeCapability(string Id, string DisplayName, string Category, string Status, string Detail, string Risk);
 internal sealed record WebNodeAgent(
     string NodeId,

@@ -41,8 +41,7 @@ internal sealed partial class MainForm
         }));
     }
 
-    private void ProjectAlert(string message) => MessageBox.Show(this, message, "项目目录与权限",
-        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    private void ProjectAlert(string message) => AddWebActivity("warning", "项目目录与权限", message);
 
     private FileStream OpenProjectConfig()
     {
@@ -115,7 +114,7 @@ internal sealed partial class MainForm
                 ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
             editor = ReadProjectEditor(_ctiHome, codex, lines);
         }
-        var approved = ShowProjectSelection(editor);
+        var approved = await ShowProjectSelectionAsync(editor);
         if (approved is null) return;
         var result = await RunBridgeLifecycleCommandAsync("status", 15000);
         using (var stream = OpenProjectConfig())
@@ -126,11 +125,11 @@ internal sealed partial class MainForm
                 throw new InvalidOperationException("尚未确认 Bridge 和守护进程都已停止。请先停止服务，再保存项目。");
             editor.Save(approved);
         }
-        MessageBox.Show(this, "项目已保存。请手动启动 Bridge，并在需要时重新选择工作区。已有会话没有切换。", "项目目录与权限");
+        AddWebActivity("info", "项目目录与权限", "项目已保存。请手动启动 Bridge，已有会话没有切换。");
         await PushWebStateAsync();
     }
 
-    private RegisteredProjectContract? ShowProjectSelection(ProjectRegistryEditor editor)
+    private async Task<RegisteredProjectContract?> ShowProjectSelectionAsync(ProjectRegistryEditor editor)
     {
         var projects = editor.Projects.Where(p => p.Enabled).ToArray();
         if (projects.Length == 0) throw new InvalidOperationException("当前没有已启用的注册项目。");
@@ -169,7 +168,17 @@ internal sealed partial class MainForm
                 ShowNewFolderButton = false, Multiselect = false };
             if (picker.ShowDialog(dialog) == DialogResult.OK) path.Text = picker.SelectedPath;
         };
+        dialog.AcceptButton = save;
         RegisteredProjectContract? selected = null;
+        string? reviewed = null;
+        void ResetReview()
+        {
+            reviewed = null;
+            save.Text = "核对并保存…";
+        }
+        list.SelectedIndexChanged += (_, _) => ResetReview();
+        mode.SelectedIndexChanged += (_, _) => ResetReview();
+        path.TextChanged += (_, _) => ResetReview();
         save.Click += (_, _) =>
         {
             try
@@ -179,13 +188,18 @@ internal sealed partial class MainForm
                 var summary = $"项目 ID：{p.Id}\n\n原目录：{p.WorkspaceRoot}\n新目录：{next.WorkspaceRoot}\n" +
                     (next.UnityProjectRoot != null ? $"Unity 工程：{next.UnityProjectRoot}\n" : "") +
                     $"\n访问权限：{(p.AccessMode == "read_write" ? "读写" : "只读")} → {mode.Text}\n\n确认保存此项目？";
-                if (MessageBox.Show(dialog, summary, "核对项目变更", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                if (reviewed != summary)
+                {
+                    reviewed = summary;
+                    save.Text = "确认保存";
+                    LocalEditorError(dialog, summary);
+                    return;
+                }
                 selected = next;
-                dialog.DialogResult = DialogResult.OK;
+                CompleteLocalEditor(dialog);
             }
-            catch (Exception e) { MessageBox.Show(dialog, e is InvalidOperationException ? e.Message : "无法核对目录， 请重新选择可访问的本机项目。", "未保存"); }
+            catch (Exception e) { ResetReview(); LocalEditorError(dialog, e is InvalidOperationException ? e.Message : "无法核对目录，请重新选择可访问的本机项目。"); }
         };
-        return dialog.ShowDialog(this) == DialogResult.OK ? selected : null;
+        return await ShowEditorAsync(dialog) == DialogResult.OK ? selected : null;
     }
 }

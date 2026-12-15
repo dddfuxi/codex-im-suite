@@ -435,6 +435,12 @@ function resolveSafeMemoryRepoDir(rawMemoryRepoDir: string | undefined, defaultW
   const fallback = getDefaultMemoryRepoDir();
   const configured = rawMemoryRepoDir && rawMemoryRepoDir.trim() ? rawMemoryRepoDir.trim() : fallback;
   const normalized = path.resolve(configured);
+  // Do not fall back to a different memory repository if a primary profile
+  // points at a child or would recursively index the entire fleet.
+  const instances = path.join(CTI_HOME, 'bot-instances');
+  if (isSameOrChildPath(normalized, instances) || isSameOrChildPath(instances, normalized)) {
+    throw new Error('memory_repo_overlaps_bot_instances');
+  }
   if (isSameOrChildPath(normalized, defaultWorkDir)) {
     return fallback;
   }

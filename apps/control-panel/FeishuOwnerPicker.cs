@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace ClaudeToImControlPanel;
 
-// Local modal only. The first click queries Feishu; only a separate confirmation saves.
+// Local editor only. The first click queries Feishu; only a separate confirmation saves.
 internal sealed class FeishuOwnerPicker
 {
     private readonly BotFleet _fleet;
@@ -42,7 +42,7 @@ internal sealed class FeishuOwnerPicker
         _help.LinkClicked += (_, _) =>
         {
             try { Process.Start(new ProcessStartInfo("https://open.feishu.cn/document/faq/trouble-shooting/how-to-obtain-openid") { UseShellExecute = true }); }
-            catch { MessageBox.Show(dialog, "请在飞书开放平台查找「如何获取 Open ID」。"); }
+            catch { _note.Text = "请在飞书开放平台查找「如何获取 Open ID」。"; }
         };
         _app.TextChanged += (_, _) => Reset();
         _secret.TextChanged += (_, _) => Reset();

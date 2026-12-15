@@ -23,3 +23,6 @@
 .agent-maintenance dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 16px; }
 .agent-maintenance dt { color: var(--text-soft); font-size: 12px; }
 .agent-maintenance dd { margin: 4px 0 0; font-weight: 600; }
+.agent-doc-file small, .agent-location { color:var(--text-muted); font-size:13px; line-height:1.6 }
+.agent-location summary { cursor:pointer; width:fit-content }
+.agent-location code { user-select:text; overflow-wrap:anywhere }

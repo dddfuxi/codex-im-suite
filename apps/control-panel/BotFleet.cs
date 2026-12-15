@@ -156,6 +156,7 @@ internal sealed class BotFleet
             throw new InvalidOperationException("机器人配置缺失或目录关联已变化，已保留原文件。");
         if (bot.Get("CTI_HOME") is { Length: > 0 } declared && !Same(declared, home))
             throw new InvalidOperationException("配置与当前面板的状态目录不一致。");
+        if (id == DefaultId) ValidateMemoryRoot(bot.Get("CTI_MEMORY_REPO_DIR"));
         return bot;
     }
 
@@ -366,6 +367,7 @@ internal sealed class BotFleet
 
     private void Save(Profile bot)
     {
+        if (bot.Id == CurrentId) ValidateMemoryRoot(bot.Get("CTI_MEMORY_REPO_DIR"));
         if (bot.Lines.Any(line => line.IndexOfAny(['\r', '\n', '\0']) >= 0))
             throw new InvalidOperationException("配置项必须为单行。");
         var path = Path.Combine(bot.Home, "config.env");
@@ -568,22 +570,55 @@ internal sealed class BotFleet
             throw new InvalidOperationException("请使用独立记忆目录，并把工作区设在受保护目录之外。");
     }
 
-    internal ProcessStartInfo StartInfo(string id)
+    internal void ValidateMemoryRoot(string configured)
+    {
+        var path = configured.Trim();
+        if (IsChild)
+        {
+            if (!Path.IsPathFullyQualified(path) || !Same(Path.GetFullPath(path), Path.Combine(Home(CurrentId), "memory-repo")))
+                throw new InvalidOperationException("请使用当前机器人的独立记忆目录。");
+            return;
+        }
+        var memory = ProjectRegistryEditor.LocalPath(path.Length == 0 ? @"E:\cli-md" : path, allowDrive: true);
+        if (Under(memory, Folder) || Under(Folder, memory))
+            throw new InvalidOperationException("主机器人记忆目录不能位于子机器人目录内，也不能包含子机器人目录。");
+    }
+
+    // This capability belongs to the desktop that was opened at the primary
+    // root. A panel launched directly at a child cannot acquire it by passing
+    // "default", a sibling id or a path.
+    internal BotFleet OpenView(string id)
     {
         RequireManager();
-        if (id == DefaultId) throw new InvalidOperationException("当前已是主面板。");
         var bot = Read(id);
-        var exe = Path.Combine(AppContext.BaseDirectory, "CodexImSuiteControlPanel.exe");
-        Guard(exe);
-        var info = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = AppContext.BaseDirectory };
-        info.Environment.Clear();
+        return id == DefaultId ? this : new BotFleet(bot.Home, _workspaces);
+    }
+
+    internal BotFleetSnapshot Switcher(BotFleet view)
+    {
+        RequireManager();
+        if (!Same(view._root, _root)) throw new InvalidOperationException("机器人不属于当前面板。");
+        return List() with { CurrentId = view.CurrentId, CanManage = !view.IsChild };
+    }
+
+    internal static bool IsChildHome(string? home) =>
+        !string.IsNullOrWhiteSpace(home) && Path.IsPathFullyQualified(home) &&
+        string.Equals(new DirectoryInfo(home).Parent?.Name, Container, StringComparison.OrdinalIgnoreCase);
+
+    // Previously the second panel process had a clean environment. Keep that
+    // boundary for every child CLI without mutating the desktop process.
+    internal static void ApplyChildEnvironment(IDictionary<string, string?> variables, string home)
+    {
+        if (!IsChildHome(home) || !Id(new DirectoryInfo(home).Name))
+            throw new InvalidOperationException("机器人状态目录无效。");
+        Guard(Path.Combine(home, "runtime", "lark-cli"));
+        variables.Clear();
         foreach (var key in new[] { "SystemRoot", "WINDIR", "USERPROFILE", "USERNAME", "USERDOMAIN", "APPDATA",
             "LOCALAPPDATA", "TEMP", "TMP", "PATH", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramData",
             "ComSpec", "SystemDrive", "HOMEDRIVE", "HOMEPATH", "PROCESSOR_ARCHITECTURE" })
-            if (Environment.GetEnvironmentVariable(key) is { } value) info.Environment[key] = value;
-        info.Environment["CTI_HOME"] = bot.Home;
-        info.Environment["LARKSUITE_CLI_CONFIG_DIR"] = bot.Get("LARKSUITE_CLI_CONFIG_DIR");
-        return info;
+            if (Environment.GetEnvironmentVariable(key) is { } value) variables[key] = value;
+        variables["CTI_HOME"] = home;
+        variables["LARKSUITE_CLI_CONFIG_DIR"] = Path.Combine(home, "runtime", "lark-cli");
     }
 
     internal static string WindowKey(string home) => @"Local\CodexImSuite.BotWindow." +

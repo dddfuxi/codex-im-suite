@@ -10,7 +10,7 @@ namespace ClaudeToImControlPanel;
 /// </summary>
 internal static class ControlApiContracts
 {
-    internal const string PanelStateSchema = "codex-im-suite/control-panel-state/v1";
+    internal const string PanelStateSchema = "codex-im-suite/control-panel-state/v2";
     internal const string CommandSchema = "codex-im-suite/control-command/v1";
     internal const string ResultSchema = "codex-im-suite/control-result/v1";
 }
@@ -116,7 +116,6 @@ internal sealed record ControlPanelStateContract(
     object PromptSnapshots,
     object ScheduledTasks,
     object Mcp,
-    object Release,
     WebLiveSyncStatus LiveSync,
     object Settings,
     object History,

@@ -45,7 +45,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     UI[本机机器人管理] -->|机器人 ID 和配置版本| Host[原生 BotFleet]
-    Setup[原生接入窗口] -->|用户点自动识别| Lookup[本机 FeishuApplicationOwner]
+    Setup[窗口内的本机接入编辑器] -->|用户点自动识别| Lookup[本机 FeishuApplicationOwner]
     Lookup -->|应用凭据换临时令牌| Self[飞书当前应用信息]
     Self -->|仅当前企业成员所有者| Review[本机核对姓名和 Open ID]
     Setup -->|手动指定| Review
@@ -57,7 +57,13 @@ flowchart LR
     Session[有本地绑定的会话详情] -->|单独选择或清除| Pref[本状态根的会话偏好 v2]
 ```
 
-本机桌面命令 `botFleet.list/create/edit/configure/open` 使用共享 `BotFleetItem / BotFleetSnapshot`。列表单独显示配置完整度、进程和本次运行的新鲜飞书连接，不能据此宣称真实收发成功。HTTP 与飞书 Owner stdio 不提供集合管理。主面板列举直属 `bot-instances/<id>/config.env`，用配置摘要拒绝过期编辑，原生对话框接收凭据。子窗口通过同版 EXE 的精简环境固定 `CTI_HOME`，使用独立 WebView、记忆、授权、项目和任务目录，默认工作区在状态树外。各进程仍使用同一 Windows 用户，不等同于操作系统用户隔离。
+本机桌面命令 `botFleet.list/create/edit/configure/open` 使用共享 `BotFleetItem / BotFleetSnapshot`。列表单独显示配置完整度、进程和本次运行的新鲜飞书连接，不能据此宣称真实收发成功。HTTP 与飞书 Owner stdio 不提供集合管理。主面板列举直属 `bot-instances/<id>/config.env`，用配置摘要拒绝过期编辑，内嵌本机控件接收凭据。`MainForm.FleetViews` 在同一顶层窗口为选定根创建独立的视图与 WebView2，按根传递子进程环境，使用独立记忆、授权、项目和任务目录，默认工作区在状态树外。各进程仍使用同一 Windows 用户，不等同于操作系统用户隔离。
+
+切换前检查写操作、安装和草稿，目标初始化后复核配置版本，成功才退役旧浏览器。主窗口始终持有绑定主根的 Control API，子视图不能改共享安装。会话、媒体映射和浏览器配置按根分开。接入、项目与 DSH 使用 `MainForm.LocalEditor`，密钥不进入网页。普通确认和文字输入通过页内 `PanelFeedback`。
+
+`control-panel-state/v2` 去掉原发布状态和 Git 脏文件计数。日常和专业模式共用 `ServiceWorkspacePage`：服务按当前依赖、可选和兼容分组；节点只投影本机与上报设备；执行器分开展示选择、运行报告与实际任务。飞书消息事件按当前代际过滤，含补捞，不是交付证明。
+
+`agent_kernel.bot_behavior` 只接收当轮适配器名称和当前 Agent Home 的身份、安全、工具文档。按文档分配字符预算，过长时保留首尾；压缩上下文时补足缺失段。分类器无此上下文，纯文字路径不追加工具准则，MCode 0.8 仍只收原文。主记忆根不得与子实例树重叠。
 
 3.6.2 首次接入由 `FeishuOwnerPicker` 保管窗口内候选。查询前后按同一机器人重验配置版本、停机与应用唯一性，网络请求不持保存锁。仅向飞书固定 HTTPS 地址请求自建应用令牌和 `application/v6/applications/me`，指定 `open_id`；总限时 12 秒，单份回包上限 256 KiB，禁重定向。应用 ID 一致、类型为自建应用且当前所有者为企业成员时才展示候选；姓名只作显示。切换模式、改凭据或关闭窗口即撤销候选和未完成请求。确认时复核凭据绑定，再走 `BotFleet.Configure`、权限快照和配置保存；不新增 Web 命令，不把令牌或原始应用回包写入状态。
 
@@ -162,7 +168,7 @@ flowchart LR
 
 默认安装版由 `SuiteUpdateLauncher` 核对程序目录以及状态根，只允许本机 WebView 无参数打开独立窗口。面板内嵌更新工具，按内容摘要落地并复验，程序被替换后窗口仍可处理回执。`WebLiveSyncStatus.canOpenUpdateCenter` 与旧开发同步分开；`display.json` 只供顶部展示。操作依据是当前 Windows 用户 DPAPI 保护的 `catalog.dpapi`、不可变清单摘要、逐文件前后像和独立备份。发布和面板启动会检查空闲队列，单一等待进程复核版本和取消状态，无定时任务。受管运行版号独立于 npm 元数据。
 
-面板版本由 `CodexImSuite.ControlPanel.csproj` 的三段 `Version` 提供，Vite 构建时校验后注入 `__PANEL_VERSION__`。默认安装版顶部展示受管版本摘要，只有本机 WebView2 且 `canOpenUpdateCenter` 成立时才提供更新入口；无法使用时展示面板构建版本。专业模式的发布页保留旧开发同步状态。构建版本、开发包元数据和已验收的运行版本互不替代。
+面板版本由 `CodexImSuite.ControlPanel.csproj` 的三段 `Version` 提供，Vite 构建时校验后注入 `__PANEL_VERSION__`。默认安装版顶部展示受管版本摘要，只有本机 WebView2 且 `canOpenUpdateCenter` 成立时才提供更新入口；无法使用时展示面板构建版本。面板不再提供源代码发布页。构建版本、开发包元数据和已验收的运行版本互不替代。
 
 `suite-update.ps1` 管理通道、同一部署互斥、生命周期及版本登记。`suite-update-lifecycle.ps1` 检查工作流、消息、控制请求、计划占用及进程归属，复用安装版 daemon；`suite-update-engine.ps1` 只替换清单允许的 daemon、面板闭包、受管 CLI 和 3.4.0 固定前后像的 supervisor，逐项备份和原子替换，拒绝路径重定向和未知前像。实际生效要求新进程、文件、心跳、飞书 WS 和本代计划控制均通过。非跨文件事务；中断时先核实安装、备份和服务，不自动覆盖陌生字节。保留旧整版标记，真实任务结果另行取证。
 
@@ -1997,7 +2003,7 @@ Unity AIBridge 作为本机桌面工具显示在统一服务页；`tool.aibridge
 - 会话详情的参与人列表不再只提供一次性“加 Owner”，而是进入同一套权限库，可直接设置三档角色；显示名优先来自飞书历史，拿不到时显示原始 ID。
 - 设置页新增 `path.pickFolder` / `path.pickFile` / `path.openAny` 等目录选择协议，路径字段支持拖拽、回填和快速打开。
 - WebView 通过 `settings.listReplyPresets` 和 `settings.applyReplyPreset` 使用预设。 `settings.summarizeReplyStyle` 返回草稿，只有用户显式保存时才写入配置。
-- WebView 命令入口执行“一键发布”和“主干发布预检”时不再依赖 WinForms 原生确认框；桌面工具栏保留确认框。发布脚本非零退出会作为命令错误返回前端，避免发布失败被误显示为完成。
+- Git 提交、推送和发布预检由开发者在面板外执行。
 - Ollama 状态卡只展示当前 daemon 生命周期内的最近路由；bridge 重启时会清掉旧的 fallback / refusal 瞬时状态，避免把历史 `usage limit` 或旧兜底信息当成当前异常。
 - bridge 启动时会立即写入 `executor-status.json` 的 executor 基线状态；即使还没有新的飞书请求进入 provider，控制面板也能看到执行器目录、全局默认 executor 和兼容的会话默认 executor，不再把缺失状态文件误解为辅助器异常。
 - “节点”页通过 `nodes.list` 读取本机 node snapshot。第一阶段固定展示 `local` runtime node 和可关闭的 `fake-remote` node，用于验证多节点控制面模型、capability inventory、heartbeat 和可管理状态；当前页面只读，不向远端 node 下发动作。

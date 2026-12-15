@@ -5587,6 +5587,12 @@ describe('bridge-manager policy helpers', () => {
     };
     initBridgeContext({
       store,
+      agentHome: { readPromptSections: async () => [
+        { id: 'agent-home.identity', kind: 'identity', source: 'home', priority: 11, content: '本机器人身份' },
+        { id: 'agent-home.safety-rules', kind: 'policy', source: 'home', priority: 12, content: '本机器人规则' },
+        { id: 'agent-home.tool-rules', kind: 'skills', source: 'home', priority: 13, content: '本机器人工具' },
+        { id: 'agent-home.work-profile', kind: 'memory', source: 'home', priority: 14, content: '项目私有档案' },
+      ] },
       llm: {
         streamChat: (params) => {
           streamParams.push(params);
@@ -5619,7 +5625,10 @@ describe('bridge-manager policy helpers', () => {
     assert.equal(sent.length, 1);
     assert.equal(streamParams.length, 1);
     assert.match(streamParams[0].systemPrompt || '', /小虾米/);
-    assert.match(streamParams[0].systemPrompt || '', /Do not replace that name with "Codex"/);
+    assert.match(streamParams[0].systemPrompt || '', /Do not substitute a model or executor name/);
+    assert.deepEqual(streamParams[0].botBehavior, {
+      displayName: '小虾米', identity: '本机器人身份', safety: '本机器人规则', tools: '本机器人工具',
+    });
     assert.match(streamParams[0].systemPrompt || '', /Do not default to SMILE/);
     assert.match(streamParams[0].systemPrompt || '', /Choose reaction hints by actual intent/);
     assert.match(streamParams[0].systemPrompt || '', /low-risk/i);
@@ -5952,6 +5961,8 @@ describe('bridge-manager policy helpers', () => {
     assert.equal(calls[0].priorityTurnContext, undefined);
     assert.match(calls[0].systemPrompt || '', /不调用工具/);
     assert.match(calls[0].systemPrompt || '', /问答助手/u);
+    assert.equal(calls[0].botBehavior?.displayName, '问答助手');
+    assert.doesNotMatch(calls[0].systemPrompt || '', /提及 Codex/);
     assert.doesNotMatch(calls[0].systemPrompt || '', /cti-direct-message|cti-bridge-control|fixture-.*-catalog|sticker hints/);
     assert.deepEqual([classifications, maintenance, changedSdkSession], [0, 0, 0]);
     assert.ok(skipped.includes('standalone_advice'));

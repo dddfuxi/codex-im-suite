@@ -633,6 +633,23 @@ describe('loadConfig/saveConfig round-trip', () => {
     }
   });
 
+  it('rejects a primary memory repository that belongs to or could index another bot', async () => {
+    const { CTI_HOME, loadConfig } = await import('../config.js');
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cti-overlap-')), 'config.env');
+    const read = (memory: string) => {
+      fs.writeFileSync(file, 'CTI_MEMORY_REPO_DIR=' + memory + '\n');
+      return loadConfig(file);
+    };
+    try {
+      const children = path.join(CTI_HOME, 'bot-instances');
+      for (const bad of [children, CTI_HOME, path.dirname(CTI_HOME), path.join(children, 'a'.repeat(32), 'memory-repo')]) {
+        assert.throws(() => read(bad), /memory_repo_overlaps_bot_instances/);
+      }
+      const sibling = path.join(CTI_HOME, 'bot-instances-independent');
+      assert.equal(read(sibling).memoryRepoDir, sibling);
+    } finally { fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
+  });
+
   it('keeps memory repository independent from legacy Unity project path', async () => {
     const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-memory-repo-config-'));
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-memory-repo-work-'));

@@ -96,11 +96,15 @@ describe('local bot fleet', () => {
   it('accepts a single-profile child and rejects ambiguous, cross-window and mixed snapshots', () => {
     assert.equal(readFleet(child), child);
     assert.throws(() => readFleet(fleet, child));
-    assert.throws(() => readFleet({ ...child, bots: fleet.bots }));
+    const hosted = { ...child, bots: fleet.bots };
+    assert.equal(readFleet(hosted), hosted);
+    assert.throws(() => readFleet(hosted, fleet));
+    assert.throws(() => buildBotEdit(hosted, primary, '改名', 'codex'));
+    assert.throws(() => readFleet({ ...child, bots: [secondary, { ...secondary, id: 'b'.repeat(32) }] }));
     assert.throws(() => readFleet({ ...child, canManage: true }));
     assert.throws(() => readFleet({ ...fleet, bots: [primary, primary] }));
     assert.throws(() => readFleet({ ...fleet, bots: [{ ...primary, harness: 'constructor' }] }));
-    assert.throws(() => buildBotEdit(child, secondary, '新名字', 'minimax'), /主面板/u);
+    assert.throws(() => buildBotEdit(child, secondary, '新名字', 'minimax'), /主机器人/u);
   });
 
   it('only sends the selected profile and revision; separates a rename from a harness change', () => {
@@ -137,7 +141,7 @@ describe('local bot fleet', () => {
     assert.throws(() => checkBotReceipt(fleet, setup, { ...fleet, bots: [primary, { ...secondary, revision: 'unavailable' }] }));
     assert.throws(() => checkBotReceipt(fleet, { command: 'botFleet.open', payload: { id: secondary.id } }, 'ok'));
     const added = checkBotReceipt(fleet, create, { ...fleet, bots: [...fleet.bots, { ...third, harness: 'claude' }] });
-    assert.match(added.message, /配置接入.*打开面板/u);
+    assert.match(added.message, /配置接入.*切换机器人/u);
   });
 
   it('keeps process, connection and damaged configuration distinct', () => {

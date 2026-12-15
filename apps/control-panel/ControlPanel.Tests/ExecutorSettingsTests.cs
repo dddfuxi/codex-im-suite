@@ -46,7 +46,9 @@ public sealed class ExecutorSettingsTests : IDisposable
         Assert.NotEmpty(cipher);
         Assert.DoesNotContain(key, string.Join("\n", bot.Lines));
         Assert.DoesNotContain(cipher, JsonSerializer.Serialize(Fleet.List()));
-        Assert.DoesNotContain(DshModelAccess.ProtectedKey, Fleet.StartInfo(id).Environment.Keys);
+        var childEnvironment = new Dictionary<string, string?> { [DshModelAccess.ProtectedKey] = cipher };
+        BotFleet.ApplyChildEnvironment(childEnvironment, Fleet.OpenView(id).Home(id));
+        Assert.DoesNotContain(DshModelAccess.ProtectedKey, childEnvironment.Keys);
         string Recover(string scope, string user, string app) => Encoding.UTF8.GetString(ProtectedData.Unprotect(
             Convert.FromBase64String(cipher), Encoding.UTF8.GetBytes($"codex-im-suite/{scope}/v1\n{user}\n{app}"),
             DataProtectionScope.CurrentUser));

@@ -165,7 +165,7 @@ export interface WorkspaceReviewPanelResult {
   review: WorkspaceReviewPanelPage | null;
 }
 
-export const CONTROL_PANEL_STATE_SCHEMA = 'codex-im-suite/control-panel-state/v1' as const;
+export const CONTROL_PANEL_STATE_SCHEMA = 'codex-im-suite/control-panel-state/v2' as const;
 export const CONTROL_COMMAND_SCHEMA = 'codex-im-suite/control-command/v1' as const;
 export const CONTROL_RESULT_SCHEMA = 'codex-im-suite/control-result/v1' as const;
 
@@ -228,7 +228,6 @@ export interface ControlPanelSuiteContract {
   protocol: string;
   branch: string;
   commit: string;
-  gitDirty: number;
   suiteRoot: string;
   skillDir: string;
 }
@@ -245,7 +244,6 @@ export interface ControlPanelStateSections {
   promptSnapshots: unknown;
   scheduledTasks: unknown;
   mcp: unknown;
-  release: unknown;
   liveSync: WebLiveSyncStatus;
   settings: unknown;
   history: unknown;
@@ -274,7 +272,6 @@ export interface ControlPanelStateContract<
   promptSnapshots: TSections['promptSnapshots'];
   scheduledTasks: TSections['scheduledTasks'];
   mcp: TSections['mcp'];
-  release: TSections['release'];
   liveSync: TSections['liveSync'];
   settings: TSections['settings'];
   history: TSections['history'];

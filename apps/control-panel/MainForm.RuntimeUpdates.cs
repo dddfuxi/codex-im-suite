@@ -312,6 +312,11 @@ internal sealed partial class MainForm
             startInfo.Arguments = "/d /k lark-cli auth login";
         }
 
+        if (_fleet.IsChild)
+        {
+            startInfo.UseShellExecute = false;
+            BotFleet.ApplyChildEnvironment(startInfo.Environment, _ctiHome);
+        }
         var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("无法打开官方 lark-cli 登录窗口。");
         AddWebActivity("info", "飞书授权", $"已打开官方 lark-cli 登录窗口（PID={process.Id}）。完成后点击“检查”确认身份。");
@@ -370,6 +375,7 @@ internal sealed partial class MainForm
 
     private async Task RunUpdatePlanAsync(ResolvedUpdatePlan plan)
     {
+        RequireViewAction("update");
         if (ShouldAutoRelaunchAfterUpdate(plan))
         {
             ScheduleControlPanelRelaunchAfterCurrentExit();
@@ -496,6 +502,7 @@ internal sealed partial class MainForm
 
     private ResolvedUpdatePlan ApplyUpdateAvailabilityProbe(ResolvedUpdatePlan plan, string installRoot, string sourceRootHint, string packageName)
     {
+        if (_fleet.IsChild) return plan with { CanUpdate = false, Reason = SharedActionReason };
         if (!plan.CanUpdate)
         {
             return plan;

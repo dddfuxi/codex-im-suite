@@ -1,3 +1,4 @@
+import { confirmAction } from './panel-feedback.js';
 import { projectTaskState, type WorkflowPanelRunContract, type WorkflowRetryIntent } from '@codex-im-suite/contracts/workflow';
 
 export const taskLabels = {
@@ -12,10 +13,11 @@ export function retryConfirmation(run: WorkflowPanelRunContract) {
     ? '上次发送结果未知，补交可能重复发送未确认的内容。确认只补交、不重新执行？' : '';
 }
 
-export function retryFromPanel(run: WorkflowPanelRunContract, send: (command: string, payload: Record<string, unknown>) => Promise<unknown>) {
+export async function retryFromPanel(run: WorkflowPanelRunContract, send: (command: string, payload: Record<string, unknown>) => Promise<unknown>) {
   if (!canRetryWorkflow(run)) throw new Error('任务状态已改变，请刷新后重试。');
   const prompt = retryConfirmation(run);
-  return prompt && !window.confirm(prompt) ? undefined : send('workflow.retryRun', workflowRetryPayload(run));
+  if (prompt && !await confirmAction(prompt)) return;
+  return { submitted: send('workflow.retryRun', workflowRetryPayload(run)) };
 }
 
 /** A timeline match is useful for display but cannot establish the original chat. */

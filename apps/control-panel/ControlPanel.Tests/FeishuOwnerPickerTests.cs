@@ -78,7 +78,7 @@ public sealed class FeishuOwnerPickerTests : IDisposable
     }
 
     [Fact]
-    public async Task NativeDialogRequiresReviewAndDropsTheSuggestionOnAnEdit()
+    public async Task EmbeddedSetupRequiresReviewAndDropsTheSuggestionOnAnEdit()
     {
         var fleet = Fleet;
         var bot = fleet.Read(fleet.Create("虾", "deepseek-harness"));
@@ -90,7 +90,9 @@ public sealed class FeishuOwnerPickerTests : IDisposable
                 using var font = new Font("Microsoft YaHei UI", 9F);
                 using var service = new Service();
                 using var form = MainForm.BuildAccountDialog(fleet, bot, font, service);
-                form.Opacity = 0;
+                using var host = new Form { Width = 920, Height = 720, Opacity = 0, ShowInTaskbar = false };
+                using var editor = new MainForm.LocalEditor(form);
+                host.Controls.Add(editor);
                 var fields = form.Controls.OfType<TextBox>().ToDictionary(b => b.AccessibleName!);
                 var ok = Assert.IsType<Button>(form.AcceptButton);
                 var owner = fields["管理员 Open ID"];
@@ -105,10 +107,13 @@ public sealed class FeishuOwnerPickerTests : IDisposable
                     Assert.False(File.Exists(Policy(bot)));
                 }
                 Exception? failure = null;
-                form.Shown += async (_, _) =>
+                host.Shown += async (_, _) =>
                 {
                     try
                     {
+                        Assert.False(form.TopLevel);
+                        Assert.Same(host, form.TopLevelControl);
+                        Assert.True(fields["App Secret"].UseSystemPasswordChar);
                         fields["App ID"].Text = App;
                         fields["App Secret"].Text = Key;
                         Assert.True(owner.ReadOnly);
@@ -120,9 +125,11 @@ public sealed class FeishuOwnerPickerTests : IDisposable
                         await Identify();
                         ok.PerformClick();
                     }
-                    catch (Exception ex) { failure = ex; form.Close(); }
+                    catch (Exception ex) { failure = ex; }
+                    finally { host.Close(); }
                 };
-                var result = form.ShowDialog();
+                Application.Run(host);
+                var result = editor.Completion.GetAwaiter().GetResult();
                 if (failure != null) throw failure;
                 Assert.Equal(DialogResult.OK, result);
                 Assert.Equal(Owner, fleet.Read(bot.Id).Get("CTI_FEISHU_OWNER_USERS"));

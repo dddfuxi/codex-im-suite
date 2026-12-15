@@ -1,6 +1,6 @@
 namespace ClaudeToImControlPanel;
 
-internal sealed record BridgePanelStatusSnapshot(string Text, string ChangeKey, string? Connection = null);
+internal sealed record BridgePanelStatusSnapshot(string Text, string ChangeKey, string? Connection = null, string? LastMessageEventAt = null);
 
 internal static class BridgePanelStatus
 {
@@ -44,8 +44,14 @@ internal static class BridgePanelStatus
         }
 
         // 心跳时间与 polling/idle 每几秒变化，不应触发整页 Git/历史重建。
+        // Recovery polling can also register a message. This is observation, not proof of WS delivery.
+        string? lastMessageEventAt = auditCurrent && audit!.FeishuWs?.LastEventType == "im.message.receive_v1"
+            && DateTimeOffset.TryParse(audit.StartedAt, out var start)
+            && DateTimeOffset.TryParse(audit.FeishuWs.LastEventAt, out var received)
+            && received >= start && received <= observedAt.AddSeconds(5)
+            ? received.ToString("o") : null;
         var key = string.Join("|", running, status?.Pid, status?.RunId, channels,
-            auditCurrent, audit?.LastStage, audit?.FeishuWs?.State, audit?.LastExitReason);
+            auditCurrent, audit?.LastStage, audit?.FeishuWs?.State, lastMessageEventAt, audit?.LastExitReason);
         var connection = auditCurrent ? audit?.FeishuWs?.State switch
         {
             "connected" => "connected",
@@ -53,6 +59,6 @@ internal static class BridgePanelStatus
             "closed" or "disconnected" or "error" => "disconnected",
             _ => null
         } : null;
-        return new(string.Join(Environment.NewLine, lines), key, connection);
+        return new(string.Join(Environment.NewLine, lines), key, connection, lastMessageEventAt);
     }
 }

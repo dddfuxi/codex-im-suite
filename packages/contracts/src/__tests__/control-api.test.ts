@@ -11,7 +11,7 @@ describe('control panel shared contracts', () => {
   it('exports stable wire protocol identifiers', async () => {
     const contracts = await import('../index.js');
 
-    assert.equal(contracts.CONTROL_PANEL_STATE_SCHEMA, 'codex-im-suite/control-panel-state/v1');
+    assert.equal(contracts.CONTROL_PANEL_STATE_SCHEMA, 'codex-im-suite/control-panel-state/v2');
     assert.equal(contracts.CONTROL_COMMAND_SCHEMA, 'codex-im-suite/control-command/v1');
     assert.equal(contracts.CONTROL_RESULT_SCHEMA, 'codex-im-suite/control-result/v1');
     assert.equal(contracts.WORKFLOW_PANEL_STATE_PROTOCOL, 'workflow-runtime/v1');
@@ -40,7 +40,7 @@ describe('control panel shared contracts', () => {
     ]);
     assert.deepEqual(controlApi.$defs?.ControlPanelStateContract?.required, [
       'schema', 'generatedAt', 'suite', 'services', 'nodes', 'extensions', 'skillGovernance',
-      'promptSnapshots', 'scheduledTasks', 'mcp', 'release', 'liveSync', 'settings', 'history',
+      'promptSnapshots', 'scheduledTasks', 'mcp', 'liveSync', 'settings', 'history',
       'workflow', 'projectRegistry', 'memory', 'memorySkillAssets', 'memoryReminders', 'executors',
       'permissions', 'paths', 'activities',
     ]);

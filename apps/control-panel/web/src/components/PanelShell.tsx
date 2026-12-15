@@ -1,7 +1,7 @@
+import { BotSwitcher, type BotNavigation } from './BotSwitcher.js';
 import type { ReactNode } from 'react';
-import type { BotFleetItem } from '@codex-im-suite/contracts/control-api';
 import { botStatus } from '../bot-fleet-view-model.js';
-import { Inbox, History, CalendarClock, Boxes, ShieldCheck, Settings, Network, FileText, Search, PlugZap, Bot, BotMessageSquare, GitBranch, Terminal, Power, Map, RefreshCw, Moon, Sun, Download, PanelLeft, PanelsTopLeft } from 'lucide-react';
+import { Inbox, History, CalendarClock, Boxes, ShieldCheck, Settings, Network, FileText, Search, PlugZap, Bot, BotMessageSquare, Terminal, Power, Map, RefreshCw, Moon, Sun, Download, PanelLeft, PanelsTopLeft } from 'lucide-react';
 import { dailyPages, dailyParent, capabilityPages, panelNavigation, panelPageMeta, panelPageAvailable, type PageId, type PanelMode } from '../panel-navigation.js';
 import type { PanelState } from '../main.js';
 import { connectionStatus } from '../workbench-model.js';
@@ -9,10 +9,10 @@ declare const __PANEL_VERSION__: string;
 
 const icons = { overview: Inbox, botFleet: BotMessageSquare, sessions: History, scheduledTasks: CalendarClock, skills: Boxes, permissions: ShieldCheck,
   settings: Settings, architecture: Network, prompts: FileText, memory: Search, mcp: PlugZap, modelsPlugins: Bot,
-  release: GitBranch, logs: Terminal, services: Power, blueprint: Map };
+  logs: Terminal, services: Power, blueprint: Map };
 type Props = {
   state: PanelState; page: PageId; mode: PanelMode; dark: boolean; refreshing: boolean; updating: boolean;
-  desktop: boolean; currentBot?: BotFleetItem;
+  desktop: boolean; bots: BotNavigation;
   navigate(page: PageId): void; changeMode(mode: PanelMode): void; toggleTheme(): void; refresh(): void;
   update?: () => void; restart(): void; children: ReactNode;
 };
@@ -25,7 +25,8 @@ export function SectionTabs<T extends string>({ items, active, select }: {
 }
 
 export function PanelShell({ state, page, mode, dark, refreshing, updating, navigate, changeMode, toggleTheme,
-  desktop, currentBot, refresh, update, restart, children }: Props) {
+  desktop, bots, refresh, update, restart, children }: Props) {
+  const { currentBot } = bots.fleet;
   const daily = mode === 'daily';
   const nav = daily ? [{ id: 'daily', label: '', pages: dailyPages }] : panelNavigation;
   const active = daily ? dailyParent(page) : page;
@@ -61,8 +62,7 @@ export function PanelShell({ state, page, mode, dark, refreshing, updating, navi
     <main className="workspace">
       <header className="topbar">
         <h1>{title(active ?? page)}</h1>
-        {desktop && <button className="suite-current-bot" title={currentBot ? '当前机器人：' + currentBot.name : '查看机器人管理'}
-          onClick={() => navigate('botFleet')}><BotMessageSquare size={15}/><span>{currentBot?.name || '核对机器人'}</span></button>}
+        {desktop && <BotSwitcher {...bots} manage={() => navigate('botFleet')}/>}
         <button className="suite-connection" onClick={() => navigate('services')} title="查看连接与服务状态">
           <i data-status={bridge === '在线' && ws === '已连接' ? 'ok' : 'unknown'}/>{bridge} <span>飞书{ws}</span>
         </button>

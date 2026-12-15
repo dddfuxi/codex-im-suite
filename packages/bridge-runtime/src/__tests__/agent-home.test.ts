@@ -13,6 +13,29 @@ async function loadAgentHomeModule() {
 }
 
 describe('Agent Home', () => {
+  it('isolates two bot roots and retains each document’s newest rule within a small shared budget', async () => {
+    const { ensureAgentHome, readAgentHomePromptSections } = await import('../agent-home.js');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-two-bots-'));
+    try {
+      for (const label of ['甲', '乙']) {
+        const home = path.join(root, label);
+        ensureAgentHome(home);
+        for (const name of ['机器人身份', '行为与安全规则', '工具与环境']) {
+          fs.writeFileSync(path.join(home, name + '.md'), '#' + name + '🍋'.repeat(1000) + label + '的最新准则');
+        }
+      }
+      for (const label of ['甲', '乙', '甲']) {
+        const sections = readAgentHomePromptSections(path.join(root, label), { maxTotalChars: 223 });
+        assert.equal(sections.length, 3);
+        assert.ok(sections.reduce((sum, section) => sum + section.content.length, 0) <= 223);
+        for (const section of sections) {
+          assert.ok(section.truncated && section.content.startsWith('#') && section.content.endsWith(label + '的最新准则'));
+          assert.equal(Buffer.from(section.content).toString(), section.content);
+        }
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('reads identity, safety, and tool documents as bounded prompt sections on every call', async () => {
     const module = await loadAgentHomeModule();
     assert.ok(module, 'agent home module should exist');

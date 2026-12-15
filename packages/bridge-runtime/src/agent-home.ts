@@ -306,16 +306,22 @@ export function readAgentHomePromptSections(
   const { root, documents } = prepareAgentHome(memoryRoot, 'prompt');
   const maxDocumentChars = Math.max(64, Math.floor(options.maxDocumentChars ?? 4_000));
   const maxWorkProfileChars = Math.max(64, Math.floor(options.maxWorkProfileChars ?? 3_000));
-  let remaining = Math.max(maxDocumentChars, Math.floor(options.maxTotalChars ?? 10_000));
+  let remaining = Math.max(64, Math.floor(options.maxTotalChars ?? 10_000));
   const sections: AgentHomePromptSection[] = [];
 
-  for (const document of AGENT_HOME_PROMPT_DOCUMENTS) {
-    if (remaining <= 0) break;
+  const available = AGENT_HOME_PROMPT_DOCUMENTS.filter(document => documents.has(document.name));
+  for (const [index, document] of available.entries()) {
     const original = documents.get(document.name)?.replace(/\r\n/gu, '\n').trim();
     if (!original) continue;
-    const limit = Math.min(maxDocumentChars, remaining);
+    // Share the remaining budget across all valid documents. A long identity
+    // must not erase behavior or tool rules. Keep the newest appended rules.
+    const limit = Math.min(maxDocumentChars, Math.floor(remaining / (available.length - index)));
     const truncated = original.length > limit;
-    const content = truncated ? original.slice(0, Math.max(1, limit - 1)).trimEnd() + '…' : original;
+    const head = Math.floor((limit - 1) / 2);
+    const content = truncated
+      ? original.slice(0, head).replace(/[\uD800-\uDBFF]$/u, '').trimEnd() + '…'
+        + original.slice(-(limit - head - 1)).replace(/^[\uDC00-\uDFFF]/u, '').trimStart()
+      : original;
     remaining -= content.length;
     sections.push({
       id: document.id,

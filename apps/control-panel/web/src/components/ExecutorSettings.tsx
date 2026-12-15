@@ -49,7 +49,7 @@ export function ExecutorPicker({ settings, locked, local, selected, pick, change
     </div>
     {invalid ? <p role="alert">执行器列表无法核实，请重新读取本机配置。</p>
       : !local ? <p>请在本机桌面面板选择执行器并配置 DeepSeek Harness。</p>
-      : locked ? <p>默认执行器已绑定。请在主面板「机器人管理 → 编辑」中更换。</p>
+      : locked ? <p>默认执行器已绑定。请在主机器人的面板「机器人管理 → 编辑」中更换。</p>
       : legacy ? <p>当前沿用原路由。改动列表后，仅允许已勾选的执行器；保存并重启后生效。</p>
       : !primary && <p role="alert">请选择一个已启用的执行器作为默认。</p>}
     <p>启用多个执行器后，Owner 在飞书私聊开头加对应指令，可只为本轮指定执行器。例如 <code>@dsh 解释这段代码</code>。</p>
@@ -88,7 +88,7 @@ export function ExternalModelSettings({ selected, settings, local, busy, updateM
   return <div className="executor-model">
     {selected === 'mavis-agent' ? <>
       <p>模型跟随 MiniMax Code 客户端。{miniMaxSetup}</p>
-      <p>在主面板「机器人管理 → 配置接入」中选择命令行程序。
+      <p>在主机器人的面板「机器人管理 → 配置接入」中选择命令行程序。
         {openFleet && <button type="button" className="row-action" onClick={openFleet}>机器人管理</button>}
       </p>
     </> : <p>模型跟随本机 Claude CLI。请在客户端完成登录并选择模型；Codex 的 API 设置不会应用到 Claude。</p>}

@@ -1,0 +1,16 @@
+.bot-switcher { position:relative; display:flex; min-width:0 }
+.suite-shell .topbar:has(.bot-choices) { z-index:15; position:relative; overflow:visible }
+.bot-choices { position:absolute; inset:calc(100% + 8px) auto auto 0; width:min(310px, calc(100vw - 58px)); padding:6px; background:var(--panel-strong); border:1px solid var(--border); border-radius:12px; box-shadow:0 12px 44px #0a273522; font-size:13px; z-index:20 }
+.bot-choices-title { display:flex; justify-content:space-between; padding:7px 11px; color:var(--text-muted); font-size:12px }
+.bot-choices-list { max-height:min(52vh,410px); overflow:auto; padding-bottom:5px; border-bottom:1px solid var(--border) }
+.bot-choices-list button,.bot-choices>button { background:none; text-align:left; border:0; width:100%; padding:10px 12px; color:var(--text); border-radius:7px; display:flex; align-items:center; gap:11px }
+.bot-choices-list button[aria-current=true] { background:var(--accent-soft); color:var(--accent-strong) }
+.bot-choices button:hover { background:var(--panel-muted) }
+.bot-choices-list button>span { display:grid; gap:4px; flex:1; min-width:0; overflow-wrap:anywhere }
+.bot-choices-list button>span>span { color:var(--text-soft); font-size:12px }
+.bot-choices-list i { width:8px; height:8px; border-radius:50%; background:var(--border-strong) }
+.bot-choices-list i[data-online=true] { background:#19a176 }
+.bot-choices-list small { color:var(--text-muted); font-weight:400; padding-inline-start:8px }
+.bot-choices>button { margin-top:4px; color:var(--accent-strong) }
+.bot-choices p { padding:0 10px; color:var(--warning-text); font-size:13px }
+@media(max-width:780px) { .bot-choices { position:fixed; top:68px; left:50%; transform:translateX(-50%) } }

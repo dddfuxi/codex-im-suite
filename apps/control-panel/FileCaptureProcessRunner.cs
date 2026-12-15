@@ -21,7 +21,8 @@ internal static class FileCaptureProcessRunner
         string workingDirectory,
         IReadOnlyDictionary<string, string?>? environment = null,
         int timeoutMs = 30000,
-        bool preserveManagedChildrenOnTimeout = false)
+        bool preserveManagedChildrenOnTimeout = false,
+        bool inheritEnvironment = true)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutMs);
         if (fileName.Contains('"')) throw new ArgumentException("An executable path cannot contain quotes.", nameof(fileName));
@@ -48,7 +49,7 @@ internal static class FileCaptureProcessRunner
                 },
                 AttributeList = attributes.Pointer,
             };
-            var environmentBlock = BuildEnvironmentBlock(environment);
+            var environmentBlock = BuildEnvironmentBlock(environment, inheritEnvironment);
             ProcessInformation created;
             try
             {
@@ -148,15 +149,15 @@ internal static class FileCaptureProcessRunner
         throw new Win32Exception(error);
     }
 
-    private static IntPtr BuildEnvironmentBlock(IReadOnlyDictionary<string, string?>? overrides)
+    private static IntPtr BuildEnvironmentBlock(IReadOnlyDictionary<string, string?>? overrides, bool inheritEnvironment)
     {
-        if (overrides is null) return IntPtr.Zero;
+        if (overrides is null && inheritEnvironment) return IntPtr.Zero;
         var values = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
-        {
-            values[(string)entry.Key] = entry.Value?.ToString() ?? "";
-        }
-        foreach (var entry in overrides) values[entry.Key] = entry.Value ?? "";
+        if (inheritEnvironment)
+            foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+                values[(string)entry.Key] = entry.Value?.ToString() ?? "";
+        if (overrides != null)
+            foreach (var entry in overrides) values[entry.Key] = entry.Value ?? "";
         return Marshal.StringToHGlobalUni(string.Join('\0', values.Select(entry => $"{entry.Key}={entry.Value}")) + "\0\0");
     }
 

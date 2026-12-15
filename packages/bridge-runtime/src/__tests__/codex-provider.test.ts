@@ -143,6 +143,17 @@ describe('CodexProvider', () => {
     }
   });
 
+  it('keeps this bot’s identity and guidance when channel information exhausts the system budget', async () => {
+    const { buildTurnPrompt } = await import('../codex-provider.js');
+    const botBehavior = { displayName: '清单助手', identity: '逐项列举', safety: '复核附件', tools: '只读脚本优先' };
+    for (const prefix of ['', 'x'.repeat(6000)]) {
+      const systemPrompt = [prefix, '- Your user-facing name in this channel is "清单助手".',
+        botBehavior.identity, botBehavior.safety, botBehavior.tools].join('\n\n');
+      const prompt = buildTurnPrompt({ sessionId: 'current', prompt: '查一下', botBehavior, systemPrompt });
+      for (const text of Object.values(botBehavior)) assert.equal(prompt.split(text).length, 2);
+    }
+  });
+
   it('keeps priority turn context when the regular system prompt exceeds its budget', async () => {
     const { buildTurnPrompt } = await import('../codex-provider.js');
     const priorityEvidence = [

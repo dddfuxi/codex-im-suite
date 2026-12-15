@@ -8,6 +8,7 @@ import './agent-home.css';
 type DocumentRow = ReturnType<typeof buildAgentHomeEntries>[number];
 type Props = Pick<PageProps, 'run' | 'pending'> & {
   root: string;
+  behaviorOnly?: boolean;
   entries?: AgentHomeEntry[];
   maintenance?: SelfMaintenanceMetricsInput;
   desktop: boolean;
@@ -40,7 +41,7 @@ function DocumentPreview({ item, run, close }: Pick<Props, 'run'> & { item: Docu
 const timestamp = (at?: string | null) => at && Number.isFinite(Date.parse(at))
   ? new Date(at).toLocaleString('zh-CN', { hour12: false }) : '暂无记录';
 
-export function AgentHomePanel({ root, entries, maintenance, desktop, run, pending }: Props) {
+export function AgentHomePanel({ behaviorOnly, root, entries, maintenance, desktop, run, pending }: Props) {
   const documents = buildAgentHomeEntries(root, entries);
   const [selected, setSelected] = useState('');
   const [error, setError] = useState(false);
@@ -61,8 +62,8 @@ export function AgentHomePanel({ root, entries, maintenance, desktop, run, pendi
     const { id } = item;
     return <div className="agent-doc-row" key={id}>
       <div className="agent-doc-file">
-        <strong>{item.name}</strong>
-        <code>{item.path}</code>
+        <strong title={item.path}>{item.name.replace(/\.md$/u, '')}</strong>
+        <small>{({ identity: '名字、职责与沟通方式', safety: '做事原则与边界', tools: '可用工具和环境约定', index: '浏览记忆来源', guide: '了解记忆如何维护' })[item.id]}</small>
         {item.hint && <span>{item.hint}</span>}
       </div>
       <div className="agent-doc-actions">
@@ -79,19 +80,20 @@ export function AgentHomePanel({ root, entries, maintenance, desktop, run, pendi
   }
 
   return <div className="agent-docs">
-    <div className="agent-doc-heading"><h3>机器人行为</h3><span>普通任务按需使用身份、规则和工具说明，文档不能授予权限。</span></div>
+    <div className="agent-doc-heading">{!behaviorOnly && <h3>行为准则</h3>}<span>仅用于当前机器人。修改文件可以调整行为，不能授予额外权限。</span></div>
     {documents.slice(0, 3).map(row)}
-    <div className="agent-doc-heading"><h3>阅读入口</h3><span>供你了解目录和查找来源，不会把整份索引发给模型。</span></div>
-    {documents.slice(3).map(row)}
+    {!behaviorOnly && <><div className="agent-doc-heading"><h3>阅读入口</h3><span>供你了解目录和查找来源，不会把整份索引发给模型。</span></div>
+    {documents.slice(3).map(row)}</>}
+    <details className="agent-location"><summary>文件位置</summary><code>{root}</code></details>
     {!desktop && <p className="panel-intro">请在本机桌面面板预览或打开记忆文档。</p>}
     {error && <p role="alert">外部打开失败，请刷新并检查文件状态和默认编辑器。</p>}
     {desktop && preview && <DocumentPreview key={preview.id} item={preview} run={run} close={() => setSelected('')} />}
-    <details className="agent-maintenance">
+    {!behaviorOnly && <details className="agent-maintenance">
       <summary>自维护记录<span>最近自维护：{timestamp(maintenance?.lastUpdatedAt)}</span>
         <span>最近统计：{timestamp(maintenance?.metricsUpdatedAt)}</span></summary>
       <p>自维护按实际写入记录；分类器跳过或失败也会更新统计。没有可靠数据的项目显示“未知”。</p>
       <dl>{buildSelfMaintenanceMetrics(maintenance).map(metric =>
         <div key={metric.label}><dt>{metric.label}</dt><dd>{metric.value}</dd></div>)}</dl>
-    </details>
+    </details>}
   </div>;
 }

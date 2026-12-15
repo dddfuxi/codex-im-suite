@@ -1,0 +1,8 @@
+.panel-feedback { width:min(460px,92vw); max-height:85vh; border:1px solid var(--border); color:var(--text); background:var(--panel-strong); border-radius:14px; padding:24px; box-shadow:var(--overlay-shadow) }
+.panel-feedback::backdrop { background:rgba(13,28,37,.36) }
+.panel-feedback h2 { margin:0; font-size:17px }
+.panel-feedback p { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65; font-size:14px; color:var(--text-soft); max-height:51vh; overflow:auto; user-select:text }
+.panel-feedback input { width:100%; background:var(--panel-muted); border:1px solid var(--border-strong); color:var(--text); padding:10px; border-radius:7px }
+.panel-feedback footer { display:flex; gap:8px; justify-content:flex-end; margin-top:22px }
+.panel-feedback button { border:1px solid var(--border-strong); padding:8px 18px; border-radius:7px }
+.panel-feedback button[type=submit] { color:#fff; background:#0a705d; border-color:#0a705d }

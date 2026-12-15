@@ -1,3 +1,8 @@
+import type { BotFleetItem } from '@codex-im-suite/contracts/control-api';
+import { PanelFeedback } from './components/PanelFeedback.js';
+import { confirmAction, confirmLeave, showMessage, trackDraft } from './panel-feedback.js';
+import { ServiceWorkspacePage } from './pages/ServiceWorkspacePage.js';
+import { executorDirectory, serviceTarget } from './service-workspace-model.js';
 import React, { memo, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { WorkspaceReviewPanel } from './components/WorkspaceReviewPanel.js';
@@ -159,6 +164,7 @@ type CommandNotice = {
 
 type ServiceItem = {
   connection?: string;
+  lastMessageEventAt?: string | null;
   id: string;
   title: string;
   status: StatusKind;
@@ -897,13 +903,6 @@ export type PanelState = ControlPanelStateContract<{
     runtimeStatus: string;
     details: string;
   };
-  release: {
-    publishSummaryExists: boolean;
-    releaseNotesExists: boolean;
-    prepareMainReleaseExists: boolean;
-    tagScriptExists: boolean;
-    pendingChanges: string[];
-  };
   liveSync: LiveSyncState;
   settings: SettingsState;
   history: {
@@ -939,7 +938,6 @@ const fallbackState: PanelState = {
     protocol: 'loading',
     branch: 'loading',
     commit: 'loading',
-    gitDirty: 0,
     suiteRoot: '',
     skillDir: '',
   },
@@ -959,7 +957,6 @@ const fallbackState: PanelState = {
   },
   scheduledTasks: { available: false, error: '计划任务状态尚未加载', status: {}, items: [] },
   mcp: { total: 0, running: 0, items: [], runtimeStatus: '', details: '' },
-  release: { publishSummaryExists: false, releaseNotesExists: false, prepareMainReleaseExists: false, tagScriptExists: false, pendingChanges: [] },
   liveSync: { status: 'unavailable', lastSyncedAt: '', suiteCommit: '', liveCommit: '', summary: 'Live 同步状态不可用', canSync: false, detail: '' },
   settings: {
     defaultWorkDir: '',
@@ -1075,8 +1072,6 @@ const themeStorageKey = 'codex-im-suite-control-panel-theme';
 const commandLabels: Record<string, string> = {
   'live.sync': 'Live 同步',
   'live.openUpdateCenter': '打开更新中心',
-  'release.publishBackup': '一键发布',
-  'release.prepareMainRelease': '主干发布预检',
   'history.recallBotMessage': '撤回消息',
   'scheduledTasks.pause': '暂停计划任务',
   'scheduledTasks.resume': '恢复计划任务',
@@ -1089,16 +1084,6 @@ const trackedCommands = new Set(Object.keys(commandLabels));
 
 function isScheduledTaskRunControl(command: string): boolean {
   return command === 'scheduledTasks.runNow' || command === 'scheduledTasks.cancelRun';
-}
-
-function confirmReleaseCommand(command: string): boolean {
-  if (command === 'release.publishBackup') {
-    return window.confirm('将执行一键发布：开发版 -> live skill 同步、构建、打包、git add/commit、git push。\n\n如果目标发布目录、live skill 或 portable/installer 里的 exe 正在运行，脚本会自动关闭这些目标目录内的进程后继续；若当前窗口来自被更新目录，窗口可能关闭。');
-  }
-  if (command === 'release.prepareMainRelease') {
-    return window.confirm('将执行主干发布预检：扩展协议校验、架构文档检查、构建、打包和发布摘要生成。\n\n不会同步 live skill，不会自动 git commit、push 或打标签。如果目标发布目录、portable 或 installer 里的 exe 正在运行，脚本会自动关闭这些目标目录内的进程后继续。');
-  }
-  return true;
 }
 
 function getInitialTheme(): ThemeMode {
@@ -1314,17 +1299,11 @@ function blueprintActionKey(action: BlueprintAction) {
 
 function buildSystemBlueprint(state: PanelState, runtimeUnits: RuntimeUnit[]): SystemBlueprintNode[] {
   const bridgeService = findService(state, 'bridge');
-  const codexService = findService(state, 'codex');
-  const localService = findService(state, 'localLlm');
-  const localModelActive = isLocalModelSourceActive(state.settings);
+  const directory = executorDirectory(state);
   const bridgeStatus = toUserStatus(bridgeService?.status, false);
-  const codexStatus = toUserStatus(codexService?.status, false);
-  const localStatus = localModelActive ? toUserStatus(localService?.status) : 'disabled';
-  const aiStatus = codexStatus === 'normal'
-    ? 'normal'
-    : localStatus === 'normal'
-      ? 'attention'
-      : combineUserStatuses([codexStatus, localStatus]);
+  const reported = directory.reports.filter(row => row.enabled);
+  const aiStatus: UserFacingStatus = directory.invalid || !reported.length ||
+    (directory.primary && !reported.some(row => row.id === directory.primary)) ? 'attention' : 'normal';
   const mcpUnits = runtimeUnits.filter((unit) => unit.kind === 'mcp');
   const okMcpUnits = mcpUnits.filter((unit) => unit.status === 'ok');
   const mcpStatus: UserFacingStatus = mcpUnits.length > 0
@@ -1345,8 +1324,7 @@ function buildSystemBlueprint(state: PanelState, runtimeUnits: RuntimeUnit[]): S
       ? 'normal'
       : 'disabled';
   const assistStatus = combineUserStatuses([mcpStatus, memoryStatus, reminderStatus]);
-  const replyStatus = bridgeStatus === 'normal' && aiStatus !== 'disabled' ? 'normal' : 'attention';
-  const activeExecutors = runtimeUnits.filter((unit) => unit.kind === 'tool' && unit.status === 'ok').length;
+  const replyStatus = bridgeStatus === 'normal' && aiStatus === 'normal' ? 'normal' : 'attention';
   const mcpAttentionUnits = mcpUnits
     .filter((unit) => unit.status !== 'ok')
     .slice(0, 3);
@@ -1360,7 +1338,7 @@ function buildSystemBlueprint(state: PanelState, runtimeUnits: RuntimeUnit[]): S
     {
       id: 'entry',
       title: '用户入口',
-      detail: bridgeStatus === 'normal' ? '飞书消息可以进入桥接服务。' : '先检查飞书桥接是否在线。',
+      detail: bridgeStatus === 'normal' ? '桥接进程在线，实际收件请查看会话。' : '先检查飞书桥接是否在线。',
       status: bridgeStatus,
       helpText: '入口异常通常意味着飞书长连接或 Bridge 服务需要检查。',
       targetPage: 'services',
@@ -1392,24 +1370,13 @@ function buildSystemBlueprint(state: PanelState, runtimeUnits: RuntimeUnit[]): S
     {
       id: 'brain',
       title: 'AI 执行',
-      detail: codexStatus === 'normal'
-        ? `Codex agent 可用，${activeExecutors || 1} 个执行入口处于可用状态。`
-        : localStatus === 'normal'
-          ? 'Codex 需要检查；本地模型 API 可作为 Codex CLI 的模型来源或自动切换来源。'
-          : localModelActive
-            ? 'Codex 和本地模型 API 都需要检查。'
-            : 'Codex 需要检查；当前未启用本地模型来源。',
+      detail: '默认：' + directory.primaryLabel + (reported.length ? ' · 运行报告启用 ' + reported.length + ' 个执行器' : ' · 暂无启用报告'),
       status: aiStatus,
-      helpText: 'AI 执行负责把用户请求交给同一个 Codex agent；本地模型 API 和外部 API 只是可切换的模型来源。',
-      targetPage: 'settings',
-      targetUnitId: 'ai',
-      primaryAction: runtimeAction('ai-check-codex', '检查 Codex', 'service.codex', 'check', '确认 Codex CLI 和路由状态。'),
-      secondaryActions: [
-        runtimeAction('ai-update-codex', '更新 Codex', 'service.codex', 'update', '仅在 Codex CLI 支持 npm 更新时可用。'),
-        runtimeAction('ai-check-local', '检查本地模型', 'service.localLlm', 'check', '检查本地模型 API 是否可用。'),
-        runtimeAction('ai-start-local', '启动本地模型', 'service.localLlm', 'start', '启动本地模型 API。'),
-        navigateAction('ai-open-settings', '设置 AI', 'settings', 'ai', '调整 Codex 模型来源和自动切换链。'),
-      ],
+      helpText: '执行器负责运行任务，模型来源在各执行器下配置。实际使用情况请查看会话中的运行历程。',
+      targetPage: 'services',
+      targetUnitId: 'executors',
+      primaryAction: navigateAction('ai-reports', '查看执行器', 'services', 'executors'),
+      secondaryActions: [navigateAction('ai-settings', '配置执行器与模型', 'settings')],
     },
     {
       id: 'assist',
@@ -1478,75 +1445,16 @@ function buildSystemBlueprint(state: PanelState, runtimeUnits: RuntimeUnit[]): S
     {
       id: 'reply',
       title: '回复用户',
-      detail: replyStatus === 'normal' ? '最终只发送用户可见结果。' : '回复链路依赖前面的桥接和执行状态。',
+      detail: replyStatus === 'normal' ? '请在运行历程核对每条回复的投递结果。' : '回复链路依赖前面的桥接和执行状态。',
       status: replyStatus,
       helpText: '回复收口由 Bridge 统一处理。回复异常时先看 Bridge 状态和日志。',
       targetPage: 'services',
       targetUnitId: 'service.bridge',
-      primaryAction: runtimeAction('reply-check-bridge', '检查回复链路', 'service.bridge', 'status', '确认 Bridge 是否正常。'),
+      primaryAction: runtimeAction('reply-check-bridge', '查看桥接状态', 'service.bridge', 'status', '确认 Bridge 是否正常。'),
       secondaryActions: [
         runtimeAction('reply-logs', '查看日志', 'service.bridge', 'logs', '查看最近出站和回复日志。'),
         navigateAction('reply-open-service', '打开服务页', 'services', 'service.bridge', '查看完整 Bridge 操作。'),
       ],
-    },
-  ];
-
-  return [
-    {
-      id: 'entry',
-      title: '用户入口',
-      detail: bridgeStatus === 'normal' ? '飞书消息可以进入桥接服务。' : '先检查飞书桥接是否在线。',
-      status: bridgeStatus,
-    },
-    {
-      id: 'bridge',
-      title: 'Bridge 收发',
-      detail: bridgeService?.detail?.split('\n').find(Boolean) || '负责接收消息、判断权限并收口回复。',
-      status: bridgeStatus,
-    },
-    {
-      id: 'brain',
-      title: 'AI 执行',
-      detail: codexStatus === 'normal'
-        ? `Codex agent 可用，${activeExecutors || 1} 个执行入口处于可用状态。`
-        : localStatus === 'normal'
-          ? 'Codex 需要检查；本地 API 可作为 Codex CLI 的模型来源或自动切换来源。'
-          : 'Codex 和本地 API 都需要检查。',
-      status: aiStatus,
-    },
-    {
-      id: 'assist',
-      title: '辅助能力',
-      detail: 'MCP 工具、记忆和提醒会按需参与，不直接抢答普通请求。',
-      status: assistStatus,
-      children: [
-        {
-          id: 'mcp',
-          title: 'MCP 工具',
-          detail: state.mcp.total > 0 ? `${state.mcp.running}/${state.mcp.total} 个清单运行中` : '暂未配置 MCP 清单',
-          status: mcpStatus,
-        },
-        {
-          id: 'memory',
-          title: '记忆仓库',
-          detail: state.memory.exists ? `${state.memory.itemCount ?? 0} 条记忆可检索` : '等待生成记忆索引',
-          status: memoryStatus,
-        },
-        {
-          id: 'reminder',
-          title: '提醒',
-          detail: state.memoryReminders.enabled || state.memoryReminders.directReminderPushEnabled
-            ? `${state.memoryReminders.counts?.pending ?? 0} 条待发送`
-            : '主动提醒未开启',
-          status: reminderStatus,
-        },
-      ],
-    },
-    {
-      id: 'reply',
-      title: '回复用户',
-      detail: replyStatus === 'normal' ? '最终只发送用户可见结果。' : '回复链路依赖前面的桥接和执行状态。',
-      status: replyStatus,
     },
   ];
 }
@@ -2010,20 +1918,29 @@ function App() {
   const { state, activities, pending, sendCommand, updateScheduledTasks, clearActivities, debug, pageInstanceId } = useHostBridge(fallbackState);
   const [page, setCurrentPage] = useState<PageId>(() => getInitialPage());
   const desktop = isControlPanelWebViewHost();
-  const fleet = useBotFleet(sendCommand, desktop && (state.generatedAt !== '-' || page === 'botFleet'), page === 'botFleet');
+  const fleet = useBotFleet(sendCommand, desktop, page === 'botFleet');
   const modelView = modelSettingsView(desktop, state.generatedAt !== '-', fleet.currentBot, fleet.stale, state.settings.defaultExecutorId);
   const harnessLocked = modelView.kind !== 'standard' || harnessReadOnly(desktop, fleet.snapshot, fleet.stale);
   const [mode, setMode] = useState<PanelMode>(() => initialPanelMode(window.localStorage.getItem(modeKey), page));
   const [permissionsTab, setPermissionsTab] = useState<'users' | 'groups'>('users');
-  const setPage = (next: PageId) => {
-    if (!panelPageAvailable(next, desktop)) return;
+  const setPage = async (next: PageId) => {
+    if (!panelPageAvailable(next, desktop) || next === page || !await confirmLeave()) return;
     if (!dailyParent(next)) setMode('professional');
     setCurrentPage(next);
   };
-  const changeMode = (next: PanelMode) => {
-    if (next === 'daily' && !dailyParent(page)) setCurrentPage('overview');
+  const changeMode = async (next: PanelMode) => {
+    if (next === 'daily' && !dailyParent(page)) {
+      if (!await confirmLeave()) return;
+      setCurrentPage('overview');
+    }
     setMode(next);
     window.localStorage.setItem(modeKey, next);
+  };
+  const chooseBot = async (bot: BotFleetItem) => {
+    if (bot.id === fleet.currentBot?.id) { await setPage('settings'); return; }
+    if (!await confirmLeave()) return;
+    const accepted = await fleet.change({ command: 'botFleet.open', payload: { id: bot.id } });
+    if (!accepted) showMessage('未能确认切换到「' + bot.name + '」。请检查是否还有进行中的操作，在机器人管理中刷新重试。');
   };
   const [serviceTab, setServiceTab] = useState<ServiceTabId>(() => getInitialServiceTab());
   const [theme, setTheme] = useState<ThemeMode>(() => getInitialTheme());
@@ -2044,10 +1961,6 @@ function App() {
   const sessionsRef = useRef<SessionItem[]>([]);
   const inFlightSessionKeyRef = useRef('');
 
-  const runtimeServiceUnits = useMemo(
-    () => runtimeUnits.filter((unit) => unit.kind === 'service' || unit.kind === 'tool'),
-    [runtimeUnits],
-  );
   const runtimeExtensionUnits = useMemo(
     () => runtimeUnits.filter((unit) => !['service', 'tool'].includes(unit.kind)),
     [runtimeUnits],
@@ -2060,7 +1973,6 @@ function App() {
     () => runtimeExtensionUnits.filter((unit) => unit.kind === 'model' || unit.kind === 'plugin'),
     [runtimeExtensionUnits],
   );
-  const selectedServiceUnit = runtimeServiceUnits.find((unit) => unit.unitId === selectedServiceUnitId) ?? runtimeServiceUnits[0];
   const selectedExtensionUnit = runtimeExtensionUnits.find((unit) => unit.unitId === selectedExtensionUnitId) ?? runtimeExtensionUnits[0];
   const architectureBlueprint = useMemo(() => page === 'architecture' ? buildSystemBlueprint(state, runtimeUnits) : [], [page, state, runtimeUnits]);
 
@@ -2143,7 +2055,7 @@ function App() {
   async function deleteSelectedSession() {
     if (!sessionDetail) return;
     const title = getSessionDisplayTitle(sessionDetail);
-    const confirmed = window.confirm(`删除会话“${title}”？\n\n这只会从本机面板隐藏当前会话；如果远端后续有新消息，重新同步后会再次出现。`);
+    const confirmed = await confirmAction(`删除会话“${title}”？\n\n这只会从本机面板隐藏当前会话；如果远端后续有新消息，重新同步后会再次出现。`);
     if (!confirmed) return;
 
     await sendCommand('history.deleteSession', { chatId: sessionDetail.chatId, sessionId: sessionDetail.sessionId });
@@ -2160,7 +2072,7 @@ function App() {
     const person = { ...user, channelType: 'feishu' };
     const label = permissionConfirmation(person);
     if (needsRoleConfirm(user.role, role)) {
-      const confirmed = window.confirm(`把“${label}”设置为 ${roleLabel(role)}？\n\n这会修改权限库和兼容配置，并重启桥接后生效。`);
+      const confirmed = await confirmAction(`把“${label}”设置为 ${roleLabel(role)}？\n\n这会修改权限库和兼容配置，并重启桥接后生效。`);
       if (!confirmed) return;
     }
     await sendCommand('permissions.upsert', {
@@ -2211,12 +2123,6 @@ function App() {
   }, [state.history.sessions]);
 
   useEffect(() => {
-    if (!selectedServiceUnitId && runtimeServiceUnits.length > 0) {
-      setSelectedServiceUnitId(runtimeServiceUnits[0].unitId);
-    }
-  }, [runtimeServiceUnits, selectedServiceUnitId]);
-
-  useEffect(() => {
     if (!selectedExtensionUnitId && runtimeExtensionUnits.length > 0) {
       setSelectedExtensionUnitId(runtimeExtensionUnits[0].unitId);
     }
@@ -2229,13 +2135,16 @@ function App() {
   }, [theme]);
 
   useEffect(() => {
-    const onHashChange = () => {
-      setPage(getInitialPage());
-      setServiceTab(getInitialServiceTab());
+    const onHashChange = async () => {
+      const next = getInitialPage();
+      const tab = getInitialServiceTab();
+      window.history.replaceState(null, '', '#'+page);
+      await setPage(next);
+      if (next === 'services') setServiceTab(tab);
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
+  }, [page]);
 
   useEffect(() => {
     if (window.location.hash !== `#${page}`) {
@@ -2286,27 +2195,22 @@ function App() {
     }
   };
 
-  const syncLive = async () => {
-    if (state.liveSync.canOpenUpdateCenter) {
-      await run('live.openUpdateCenter');
-      return;
-    }
-    const confirmed = window.confirm('将执行开发版 suite -> live skill 同步；不会提交、推送或打包。\n\n如果 live skill、portable 或相关发布目录里的 exe 正在运行，脚本会自动关闭这些目标目录内的进程后继续；若当前窗口来自被更新目录，窗口可能关闭。');
-    if (!confirmed) return;
-    await run('live.sync');
-    await sendCommand('state.refresh');
-    await loadRuntimeUnits();
+  const openUpdates = async () => {
+    if (state.liveSync.canOpenUpdateCenter && await confirmLeave()) await run('live.openUpdateCenter');
   };
 
   const invokeRuntimeAction = async (unit: RuntimeUnit, action: RuntimeAction) => {
-    await sendCommand('runtime.invokeAction', { unitId: unit.unitId, action: action.id });
+    const result = await sendCommand('runtime.invokeAction', { unitId: unit.unitId, action: action.id });
     await sendCommand('state.refresh');
     await loadRuntimeUnits();
+    return result;
   };
 
   const navigateFromBlueprint = (targetPage: PageId, targetUnitId?: string) => {
-    if (targetPage === 'services' && targetUnitId) {
-      setSelectedServiceUnitId(targetUnitId);
+    if (targetPage === 'services') {
+      const target = serviceTarget(targetUnitId);
+      setServiceTab(target.tab);
+      setSelectedServiceUnitId(target.unitId);
     }
     if ((targetPage === 'skills' || targetPage === 'mcp' || targetPage === 'modelsPlugins') && targetUnitId) {
       setSelectedExtensionUnitId(targetUnitId);
@@ -2316,19 +2220,19 @@ function App() {
 
   return (
     <PanelShell state={state} page={page} mode={mode} dark={theme === 'dark'}
-      desktop={desktop} currentBot={fleet.currentBot}
+      desktop={desktop} bots={{ fleet, choose: chooseBot }}
       refreshing={!!pending['state.refresh'] || (page === 'botFleet' && fleet.busy) || (page === 'scheduledTasks' && !!(pending['scheduledTasks.list'] || pending['scheduledTasks.status']))} updating={!!pending['live.openUpdateCenter']}
       navigate={setPage} changeMode={changeMode} toggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
       refresh={() => void refreshPanelState().then(() => setReadFailed(false), () => setReadFailed(true))}
-      update={state.liveSync.canOpenUpdateCenter && isControlPanelWebViewHost() ? () => void syncLive().catch(() => undefined) : undefined}
-      restart={() => { if (window.confirm('确认重启控制面板？')) void run('panel.restart'); }}>
+      update={state.liveSync.canOpenUpdateCenter && isControlPanelWebViewHost() ? () => void openUpdates().catch(() => undefined) : undefined}
+      restart={async () => { if (await confirmLeave() && await confirmAction('确认重启控制面板？')) void run('panel.restart'); }}>
+        <PanelFeedback/>
         {readFailed && <div className="work-notice" role="alert">未能读取最新状态，请点击右上角刷新。</div>}
         <React.Suspense fallback={<p>正在加载…</p>}>
-        {page === 'botFleet' && desktop && <BotFleetPage fleet={fleet}
+        {page === 'botFleet' && desktop && <BotFleetPage fleet={fleet} choose={chooseBot}
           services={() => { setServiceTab('services'); setPage('services'); }} settings={() => setPage('settings')} />}
         {page === 'overview' && <WorkbenchPage state={state} run={run} pending={pending} navigate={setPage}
           desktop={isControlPanelWebViewHost()} openSession={key => {setSessionQuery(''); setPage('sessions'); void openSessionDetail(key);}}/>}
-        {page === 'release' && <LiveSyncBanner liveSync={state.liveSync} pending={pending['live.sync'] || pending['live.openUpdateCenter']} onSync={() => void syncLive()}/>}
         {commandNotice && <CommandStatusBanner notice={commandNotice} onDismiss={() => setCommandNotice(null)} />}
 
         {page === 'blueprint' && (
@@ -2347,13 +2251,13 @@ function App() {
         )}
         {page === 'services' && (
           <ServiceWorkspacePage
-            openSettings={() => setPage('settings')}
+            navigate={navigateFromBlueprint}
             activeTab={serviceTab}
             setActiveTab={setServiceTab}
             state={state}
             run={run}
-            units={runtimeServiceUnits}
-            selectedUnitId={selectedServiceUnit?.unitId ?? ''}
+            units={runtimeUnits}
+            selectedUnitId={selectedServiceUnitId}
             setSelectedUnitId={setSelectedServiceUnitId}
             invokeAction={invokeRuntimeAction}
             pending={pending}
@@ -2424,7 +2328,6 @@ function App() {
             />
           </ModelsPluginsPage>
         )}
-        {page === 'release' && <ReleasePage state={state} run={run} pending={pending} />}
         {page === 'sessions' && (
           <SessionsPage
             state={state}
@@ -2491,7 +2394,7 @@ function OverviewPage({
   refresh: () => void;
   refreshPending?: boolean;
   run: PageProps['run'];
-  invokeAction: (unit: RuntimeUnit, action: RuntimeAction) => Promise<void>;
+  invokeAction: (unit: RuntimeUnit, action: RuntimeAction) => Promise<unknown>;
   navigate: (targetPage: PageId, targetUnitId?: string) => void;
   pending: Record<string, boolean>;
 }) {
@@ -2533,7 +2436,7 @@ function OverviewPage({
         <div className="section-header">
           <div>
             <div className="eyebrow">运营控制台</div>
-            <h2>桥接、扩展、发布和会话运维集中在一个界面。</h2>
+            <h2>查看当前机器人的服务、扩展和会话。</h2>
           </div>
           <MiniButton label="刷新" icon={<RefreshCw size={14} />} onClick={refresh} pending={refreshPending} />
         </div>
@@ -2571,7 +2474,7 @@ function OverviewPage({
       <section className="metric-strip">
         <Metric label="扩展启用" value={`${state.extensions.enabled}/${state.extensions.total}`} />
         <Metric label="缺失依赖" value={`${state.extensions.missingSources}`} />
-        <Metric label="待提交" value={`${state.suite.gitDirty}`} />
+        <Metric label="默认执行器" value={executorDirectory(state).primaryLabel} compact />
         <Metric label="最近刷新" value={state.generatedAt || '-'} compact />
       </section>
       <section className="panel panel-span-2">
@@ -2580,15 +2483,6 @@ function OverviewPage({
           {headlineUnits.map((unit) => (
             <RuntimeTile key={unit.unitId} unit={unit} />
           ))}
-        </div>
-      </section>
-      <section className="panel">
-        <SectionHeader title="发布门禁" />
-        <div className="release-gates">
-          <GateItem label="发布摘要" ok={state.release.publishSummaryExists} />
-          <GateItem label="发布历史" ok={state.release.releaseNotesExists} />
-          <GateItem label="预检脚本" ok={state.release.prepareMainReleaseExists} />
-          <GateItem label="标签脚本" ok={state.release.tagScriptExists} />
         </div>
       </section>
       <section className="panel">
@@ -2813,338 +2707,6 @@ function SystemBlueprint({ nodes }: { nodes: SystemBlueprintNode[] }) {
   );
 }
 
-function ServiceWorkspacePage({
-  openSettings,
-  activeTab,
-  setActiveTab,
-  state,
-  run,
-  units,
-  selectedUnitId,
-  setSelectedUnitId,
-  invokeAction,
-  pending,
-}: {
-  openSettings: () => void;
-  activeTab: ServiceTabId;
-  setActiveTab: (value: ServiceTabId) => void;
-  state: PanelState;
-  run: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
-  units: RuntimeUnit[];
-  selectedUnitId: string;
-  setSelectedUnitId: (value: string) => void;
-  invokeAction: (unit: RuntimeUnit, action: RuntimeAction) => Promise<void>;
-  pending: Record<string, boolean>;
-}) {
-  const tabs: Array<{ id: ServiceTabId; label: string }> = [
-    { id: 'services', label: '服务' },
-    { id: 'nodes', label: '节点' },
-    { id: 'executors', label: '执行器' },
-  ];
-  return (
-    <section className="content-stack">
-      <nav className="domain-tabs" aria-label="服务分区">
-        {tabs.map((tab) => (
-          <button key={tab.id} type="button" className={activeTab === tab.id ? 'domain-tab active' : 'domain-tab'} onClick={() => setActiveTab(tab.id)}>
-            {tab.label}
-          </button>
-        ))}
-      </nav>
-      {activeTab === 'services' && (
-        <ServicesPage
-          units={units}
-          selectedUnitId={selectedUnitId}
-          setSelectedUnitId={setSelectedUnitId}
-          invokeAction={invokeAction}
-          pending={pending}
-        />
-      )}
-      {activeTab === 'nodes' && <NodesPage state={state} run={run} pending={pending} />}
-      {activeTab === 'executors' && <ExecutorsPage openSettings={openSettings} state={state} run={run} pending={pending} />}
-    </section>
-  );
-}
-
-function ServicesPage({
-  units,
-  selectedUnitId,
-  setSelectedUnitId,
-  invokeAction,
-  pending,
-}: {
-  units: RuntimeUnit[];
-  selectedUnitId: string;
-  setSelectedUnitId: (value: string) => void;
-  invokeAction: (unit: RuntimeUnit, action: RuntimeAction) => Promise<void>;
-  pending: Record<string, boolean>;
-}) {
-  const selected = units.find((unit) => unit.unitId === selectedUnitId) ?? units[0];
-  return (
-    <section className="services-layout">
-      <section className="panel list-panel">
-        <SectionHeader title="统一服务模块" />
-        <div className="runtime-list">
-          {units.map((unit) => (
-            <button key={unit.unitId} className={selected?.unitId === unit.unitId ? 'runtime-row active' : 'runtime-row'} onClick={() => setSelectedUnitId(unit.unitId)}>
-              <div>
-                <strong>{unit.displayName}</strong>
-                <span>{getRuntimeKindLabel(unit.kind)} · {getRuntimeCategoryLabel(unit.category)} · {formatRuntimeVersion(unit.version)} · {unit.installState || 'installed'}</span>
-              </div>
-              <StatusPill status={unit.status} label={runtimeStatusText(unit)} />
-            </button>
-          ))}
-        </div>
-      </section>
-      <section className="panel">
-        {selected ? (
-          <>
-            <SectionHeader title={selected.displayName} />
-            <div className="detail-stack">
-              <div className="detail-summary">
-                <StatusPill status={selected.status} label={runtimeStatusText(selected)} />
-                <div className="detail-meta">{getRuntimeKindLabel(selected.kind)} · {getRuntimeCategoryLabel(selected.category)} · {formatRuntimeVersion(selected.version)}</div>
-              </div>
-              <p className="detail-copy">{selected.description || selected.detail || '暂无说明。'}</p>
-              <div className="command-band dense">
-                {selected.actions.map((action) => (
-                  <MiniButton
-                    key={action.id}
-                    label={action.label}
-                    icon={actionIcon(action.id)}
-                    onClick={() => void invokeAction(selected, action)}
-                    pending={pending['runtime.invokeAction']}
-                    disabled={!action.enabled}
-                    title={!action.enabled ? (action.reason || `${action.label} 当前不可用`) : action.label}
-                  />
-                ))}
-              </div>
-              <dl className="kv">
-                <dt>状态</dt><dd>{selected.detail || '-'}</dd>
-                <dt>Source</dt><dd>{selected.source || '-'}</dd>
-                <dt>CWD</dt><dd>{selected.cwd || '-'}</dd>
-              </dl>
-            </div>
-          </>
-        ) : (
-          <EmptyState icon={<Power size={28} />} title="暂无服务模块" text="当前没有可呈现的运行单元。" />
-        )}
-      </section>
-    </section>
-  );
-}
-
-function NodesPage({ state, run, pending }: PageProps) {
-  const nodes = state.nodes?.nodes ?? [];
-  const [selectedNodeId, setSelectedNodeId] = useState(state.nodes?.activeNodeId || nodes[0]?.nodeId || '');
-  const selected = nodes.find((node) => node.nodeId === selectedNodeId) ?? nodes[0];
-
-  useEffect(() => {
-    if (!nodes.length) return;
-    if (!nodes.some((node) => node.nodeId === selectedNodeId)) {
-      setSelectedNodeId(state.nodes.activeNodeId || nodes[0].nodeId);
-    }
-  }, [nodes, selectedNodeId, state.nodes.activeNodeId]);
-
-  return (
-    <section className="services-layout">
-      <section className="panel list-panel">
-        <SectionHeader
-          title="运行节点"
-          action={<MiniButton label="刷新" icon={<RefreshCw size={14} />} onClick={() => void run('state.refresh')} pending={pending['state.refresh']} />}
-        />
-        <div className="summary-grid">
-          <SummaryFact label="节点数" value={`${nodes.length}`} compact />
-          <SummaryFact label="活动节点" value={state.nodes?.activeNodeId || 'local'} compact />
-        </div>
-        <div className="runtime-list">
-          {nodes.map((node) => (
-            <button key={node.nodeId} className={selected?.nodeId === node.nodeId ? 'runtime-row active' : 'runtime-row'} onClick={() => setSelectedNodeId(node.nodeId)}>
-              <div>
-                <strong>{node.displayName}</strong>
-                <span>{nodeKindLabel(node.kind)} · {node.host || node.nodeId}</span>
-              </div>
-              <StatusPill status={nodeStatusKind(node.status)} label={nodeStatusLabel(node.status)} />
-            </button>
-          ))}
-        </div>
-      </section>
-
-      <section className="panel">
-        {selected ? (
-          <>
-            <SectionHeader title={selected.displayName} />
-            <div className="detail-stack">
-              <div className="detail-summary">
-                <StatusPill status={nodeStatusKind(selected.status)} label={nodeStatusLabel(selected.status)} />
-                <div className="detail-meta">{nodeKindLabel(selected.kind)} · v{selected.version} · {selected.lastSeenAt || '未上报心跳'}</div>
-              </div>
-              <p className="detail-copy">{selected.detail}</p>
-              <div className="summary-grid wide">
-                <SummaryFact label="节点 ID" value={selected.nodeId} compact />
-                <SummaryFact label="能力数" value={`${selected.capabilities.length}`} compact />
-                <SummaryFact label="可管理" value={selected.canManage ? '是' : '否'} compact />
-              </div>
-              <SectionHeader title="能力清单" />
-              <div className="runtime-list">
-                {selected.capabilities.map((capability) => (
-                  <div key={capability.id} className="runtime-row">
-                    <div>
-                      <strong>{capability.displayName}</strong>
-                      <span>{capability.category} · risk={capability.risk}</span>
-                      <p>{capability.detail}</p>
-                    </div>
-                    <StatusPill status={nodeStatusKind(capability.status)} label={nodeStatusLabel(capability.status)} />
-                  </div>
-                ))}
-              </div>
-            </div>
-          </>
-        ) : (
-          <EmptyState icon={<PlugZap size={30} />} title="没有节点" text="控制面还没有读到本机或远端 runtime 节点。" />
-        )}
-      </section>
-    </section>
-  );
-}
-
-function ExecutorsPage({ state, run, pending, openSettings }: PageProps & { openSettings: () => void }) {
-  const executors = state.executors?.executors ?? [];
-  const runs = state.workflow?.runs ?? [];
-  const lastSelection = state.executors?.lastSelection;
-  const recentRuns = runs.slice(-40).reverse();
-  const [selectedExecutorId, setSelectedExecutorId] = useState('');
-  const selectedExecutor = executors.find((executor) => executor.id === selectedExecutorId) ?? executors[0];
-  const defaultExecutorId = (state.settings.defaultExecutorId ?? state.executors?.defaultExecutorId ?? '').trim();
-  const defaultExecutor = executors.find((executor) => executor.id === defaultExecutorId);
-
-  useEffect(() => {
-    if (executors.length === 0) {
-      setSelectedExecutorId('');
-      return;
-    }
-    const currentStillExists = executors.some((executor) => executor.id === selectedExecutorId);
-    if (currentStillExists) return;
-    const recentExecutor = executors.find((executor) => executor.id === lastSelection?.executorId);
-    setSelectedExecutorId(recentExecutor?.id ?? executors[0].id);
-  }, [executors, lastSelection?.executorId, selectedExecutorId]);
-
-  return (
-    <section className="content-stack executor-page">
-      <section className="panel">
-        <SectionHeader title="执行器目录" action={<MiniButton label="执行器与模型设置" icon={<Bot size={14}/>} onClick={openSettings}/>} />
-        <p className="detail-copy">以下为最近一次运行报告，配置变更需重启 Bridge 后生效。</p>
-        <div className="summary-grid">
-          <SummaryFact label="报告已启用" value={executors.length ? `${executors.filter((item) => item.enabled).length}/${executors.length}` : '未收到报告'} compact />
-          <SummaryFact label="已保存默认执行器" value={executorLabel(defaultExecutorId, defaultExecutor?.displayName) || '自动'} compact />
-          <SummaryFact label="最近选择" value={executorLabel(lastSelection?.executorId || '-')} compact />
-          <SummaryFact label="Workflow" value={`${runs.length}`} compact />
-          <SummaryFact label="协议" value={state.executors?.protocol || 'executor-runtime/v1'} compact />
-        </div>
-        <div className="command-band dense">
-          <CommandButton label="刷新执行器" command="executor.check" icon={<RefreshCw size={16} />} run={run} pending={pending} />
-        </div>
-      </section>
-      <section className="executor-main-layout">
-        <section className="panel list-panel">
-          <SectionHeader title="Executor Registry" />
-          <div className="runtime-list">
-            {executors.map((executor) => (
-              <button key={executor.id} type="button" className={selectedExecutor?.id === executor.id ? 'runtime-row active' : 'runtime-row'} onClick={() => setSelectedExecutorId(executor.id)}>
-                <div>
-                  <strong>{executorLabel(executor.id, executor.displayName)}</strong>
-                  <span>{executor.kind} · {executor.riskLevel} · priority {executor.priority}</span>
-                </div>
-                <div className="runtime-row-status">
-                  {executor.id === defaultExecutorId && <StatusPill status="ok" label="默认" />}
-                  <StatusPill status={executor.enabled ? 'ok' : 'idle'} label={executor.enabled ? '启用' : '停用'} />
-                </div>
-              </button>
-            ))}
-            {executors.length === 0 && <EmptyState icon={<Bot size={28} />} title="暂无执行器状态" text="bridge 运行一次后会写入 executor-status.json。" />}
-          </div>
-        </section>
-        <section className="panel detail-panel">
-          <SectionHeader title="能力与最近路由" />
-          {selectedExecutor ? (
-            <div className="detail-stack">
-              <div className="runtime-tile-head">
-                <strong>{executorLabel(selectedExecutor.id, selectedExecutor.displayName)}</strong>
-                <StatusPill status={selectedExecutor.enabled ? 'ok' : 'idle'} label={selectedExecutor.enabled ? '启用' : '停用'} />
-              </div>
-              <p className="detail-copy">{executorHint(selectedExecutor.id, selectedExecutor.description)}</p>
-              <dl className="kv">
-                <dt>ID</dt><dd>{selectedExecutor.id}</dd>
-                <dt>类型</dt><dd>{selectedExecutor.kind || '-'}</dd>
-                <dt>风险</dt><dd>{selectedExecutor.riskLevel || '-'}</dd>
-                <dt>优先级</dt><dd>{selectedExecutor.priority}</dd>
-              </dl>
-              <div className="tag-cloud">
-                {(selectedExecutor.capabilities ?? []).map((capability) => (
-                  <span key={`${selectedExecutor.id}:${capability}`} className="tag">{capability}</span>
-                ))}
-                {(selectedExecutor.capabilities ?? []).length === 0 && <span className="tag">暂无能力声明</span>}
-              </div>
-            </div>
-          ) : (
-            <EmptyState icon={<Bot size={28} />} title="暂无执行器详情" text="bridge 运行一次后会写入 executor-status.json。" />
-          )}
-          <div className="subsection-title">
-            <Activity size={14} />
-            <span>最近路由</span>
-          </div>
-          {lastSelection ? (
-            <dl className="kv">
-              <dt>Session</dt><dd>{lastSelection.sessionId}</dd>
-              <dt>Executor</dt><dd>{lastSelection.executorId}</dd>
-              <dt>原因</dt><dd>{lastSelection.reason}</dd>
-              <dt>Fallback</dt><dd>{lastSelection.fallbackExecutorIds?.join(', ') || '-'}</dd>
-            </dl>
-          ) : (
-            <p className="detail-copy">暂无路由选择记录。</p>
-          )}
-        </section>
-      </section>
-      <section className="panel executor-workflow-panel">
-        <SectionHeader title={`最近 Workflow（${recentRuns.length}/${runs.length}）`} />
-        <div className="runtime-list compact-list workflow-list">
-          {recentRuns.map((runItem) => (
-            <div key={runItem.id} className="runtime-row">
-              <div>
-                <strong>{runItem.promptPreview || runItem.id}</strong>
-                <span>{runItem.stage} · {executorLabel(runItem.execution?.executorId || runItem.executorId || '未选择')} · {runItem.sessionId}</span>
-                <span className="workflow-inline-summary">
-                  模型：{workflowModelLabel(runItem)}　Token：{workflowTokenSummary(runItem)}　来源：{workflowModelSourceLabel(runItem)}
-                </span>
-                <span className="workflow-inline-summary">
-                  开始：{formatWorkflowTimestamp(runItem.startedAt)}　耗时：{workflowDurationSummary(runItem)}
-                </span>
-                <span className="workflow-inline-summary">
-                  {workflowEvidenceSummaryV2(runItem)}
-                </span>
-                {runItem.delivery && <p>{workflowDeliverySummary(runItem)}</p>}
-                {(runItem.recovery?.reason || runItem.retry?.lastError || runItem.error) && (
-                  <p>{runItem.recovery?.reason || runItem.retry?.lastError || runItem.error}</p>
-                )}
-              </div>
-              <div className="row-actions">
-                <StatusPill status={workflowStatusKind(runItem)} label={workflowStatusLabel(runItem)} />
-                <MiniButton
-                  label={workflowRetryLabel(runItem)}
-                  icon={<RotateCw size={14} />}
-                  onClick={() => void retryFromPanel(runItem,run)?.then(() => run('state.refresh'))}
-                  pending={pending['workflow.retryRun']}
-                  disabled={!canRetryWorkflow(runItem)}
-                />
-              </div>
-            </div>
-          ))}
-          {recentRuns.length === 0 && <EmptyState icon={<Activity size={28} />} title="暂无 Workflow" text="新的飞书请求进入执行器路由后会在这里出现。" />}
-        </div>
-      </section>
-    </section>
-  );
-}
-
 function PermissionPerson({ item }: { item: PermissionIdentity }) {
   if (item.channelType === 'feishu') return <>
     <strong>{feishuPersonName(item.displayName, item.userId) || '未获取姓名'}</strong>
@@ -3185,7 +2747,7 @@ function PermissionsPage({ state, run, pending }: PageProps) {
   const saveRole = async (item: PermissionSubject | PermissionCandidate, nextRole: PermissionRole, currentRole: PermissionRole | '' = '') => {
     const label = permissionConfirmation(item);
     if (needsRoleConfirm(currentRole, nextRole)) {
-      const confirmed = window.confirm(`把“${label}”设置为 ${roleLabel(nextRole)}？\n\n权限变更会写入本机权限库和兼容 env。Operator/Owner 会扩大可执行范围。`);
+      const confirmed = await confirmAction(`把“${label}”设置为 ${roleLabel(nextRole)}？\n\n权限变更会写入本机权限库和兼容 env。Operator/Owner 会扩大可执行范围。`);
       if (!confirmed) return;
     }
     await run('permissions.upsert', {
@@ -3200,7 +2762,7 @@ function PermissionsPage({ state, run, pending }: PageProps) {
 
   const removeSubject = async (item: PermissionSubject) => {
     const label = permissionConfirmation(item);
-    const confirmed = window.confirm(`移除“${label}”的 ${channelLabel(item.channelType)} 权限？\n\n这会同步更新兼容 env。`);
+    const confirmed = await confirmAction(`移除“${label}”的 ${channelLabel(item.channelType)} 权限？\n\n这会同步更新兼容 env。`);
     if (!confirmed) return;
     await run('permissions.remove', { channelType: item.channelType, userId: item.userId });
     await run('state.refresh');
@@ -3312,7 +2874,7 @@ function ExtensionsPage({
   units: RuntimeUnit[];
   selectedUnitId: string;
   setSelectedUnitId: (value: string) => void;
-  invokeAction: (unit: RuntimeUnit, action: RuntimeAction) => Promise<void>;
+  invokeAction: (unit: RuntimeUnit, action: RuntimeAction) => Promise<unknown>;
   run: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
   refreshUnits: () => Promise<void>;
   pending: Record<string, boolean>;
@@ -3440,15 +3002,15 @@ function ExtensionsPage({
 
   async function installCatalogItem(item: ExtensionCatalogItem) {
     if (item.type === 'skill') {
-      window.alert('Skill 安装必须进入 Skills 页并通过 lifecycle 审批。');
+      showMessage('Skill 安装必须进入 Skills 页并通过 lifecycle 审批。');
       return;
     }
     if (!allowedCatalogTypes.includes(item.type as ExtensionCatalogFilter)) {
-      window.alert(`当前页面不处理 ${getRuntimeKindLabel(item.type)} 安装。`);
+      showMessage(`当前页面不处理 ${getRuntimeKindLabel(item.type)} 安装。`);
       return;
     }
     if (item.type === 'model' && item.installHandler === 'ollama.pull') {
-      const confirmed = window.confirm(`安装 Ollama 模型“${item.displayName}”？\n\n模型：${catalogModelName(item)}\n目录：${modelInstallPath.trim() || 'Ollama 默认模型目录'}\n\n安装会显示进度，可暂停；完成后默认会设为本地 API 模型并重启 Bridge。`);
+      const confirmed = await confirmAction(`安装 Ollama 模型“${item.displayName}”？\n\n模型：${catalogModelName(item)}\n目录：${modelInstallPath.trim() || 'Ollama 默认模型目录'}\n\n安装会显示进度，可暂停；完成后默认会设为本地 API 模型并重启 Bridge。`);
       if (!confirmed) return;
       await run('extension.model.install.start', {
         id: item.id,
@@ -3460,7 +3022,7 @@ function ExtensionsPage({
       return;
     }
     const trustLine = item.trusted ? '来源含校验信息，安装时会校验。' : '该条目没有 sha256，将按不可信来源安装。';
-    const confirmed = window.confirm(`安装“${item.displayName}”？\n\n类型：${getRuntimeKindLabel(item.type)}\n来源：${item.artifactUrl || item.catalogSource || '-'}\n${trustLine}\n\n安装内容会写入本机 CTI_HOME 扩展目录。`);
+    const confirmed = await confirmAction(`安装“${item.displayName}”？\n\n类型：${getRuntimeKindLabel(item.type)}\n来源：${item.artifactUrl || item.catalogSource || '-'}\n${trustLine}\n\n安装内容会写入本机 CTI_HOME 扩展目录。`);
     if (!confirmed) return;
     await run('extension.remote.install', { id: item.id, allowUntrusted: !item.trusted });
     await Promise.all([loadCatalog(true), refreshUnits()]);
@@ -3469,13 +3031,13 @@ function ExtensionsPage({
   async function removeCatalogItem(item: ExtensionCatalogItem) {
     if (item.type === 'model' && item.installHandler === 'ollama.pull') {
       const model = catalogModelName(item);
-      const confirmed = window.confirm(`卸载 Ollama 模型“${item.displayName}”？\n\n模型：${model}\n\n这会执行 ollama rm，删除本机模型本体，并在完成后重启 Bridge。`);
+      const confirmed = await confirmAction(`卸载 Ollama 模型“${item.displayName}”？\n\n模型：${model}\n\n这会执行 ollama rm，删除本机模型本体，并在完成后重启 Bridge。`);
       if (!confirmed) return;
       await run('extension.model.remove', { id: item.id, model });
       await Promise.all([loadCatalog(true), loadInstallJobs(), refreshUnits()]);
       return;
     }
-    const confirmed = window.confirm(`移除“${item.displayName}”的 suite 记录？\n\n只会删除由套件生成的用户覆盖层 manifest、launcher 或安装锁记录；不会删除 Ollama 模型本体、OpenAI bundled 插件缓存或外部包管理器内容。`);
+    const confirmed = await confirmAction(`移除“${item.displayName}”的 suite 记录？\n\n只会删除由套件生成的用户覆盖层 manifest、launcher 或安装锁记录；不会删除 Ollama 模型本体、OpenAI bundled 插件缓存或外部包管理器内容。`);
     if (!confirmed) return;
     await run('extension.remote.remove', { id: item.id, type: item.type });
     await Promise.all([loadCatalog(true), refreshUnits()]);
@@ -3507,15 +3069,15 @@ function ExtensionsPage({
   async function installRemotePreview() {
     if (!remotePreview) return;
     if (remotePreview.type === 'skill') {
-      window.alert('远程 Skill 不能从通用 URL 安装；请进入 Skills 页走来源校验和审批。');
+      showMessage('远程 Skill 不能从通用 URL 安装；请进入 Skills 页走来源校验和审批。');
       return;
     }
     if (!allowedCatalogTypes.includes(remotePreview.type as ExtensionCatalogFilter)) {
-      window.alert(`当前页面不处理 ${getRuntimeKindLabel(remotePreview.type)} 安装。`);
+      showMessage(`当前页面不处理 ${getRuntimeKindLabel(remotePreview.type)} 安装。`);
       return;
     }
     if (remotePreview.type === 'model' && remotePreview.installHandler === 'ollama.pull') {
-      const confirmed = window.confirm(`从 URL 安装 Ollama 模型“${remotePreview.displayName}”？\n\n来源：${remotePreview.artifactUrl || remotePreview.sourceUrl}`);
+      const confirmed = await confirmAction(`从 URL 安装 Ollama 模型“${remotePreview.displayName}”？\n\n来源：${remotePreview.artifactUrl || remotePreview.sourceUrl}`);
       if (!confirmed) return;
       await run('extension.model.install.start', {
         url: remotePreview.sourceUrl,
@@ -3527,7 +3089,7 @@ function ExtensionsPage({
       await Promise.all([loadCatalog(false), loadInstallJobs()]);
       return;
     }
-    const confirmed = window.confirm(`从 URL 安装“${remotePreview.displayName}”？\n\n${remotePreview.reason}\n来源：${remotePreview.artifactUrl || remotePreview.sourceUrl}`);
+    const confirmed = await confirmAction(`从 URL 安装“${remotePreview.displayName}”？\n\n${remotePreview.reason}\n来源：${remotePreview.artifactUrl || remotePreview.sourceUrl}`);
     if (!confirmed) return;
     await run('extension.remote.install', { url: remotePreview.sourceUrl, allowUntrusted: !remotePreview.trusted });
     setRemotePreview(null);
@@ -3814,36 +3376,6 @@ function McpCredentialStatus({ unit }: { unit: RuntimeUnit }) {
   );
 }
 
-function ReleasePage({ state, run, pending }: PageProps) {
-  return (
-    <section className="release-layout">
-      <section className="panel panel-hero">
-        <SectionHeader title="发布门禁" />
-        <div className="release-gates wide">
-          <GateItem label="发布摘要" ok={state.release.publishSummaryExists} />
-          <GateItem label="发布历史" ok={state.release.releaseNotesExists} />
-          <GateItem label="预检脚本" ok={state.release.prepareMainReleaseExists} />
-          <GateItem label="标签脚本" ok={state.release.tagScriptExists} />
-        </div>
-      </section>
-      <section className="panel">
-        <SectionHeader title="发布动作" />
-        <div className="command-band">
-          <CommandButton label="开发发布（含 Git 提交与推送）" command="release.publishBackup" icon={<Rocket size={16} />} run={run} pending={pending} />
-          <CommandButton label="主干发布预检" command="release.prepareMainRelease" icon={<ListChecks size={16} />} run={run} pending={pending} />
-          <CommandButton label="打开摘要" command="release.openSummary" icon={<FileText size={16} />} run={run} pending={pending} />
-          <CommandButton label="打开历史" command="release.openNotes" icon={<History size={16} />} run={run} pending={pending} />
-          <CommandButton label="打开 Suite" command="release.openSuite" icon={<ExternalLink size={16} />} run={run} pending={pending} />
-        </div>
-      </section>
-      <section className="panel">
-        <SectionHeader title="Git 变更" />
-        <pre className="code-block">{state.release.pendingChanges.length > 0 ? state.release.pendingChanges.join('\n') : '工作区无待提交变更'}</pre>
-      </section>
-    </section>
-  );
-}
-
 function SessionsPage({
   state,
   run,
@@ -4116,7 +3648,7 @@ function WorkflowRunCard({
         <MiniButton
           label={workflowRetryLabel(runItem)}
           icon={<RotateCw size={14} />}
-          onClick={() => void retryFromPanel(runItem,run)?.then(() => refreshDetail())}
+          onClick={() => void retryFromPanel(runItem, run).then(result => result?.submitted.then(() => refreshDetail()))}
           pending={pending['workflow.retryRun']}
           disabled={!canRetryWorkflow(runItem)}
         />
@@ -4279,9 +3811,9 @@ const SessionDetailPane = memo(function SessionDetailPane({
                       <MiniButton
                         label="撤回"
                         icon={<Trash2 size={14} />}
-                        onClick={() => {
+                        onClick={async () => {
                           if (!detail) return;
-                          if (!window.confirm('撤回这条机器人消息？撤回后群里将不再显示这条消息。')) return;
+                          if (!await confirmAction('撤回这条机器人消息？撤回后群里将不再显示这条消息。')) return;
                           void run('history.recallBotMessage', {
                             channelType: detail.channelType,
                             chatId: detail.chatId,
@@ -4843,7 +4375,7 @@ function MemoryPage({
 
   const deleteSticker = async (item: FeishuStickerLibraryItem) => {
     const title = item.label || item.aliases[0] || item.fileKey;
-    if (!window.confirm(`永久删除已归档表情包“${title}”？\n\n记录和本地缓存图片会被删除，并保留防止历史同步复活的删除标记。该操作不可恢复。`)) return;
+    if (!await confirmAction(`永久删除已归档表情包“${title}”？\n\n记录和本地缓存图片会被删除，并保留防止历史同步复活的删除标记。该操作不可恢复。`)) return;
     setError('');
     await run('memory.stickerSemantics.deleteArchived', { fileKey: item.fileKey, expectedBaseHash: stickerSemantics.baseHash });
     await refreshStickerWorkspace();
@@ -5054,14 +4586,15 @@ function MemoryPage({
         <AgentHomePanel key={status.memoryRoot || state.paths.memoryRepo} root={status.memoryRoot || state.paths.memoryRepo}
           desktop={isControlPanelWebViewHost()} entries={memoryLayout?.agentHome}
           maintenance={memoryLayout?.selfMaintenance} run={run} pending={pending} />
-        <div className="agent-doc-heading"><h3>记忆分区</h3><span>总索引只引用实际来源，不保存另一份事实。</span></div>
-        <div className="summary-grid wide">
-          <Metric label="布局" value={memoryLayout?.layoutVersion || 'none'} compact />
-          <Metric label="v3 来源" value={String(memoryLayout?.v3SourceCount ?? 0)} compact />
-          <Metric label="待迁移 v2" value={String(memoryLayout?.legacySourceCount ?? 0)} compact />
-          <Metric label="迁移状态" value={memoryLayoutSummary.migrationLabel} compact />
-          <Metric label="未归类根文档" value={String(memoryLayoutSummary.unclassifiedCount)} compact />
-        </div>
+        <details className="agent-maintenance">
+          <summary>存储与迁移<span>{memoryLayoutSummary.migrationLabel}</span></summary>
+          <dl>
+            <div><dt>存储布局</dt><dd>{memoryLayout?.layoutVersion === 'none' ? '未建立分区' : memoryLayout?.layoutVersion || '未知'}</dd></div>
+            <div><dt>当前来源</dt><dd>{memoryLayout?.v3SourceCount ?? '未知'}</dd></div>
+            <div><dt>待迁移来源</dt><dd>{memoryLayout?.legacySourceCount ?? '未知'}</dd></div>
+            <div><dt>未归类根文档</dt><dd>{memoryLayoutSummary.unclassifiedCount}</dd></div>
+          </dl>
+        </details>
         {memoryLayoutSummary.unclassifiedRootDocuments.length > 0 && (
           <div className="runtime-list compact-list">
             {memoryLayoutSummary.unclassifiedRootDocuments.map((item) => (
@@ -5650,14 +5183,14 @@ function MemoryLifecyclePanel({ run, pending, refreshRevision }: {
     expectedBaseHash: row.sourceBaseHash,
   });
   const restore = (row: MemoryLifecycleRow) => mutate('memory.items.restore', { archiveId: row.archiveId });
-  const deleteArchive = (row: MemoryLifecycleRow) => {
+  const deleteArchive = async (row: MemoryLifecycleRow) => {
     const previousStatus = row.previousStatus === 'candidate' ? '候选' : '已确认';
-    if (!window.confirm(`永久删除归档记忆“${row.key}”？\n\n原状态：${previousStatus}\n该操作不可恢复，并会保留防止候选自动复活的删除标记。`)) return Promise.resolve();
+    if (!await confirmAction(`永久删除归档记忆“${row.key}”？\n\n原状态：${previousStatus}\n该操作不可恢复，并会保留防止候选自动复活的删除标记。`)) return Promise.resolve();
     return mutate('memory.items.deleteArchive', { archiveId: row.archiveId });
   };
   const archiveSelectedCandidates = async () => {
     if (selectedCandidateIds.length === 0) return;
-    if (!window.confirm(`归档已选择的 ${selectedCandidateIds.length} 条候选记忆？归档后仍可还原。`)) return;
+    if (!await confirmAction(`归档已选择的 ${selectedCandidateIds.length} 条候选记忆？归档后仍可还原。`)) return;
     await mutate('memory.items.archiveCandidatesBatch', { itemIds: selectedCandidateIds });
     setSelectedCandidateIds([]);
   };
@@ -5773,7 +5306,7 @@ function MemoryGovernancePanel({ initial, run, pending }: { initial?: MemoryOpti
     await refresh();
   };
   const apply = async (draft: MemoryOptimizationDraft) => {
-    if (!window.confirm(`应用 ${selectedActions.length} 个已选记忆治理动作？归档项仍可恢复。`)) return;
+    if (!await confirmAction(`应用 ${selectedActions.length} 个已选记忆治理动作？归档项仍可恢复。`)) return;
     const result = await run('memory.optimizeApply', { draftId: draft.draftId, selectedActionIds: selectedActions }) as { status?: MemoryOptimizationStatus };
     if (result.status) setOptimization(result.status);
     await refresh();
@@ -5856,7 +5389,7 @@ function SettingsPage({
   reloadPresets: () => void;
 }) {
   const [settings, setSettings] = useState<SettingsState>(state.settings);
-  const [section, changeSection] = useState<'ai' | 'style' | 'safety' | 'path' | 'memory'>('ai');
+  const [section, changeSection] = useState<'ai' | 'behavior' | 'style' | 'safety' | 'path' | 'memory'>('ai');
   const [savedStatus, setSavedStatus] = useState('');
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [viewExecutor, setViewExecutor] = useState<ExecutorId>();
@@ -5880,6 +5413,7 @@ function SettingsPage({
 
   useEffect(() => {
     settingsDirtyRef.current = settingsDirty;
+    if (settingsDirty) return trackDraft('设置');
   }, [settingsDirty]);
   useEffect(() => {
     if (!settingsDirtyRef.current) setSettings(state.settings);
@@ -5927,7 +5461,7 @@ function SettingsPage({
       setSavedStatus(result.dshApiKeySet ? '本机已保存此机器人的凭证' : '尚未保存本机凭证');
       await run('state.refresh');
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : '请在本机核对接入状态。');
+      showMessage(error instanceof Error ? error.message : '请在本机核对接入状态。');
     }
   };
   const pathSections = buildWorkspacePathSections(settings);
@@ -6032,7 +5566,7 @@ function SettingsPage({
       if (typeof result !== 'string' || !result) throw new Error('模型没有返回草稿。');
       update('replyStyleHint', result);
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : '回复风格整理失败。');
+      showMessage(error instanceof Error ? error.message : '回复风格整理失败。');
     }
   };
 
@@ -6050,10 +5584,10 @@ function SettingsPage({
     }
   };
 
-  const testLocalAi = async () => window.alert(await describeLocalProbe('settings.testLocalAi'));
-  const testLocalInference = async () => window.alert(await describeLocalProbe('settings.testLocalInference'));
+  const testLocalAi = async () => showMessage(await describeLocalProbe('settings.testLocalAi'));
+  const testLocalInference = async () => showMessage(await describeLocalProbe('settings.testLocalInference'));
   const testLocalTools = async () => {
-    window.alert(await describeLocalProbe('settings.testLocalTools'));
+    showMessage(await describeLocalProbe('settings.testLocalTools'));
     await run('state.refresh');
   };
 
@@ -6105,7 +5639,7 @@ function SettingsPage({
   };
   const testCodexApi = async () => {
     const result = await checkCodexApi();
-    window.alert(formatCommandResult(result));
+    showMessage(formatCommandResult(result));
   };
 
   const testAiStrategy = async () => {
@@ -6120,7 +5654,7 @@ function SettingsPage({
       const codexResult = await checkCodexApi();
       results.push(`Codex API 配置检查：${formatCommandResult(codexResult)}`);
     }
-    window.alert(results.join('\n\n'));
+    showMessage(results.join('\n\n'));
   };
 
   const saveSettings = async (restartBridge: boolean) => {
@@ -6157,7 +5691,7 @@ function SettingsPage({
       setSavedStatus('settings' in payload && payload.applySummary ? payload.applySummary :
         restartBridge ? '已保存，重启状态待核对' : '已保存 · 运行配置需重启后生效');
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : '配置处理失败。');
+      showMessage(error instanceof Error ? error.message : '配置处理失败。');
     }
   };
 
@@ -6168,9 +5702,14 @@ function SettingsPage({
   return (
     <section className="settings-layout">
       <div className="panel-span-2 setting-status">
-        <SectionTabs items={[['ai','执行器与模型'],['style','回复'],['safety','安全'],['path','路径'],['memory','记忆']] as const} active={section} select={changeSection}/>
+        <SectionTabs items={[['ai','执行器与模型'],['behavior','行为准则'],['style','回复'],['safety','安全'],['path','路径'],['memory','记忆']] as const} active={section} select={changeSection}/>
         <span role="status">{settingsDirty ? '有未保存的更改' : savedStatus || '当前保存的配置'}</span>
       </div>
+      {section === 'behavior' && <section className="panel panel-span-2">
+        <SectionHeader title="当前机器人的行为准则" />
+        <AgentHomePanel behaviorOnly root={state.paths.memoryRepo} desktop={isControlPanelWebViewHost()}
+          entries={state.memory.layout?.agentHome} run={run} pending={pending}/>
+      </section>}
       {section === 'path' && <section className="panel panel-span-2">
         <SectionHeader
           title="路径配置"
@@ -6692,44 +6231,6 @@ function SectionHeader({ title, action }: { title: string; action?: React.ReactN
   );
 }
 
-function liveSyncStatusKind(status: LiveSyncState['status']): StatusKind {
-  switch (status) {
-    case 'current':
-      return 'ok';
-    case 'outdated':
-    case 'diverged':
-    case 'missing':
-      return 'warning';
-    case 'error':
-      return 'error';
-    default:
-      return 'idle';
-  }
-}
-
-function LiveSyncBanner({ liveSync, pending, onSync }: { liveSync: LiveSyncState; pending?: boolean; onSync: () => void }) {
-  const canShowSync = liveSync.canOpenUpdateCenter ? isControlPanelWebViewHost() : liveSync.canSync;
-  const summary = liveSync.summary || 'Live 同步状态不可用';
-  const syncLabel = liveSync.canOpenUpdateCenter ? '更新中心' : liveSync.status === 'current' ? '重新同步' : liveSync.status === 'diverged' ? '同步开发版' : '一键同步';
-  return (
-    <div className={`live-sync-banner ${liveSync.status}`} title={liveSync.detail || summary}>
-      <StatusPill status={liveSyncStatusKind(liveSync.status)} label={liveSync.status === 'current' ? 'Live' : liveSync.status === 'diverged' ? '版本分叉' : 'Live 待处理'} />
-      <span className="live-sync-copy">{summary}</span>
-      {liveSync.legacyEntryPresent && (
-        <span className="live-sync-legacy" title={liveSync.legacyEntryPath || '旧兼容入口仍存在'}>旧兼容入口可删除</span>
-      )}
-      {canShowSync && (
-        <MiniButton
-          label={syncLabel}
-          icon={<ArrowDownUp size={14} />}
-          onClick={onSync}
-          pending={pending}
-        />
-      )}
-    </div>
-  );
-}
-
 function CommandStatusBanner({ notice, onDismiss }: { notice: CommandNotice; onDismiss: () => void }) {
   const requestsScheduledRun = isScheduledTaskRunControl(notice.command);
   const statusLabel = notice.status === 'running' ? (requestsScheduledRun ? '提交中' : '执行中')
@@ -6754,9 +6255,7 @@ function StatusPill({ status, label }: { status: StatusKind; label: string }) {
 function CommandButton({ label, command, icon, run, pending }: { label: string; command: string; icon: React.ReactNode; run: PageProps['run']; pending: Record<string, boolean> }) {
   return (
     <button className="command-button" onClick={() => {
-      if (confirmReleaseCommand(command)) {
-        void run(command);
-      }
+      void run(command);
     }} disabled={pending[command]}>
       {icon}
       <span>{label}</span>
@@ -6801,15 +6300,6 @@ function Metric({ label, value, compact }: { label: string; value: string; compa
     <div className={compact ? 'metric compact' : 'metric'}>
       <span>{label}</span>
       <strong>{value || '-'}</strong>
-    </div>
-  );
-}
-
-function GateItem({ label, ok }: { label: string; ok: boolean }) {
-  return (
-    <div className={ok ? 'gate-item ok' : 'gate-item'}>
-      {ok ? <CheckCircle2 size={16} /> : <FileText size={16} />}
-      <span>{label}</span>
     </div>
   );
 }

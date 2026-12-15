@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotFleetSnapshot } from '@codex-im-suite/contracts/control-api';
-import { checkBotReceipt, readFleet, type BotChange } from './bot-fleet-view-model.js';
+import { canOpenBot, checkBotReceipt, readFleet, type BotChange } from './bot-fleet-view-model.js';
 
 export function useBotFleet(sendCommand: (command: string, payload?: Record<string, unknown>) => Promise<unknown>,
   ready: boolean, visible: boolean) {
@@ -21,7 +21,7 @@ export function useBotFleet(sendCommand: (command: string, payload?: Record<stri
     try {
       const old = current.current;
       current.current = readFleet(await send.current('botFleet.list'), old);
-      if (old && !old.canManage && old.bots[0].revision !== current.current.bots[0].revision) {
+      if (old && !old.canManage && old.bots.find(b => b.id === old.currentId)?.revision !== current.current.bots.find(b => b.id === old.currentId)?.revision) {
         void send.current('state.refresh').catch(() => setError('请刷新面板，核对当前机器人的已保存设置。'));
       }
       setSnapshot(current.current);
@@ -39,7 +39,7 @@ export function useBotFleet(sendCommand: (command: string, payload?: Record<stri
   useEffect(() => {
     if (!ready) return;
     if (visible || !current.current) void refresh();
-    // A child window can be renamed from its parent while it is in the background.
+    // Recheck the active profile when returning to a managed view.
     const onFocus = () => { if (visible || !current.current?.canManage) void refresh(); };
     const timer = visible ? window.setInterval(refresh, 15_000) : undefined;
     document.addEventListener('visibilitychange', onFocus);
@@ -52,7 +52,11 @@ export function useBotFleet(sendCommand: (command: string, payload?: Record<stri
   }, [ready, visible, refresh]);
 
   const change = async (action: BotChange) => {
-    if (!ready || pending.current || stale || !snapshot?.canManage || snapshot !== current.current) return false;
+    if (!ready || pending.current || stale || !snapshot || snapshot !== current.current) return false;
+    if (action.command === 'botFleet.open') {
+      const id = action.payload.id;
+      if (id === snapshot.currentId || !snapshot.bots.some(bot => bot.id === id && canOpenBot(bot))) return false;
+    } else if (!snapshot.canManage) return false;
     pending.current = true;
     setBusy(true);
     setError('');

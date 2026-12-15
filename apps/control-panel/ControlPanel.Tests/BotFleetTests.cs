@@ -72,15 +72,111 @@ public sealed class BotFleetTests : IDisposable
         Assert.False(child.List().CanManage);
         Assert.Equal(one.Id, Assert.Single(child.List().Bots).Id);
         Assert.Throws<InvalidOperationException>(() => child.Read(two.Id));
-        Assert.Throws<InvalidOperationException>(() => child.StartInfo(two.Id));
+        Assert.Throws<InvalidOperationException>(() => child.OpenView(two.Id));
         Assert.Throws<InvalidOperationException>(() => child.Create("nested", "codex"));
         Assert.Throws<InvalidOperationException>(() => child.AssertStart());
-        var launch = Fleet.StartInfo(one.Id);
-        Assert.Equal(one.Home, launch.Environment["CTI_HOME"]);
-        Assert.Equal(new[] { "CTI_HOME" }, launch.Environment.Keys.Where(k => k.StartsWith("CTI_")));
-        Assert.False(launch.Environment.ContainsKey("NODE_OPTIONS"));
-        Assert.False(launch.UseShellExecute);
+        var childEnv = ChildCliEnvironment(one.Id);
+        Assert.Equal(one.Home, childEnv["CTI_HOME"]);
+        Assert.Equal(new[] { "CTI_HOME" }, childEnv.Keys.Where(k => k.StartsWith("CTI_")));
+        Assert.False(childEnv.ContainsKey("NODE_OPTIONS"));
+        Assert.Equal(one.Get("LARKSUITE_CLI_CONFIG_DIR"), childEnv["LARKSUITE_CLI_CONFIG_DIR"]);
     }
+
+    private Dictionary<string, string?> ChildCliEnvironment(string id)
+    {
+        var env = new Dictionary<string, string?> { ["NODE_OPTIONS"] = "unexpected", ["CTI_HOME"] = Primary,
+            ["LARKSUITE_CLI_CONFIG_DIR"] = "primary", [DeepSeek.ProtectedKey] = "old", [DshModelAccess.ProtectedKey] = "old" };
+        BotFleet.ApplyChildEnvironment(env, Fleet.OpenView(id).Home(id));
+        return env;
+    }
+
+    [Fact]
+    public void HostedSwitcherDoesNotGrantSiblingOrPrimaryManagementToTheChild()
+    {
+        var parent = Fleet;
+        var one = parent.OpenView(Add());
+        var two = parent.OpenView(Add("claude", "助理"));
+        var list = parent.Switcher(one);
+        Assert.Equal(one.CurrentId, list.CurrentId);
+        Assert.False(list.CanManage);
+        Assert.Equal(3, list.Bots.Length);
+        Assert.Equal("default", parent.CurrentId);
+        Assert.Same(parent, parent.OpenView("default"));
+        Assert.Throws<InvalidOperationException>(() => one.OpenView("default"));
+        Assert.Throws<InvalidOperationException>(() => one.Switcher(two));
+        Assert.Throws<InvalidOperationException>(() => parent.Switcher(new BotFleet(Path.Combine(_dir, "unrelated"))));
+        Assert.Throws<InvalidOperationException>(() => parent.OpenView("../outside"));
+        Assert.Throws<InvalidOperationException>(() => parent.OpenView(new string('a', 32)));
+        Assert.Throws<InvalidOperationException>(() => one.Read(two.CurrentId));
+        Assert.Throws<InvalidOperationException>(() => one.SaveCurrent(two.Read(two.CurrentId)));
+        var request = JsonSerializer.SerializeToElement(new { id = two.CurrentId });
+        Assert.Equal(two.CurrentId, MainForm.FleetRequest("botFleet.open", request, true, true, true)["id"]);
+        Assert.Throws<InvalidOperationException>(() => MainForm.FleetRequest("botFleet.open", request, true, true));
+        Assert.Throws<InvalidOperationException>(() => MainForm.FleetRequest("botFleet.open", request, false, true, true));
+        Assert.Throws<InvalidOperationException>(() => MainForm.FleetRequest("botFleet.create",
+            JsonSerializer.SerializeToElement(new { name = "额外", harness = "codex" }), true, true, true));
+    }
+
+    [Fact]
+    public void PrimaryMemoryCannotScanManagedBotsAndChildCannotBorrowPrimaryMemory()
+    {
+        Directory.CreateDirectory(Primary);
+        var fleet = Fleet;
+        var child = fleet.OpenView(Add());
+        var bot = fleet.Read(BotFleet.DefaultId);
+        var folder = Path.Combine(Primary, "bot-instances");
+        foreach (var path in new[] { Primary, _dir, Path.GetPathRoot(Primary)!, folder, Path.Combine(folder, "other"),
+            child.Read(child.CurrentId).Get("CTI_MEMORY_REPO_DIR") })
+        {
+            bot.Set("CTI_MEMORY_REPO_DIR", path);
+            Assert.Throws<InvalidOperationException>(() => fleet.SaveCurrent(bot));
+        }
+        Assert.False(File.Exists(Path.Combine(Primary, "config.env")));
+        fleet.ValidateMemoryRoot(folder + "-notes");
+        Assert.Throws<InvalidOperationException>(() => child.ValidateMemoryRoot(Path.Combine(_dir, "primary-memory")));
+        File.WriteAllText(Path.Combine(Primary, "config.env"), $"CTI_MEMORY_REPO_DIR={folder}\n");
+        Assert.Throws<InvalidOperationException>(() => fleet.Read(BotFleet.DefaultId));
+    }
+
+    [Fact]
+    public async Task CliAndDaemonUseTheChildHomeWithoutInheritingTheParentEnvironment()
+    {
+        var child = Fleet.Read(Add());
+        var marker = "FLEET_PRIMARY_MARKER_" + Guid.NewGuid().ToString("N");
+        var script = $"process.stdout.write(JSON.stringify([process.env.CTI_HOME, process.env.LARKSUITE_CLI_CONFIG_DIR, !!process.env.{marker}]))";
+        var expected = new { Home = child.Home, Lark = child.Get("LARKSUITE_CLI_CONFIG_DIR") };
+        Environment.SetEnvironmentVariable(marker, "must-not-be-inherited");
+        try
+        {
+            var invocation = new RuntimeCliInvocation("node", ["-e", script], child.Home,
+                new Dictionary<string, string?> { ["CTI_HOME"] = child.Home }, 10000);
+            var cli = await RuntimeCliProcess.ExecuteAsync(invocation);
+            var daemon = await FileCaptureProcessRunner.RunAsync("node.exe", $"-e \"{script}\"", child.Home,
+                ChildCliEnvironment(child.Id), inheritEnvironment: false);
+            Assert.Equal(0, cli.ExitCode);
+            Assert.Equal(0, daemon.ExitCode);
+            foreach (var output in new[] { cli.Stdout, daemon.Stdout })
+            {
+                using var result = JsonDocument.Parse(output);
+                Assert.Equal(expected.Home, result.RootElement[0].GetString());
+                Assert.Equal(expected.Lark, result.RootElement[1].GetString());
+                Assert.False(result.RootElement[2].GetBoolean());
+            }
+        }
+        finally { Environment.SetEnvironmentVariable(marker, null); }
+    }
+
+    [Theory]
+    [InlineData("register", true, false, true)]
+    [InlineData("install", false, false, true)]
+    [InlineData("update", true, true, true)]
+    [InlineData("enable", false, false, true)]
+    [InlineData("disable", false, true, false)]
+    [InlineData("enable", true, false, false)]
+    [InlineData("restart", false, false, false)]
+    [InlineData("check", false, false, false)]
+    public void ChildActionsRemainLocal(string action, bool privateManifest, bool managedSkill, bool blocked)
+        => Assert.Equal(blocked, MainForm.SharedAction(action, privateManifest, managedSkill));
 
     [Fact]
     public void SetupRequiresUniqueApplicationPreservesExistingSecretAndRefusesStaleWrites()
@@ -226,7 +322,7 @@ public sealed class BotFleetTests : IDisposable
         var web = JsonSerializer.Serialize(Fleet.List());
         Assert.DoesNotContain(key, web);
         Assert.DoesNotContain(cipher, web);
-        Assert.DoesNotContain(DeepSeek.ProtectedKey, Fleet.StartInfo(first).Environment.Keys);
+        Assert.DoesNotContain(DeepSeek.ProtectedKey, ChildCliEnvironment(first).Keys);
         child.AssertStart();
         Configure(first, Account with { DeepSeekModel = "deepseek-v4-pro", Secret = "" });
         var pro = Fleet.Read(first);
@@ -281,7 +377,7 @@ public sealed class BotFleetTests : IDisposable
         var b = Fleet.Read(Add("claude", "另一个"));
         File.WriteAllLines(Path.Combine(a.Home, "config.env"), b.Lines);
         Assert.Throws<InvalidOperationException>(() => new BotFleet(a.Home));
-        Assert.Throws<InvalidOperationException>(() => Fleet.StartInfo(a.Id));
+        Assert.Throws<InvalidOperationException>(() => Fleet.OpenView(a.Id));
         Assert.Equal("unavailable", Fleet.List().Bots.Single(bot => bot.Id == a.Id).Revision);
         Assert.Equal("另一个", Fleet.List().Bots.Single(bot => bot.Id == b.Id).Name);
         Assert.Throws<InvalidOperationException>(() => Fleet.Edit(b.Id, b.Revision, "修改", "codex"));

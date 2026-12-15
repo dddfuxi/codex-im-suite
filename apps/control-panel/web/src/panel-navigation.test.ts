@@ -14,11 +14,11 @@ describe('panel navigation', () => {
     assert.deepEqual(panelNavigation[0].pages, ['overview', 'sessions', 'scheduledTasks', 'services', 'blueprint']);
     assert.deepEqual(panelNavigation[1].pages, ['botFleet', 'architecture', 'prompts', 'memory']);
     assert.deepEqual(panelNavigation[2].pages, ['skills', 'mcp', 'modelsPlugins']);
-    assert.deepEqual(panelNavigation[3].pages, ['permissions', 'release', 'logs', 'settings']);
+    assert.deepEqual(panelNavigation[3].pages, ['permissions', 'logs', 'settings']);
   });
 
   it('keeps extension deep links and exposes the fleet only on the local desktop', () => {
-    assert.equal(dailyPages.filter(page => panelPageAvailable(page, false)).length, 6);
+    assert.equal(dailyPages.filter(page => panelPageAvailable(page, false)).length, 8);
     assert.equal(panelPageAvailable('botFleet', false), false);
     assert.ok(dailyPages.includes('botFleet') && panelPageAvailable('botFleet', true));
     assert.equal(initialPanelMode('daily', resolvePageId('#botFleet')), 'daily');
@@ -27,6 +27,8 @@ describe('panel navigation', () => {
     assert.equal(initialPanelMode(null, 'overview'), 'daily');
     assert.equal(initialPanelMode('professional', 'sessions'), 'professional');
     assert.deepEqual(panelNavigation.flatMap(group => [...group.pages]).sort(), Object.keys(panelPageMeta).sort());
+    assert.ok(dailyPages.includes('services') && dailyPages.includes('memory'));
+    assert.equal(resolvePageId('#release'), 'overview');
     assert.equal(resolvePageId('constructor'), 'overview');
   });
 

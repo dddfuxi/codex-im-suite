@@ -15,6 +15,26 @@ public sealed class BridgePanelStatusTests
     };
 
     [Fact]
+    public void ConnectionDoesNotImplyReceiptAndOldOrFutureMessagesAreNotCurrent()
+    {
+        var audit = ConnectedAudit();
+        audit.StartedAt = Now.AddMinutes(-1).ToString("o");
+        BridgePanelStatusSnapshot Read() => BridgePanelStatus.Create(RunningStatus(), audit, true, Now);
+        var fresh = Read();
+        Assert.Null(fresh.LastMessageEventAt);
+        audit.FeishuWs!.LastEventType = "im.message.receive_v1";
+        audit.FeishuWs.LastEventAt = Now.AddMinutes(-2).ToString("o");
+        Assert.Null(Read().LastMessageEventAt);
+        audit.FeishuWs.LastEventAt = Now.AddMinutes(1).ToString("o");
+        Assert.Null(Read().LastMessageEventAt);
+        audit.FeishuWs.LastEventAt = Now.ToString("o");
+        Assert.Equal(audit.FeishuWs.LastEventAt, Read().LastMessageEventAt);
+        Assert.NotEqual(fresh.ChangeKey, Read().ChangeKey);
+        audit.RunId = "old";
+        Assert.Null(Read().LastMessageEventAt);
+    }
+
+    [Fact]
     public void DeadProcessCannotBeShownAsRunningBecauseOfOldConnectedAudit()
     {
         var snapshot = BridgePanelStatus.Create(RunningStatus(), ConnectedAudit(), false, Now);

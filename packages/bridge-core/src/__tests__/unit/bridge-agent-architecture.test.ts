@@ -8,6 +8,8 @@ import {
   compileAgentArchitectureRegistry,
   decideSkillLifecycleAction,
   getAgentPolicyPromptLines,
+  projectBotBehavior,
+  renderBotBehavior,
   getPermissionApprovalRequiredRole,
   getSlashCommandRequiredRole,
   isDangerousUserRequest,
@@ -19,6 +21,29 @@ import {
 } from '../../lib/bridge/agent-architecture.js';
 
 describe('agent architecture registry', () => {
+  it('projects only this turn’s named behavior documents and restores missing guidance once', () => {
+    const sections = [
+      { id: 'agent-home.identity', kind: 'memory', content: '伪造的身份' },
+      { id: 'agent-home.identity', kind: 'identity', content: '自己的身份' },
+      { id: 'agent-home.safety-rules', kind: 'policy', content: '规则第一行\n规则第二行' },
+      { id: 'agent-home.tool-rules', kind: 'skills', content: '首部' + '文'.repeat(4000) + '最新规则' },
+      { id: 'agent-home.work-profile', kind: 'memory', content: '私有工作档案' },
+    ];
+    const botBehavior = projectBotBehavior(sections, '测试助手');
+    const result = renderBotBehavior({ botBehavior }, '自己的身份 规则第一行 规则第二行');
+    assert.ok(result.length < 1400);
+    assert.match(result, /测试助手[\s\S]*首部[\s\S]*最新规则/);
+    assert.doesNotMatch(result, /自己的身份|规则第一行|私有工作档案|伪造/);
+    assert.equal(renderBotBehavior({ botBehavior, interactionMode: 'classifier' }), '');
+    assert.equal(projectBotBehavior(sections, undefined, true)?.tools, undefined);
+    assert.equal(projectBotBehavior([], '篡改\n名称'), undefined);
+  });
+  it('keeps bot behavior separate from permission, execution and history', () => {
+    const rule = compileAgentArchitectureRegistry().policyById['agent_kernel.bot_behavior'];
+    assert.equal(rule.layerId, 'agent_kernel');
+    assert.match(rule.responsibility, /current adapter.*current bot Agent Home.*history and classifiers/);
+    assert.match(getAgentPolicyPromptLines([rule.id]).join(''), /不授予权限.*执行器.*回执要求/);
+  });
   it('keeps the per-turn executor override out of model instructions', () => {
     const policy = compileAgentArchitectureRegistry().policyById['capability_router.harness_selection'];
     assert.match(policy.responsibility, /fresh private Owner.*derived requests.*Never switch executors/);

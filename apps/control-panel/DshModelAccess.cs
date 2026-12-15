@@ -178,7 +178,7 @@ internal sealed partial class MainForm
             if (clear.Checked) key.Clear();
             key.Enabled = !clear.Checked;
         };
-        var save = new Button { Text = "保存", DialogResult = DialogResult.OK, Left = 436, Top = 196, Width = 98, Height = 34 };
+        var save = new Button { Text = "保存", Left = 436, Top = 196, Width = 98, Height = 34 };
         var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Left = 326, Top = 196, Width = 98, Height = 34 };
         dialog.Controls.AddRange([
             new Label { Left = 20, Top = 14, Width = 515, Height = 69,
@@ -190,12 +190,18 @@ internal sealed partial class MainForm
         ]);
         dialog.AcceptButton = save;
         dialog.CancelButton = cancel;
-        try
+        save.Click += (_, _) =>
         {
-            if (dialog.ShowDialog(this) == DialogResult.OK && DshModelAccess.Configure(bot, key.Text, clear.Checked))
-                _fleet.SaveCurrent(bot);
-        }
-        finally { key.Clear(); }
+            try
+            {
+                if (DshModelAccess.Configure(bot, key.Text, clear.Checked)) _fleet.SaveCurrent(bot);
+                CompleteLocalEditor(dialog);
+            }
+            catch (InvalidOperationException ex) { LocalEditorError(dialog, ex.Message); }
+            catch { LocalEditorError(dialog, "保存失败，请刷新并核对机器人的配置。"); }
+        };
+        try { await ShowEditorAsync(dialog); }
+        finally { if (!key.IsDisposed) key.Clear(); }
         LoadConfig();
         return GetSettingsSnapshot();
     }

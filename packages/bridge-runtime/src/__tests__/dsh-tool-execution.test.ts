@@ -96,6 +96,25 @@ test('DSH plans a real scoped read and receives only the paired tool result befo
   assert.deepEqual(result.frames('result'), [{ usage: { input_tokens: 14, output_tokens: 8 } }]);
 });
 
+test('DSH keeps each bot’s own rules through planning and completion without carrying unrelated memory', async () => {
+  const chats = ['甲', '乙'].map(async bot => {
+    const botBehavior = { displayName: bot + '助手', identity: bot + '的身份', safety: bot + '的准则', tools: bot + '的工具规则' };
+    const result = await chat(prompt => prompt.includes(probe) ? finish(bot + '完成') : read(), {
+      sessionId: 'bot-' + bot, turnId: 'turn-' + bot, botBehavior,
+      systemPrompt: '非本轮行为的私有资料\n\n' + Object.values(botBehavior).join('\n\n'),
+      conversationHistory: [{ role: 'user', content: '旧会话的私有消息' }],
+    });
+    assert.equal(result.prompts.length, 2);
+    for (const prompt of result.prompts) {
+      for (const text of Object.values(botBehavior)) assert.equal(prompt.split(text).length, 2);
+      assert.doesNotMatch(prompt, /私有资料|私有消息/);
+      assert.ok(!prompt.includes(bot === '甲' ? '乙助手' : '甲助手'));
+    }
+    assert.ok(result.output.includes(bot + '完成'));
+  });
+  await Promise.all(chats);
+});
+
 test('DSH cannot read out of bounds, use a text-only turn for dispatch or edit a read-only workspace', async () => {
   const blocked = await chat(() => read('../outside.txt'));
   assert.equal(blocked.prompts.length, 1);

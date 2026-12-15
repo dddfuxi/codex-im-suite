@@ -40,6 +40,8 @@ internal static class RuntimeCliProcess
             },
         };
         if (!invocation.InheritEnvironment) process.StartInfo.Environment.Clear();
+        else if (invocation.Environment.TryGetValue("CTI_HOME", out var home) && BotFleet.IsChildHome(home))
+            BotFleet.ApplyChildEnvironment(process.StartInfo.Environment, home!);
         foreach (var argument in invocation.Arguments) process.StartInfo.ArgumentList.Add(argument);
         foreach (var (key, value) in invocation.Environment)
         {

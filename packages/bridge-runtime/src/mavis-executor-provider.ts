@@ -36,6 +36,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { renderBotBehavior } from 'claude-to-im/architecture';
 
 import type {
   LLMProvider,
@@ -370,10 +371,11 @@ function buildTurnPrompt(params: StreamChatParams): string {
         '- 生成产物不得默认写入项目工作区。只有当前用户明确要求修改该项目源码或资产时，才允许编辑项目内容。',
       ].join('\n')
     : '';
-  const userRequest = priorityTurnContext
+  const behavior = renderBotBehavior(params);
+  const userRequest = priorityTurnContext || behavior
     ? `Current user request:\n${params.prompt || ''}`
     : params.prompt || '';
-  return [priorityTurnContext, artifactBoundary, userRequest]
+  return [behavior, priorityTurnContext, artifactBoundary, userRequest]
     .filter((part) => part.trim())
     .join('\n\n');
 }

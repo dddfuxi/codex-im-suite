@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { describeProviderTerminalFailure, describeWorkspaceReviewAvailability, formatPriorityTurnContext, type CodexOssFailure, type CompatibleApiFailure, type LLMProvider, type RuntimeMcpFailure, type StreamChatParams } from 'claude-to-im/host';
 import { buildProviderInputEvidenceReceipt } from 'claude-to-im/evidence';
-import { PROVIDER_ATTACHMENT_DATA_RULE } from 'claude-to-im/architecture';
+import { PROVIDER_ATTACHMENT_DATA_RULE, renderBotBehavior } from 'claude-to-im/architecture';
 import type { Config } from './config.js';
 import type { DeepSeekGrant, DshGrant } from './deepseek.js';
 import type { DshFailure } from 'claude-to-im/host';
@@ -1726,15 +1726,21 @@ export class CodexLocalCliProvider implements LLMProvider {
     replaceSystemPrompt?: boolean;
   }): Promise<{ text: string; usage: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } | null }> {
     throwIfCancelled(input.params);
+    // Tool planners have a separate contract and history. Keep only this bot's
+    // narrow behavior projection when replacing the ordinary system prompt.
+    const instructions = [
+      input.replaceSystemPrompt ? renderBotBehavior(input.params) : input.params.systemPrompt,
+      input.systemPromptAppend,
+    ].filter(Boolean).join('\n\n');
     if (this.dsh) {
       if (input.attachments || input.params.files?.length) throw new Error('DeepSeek Harness 暂不支持附件。');
       const restricted = input.params.interactionMode === 'classifier' || input.params.interactionMode === 'response_only';
       const prompt = input.replaceSystemPrompt
-        ? [input.systemPromptAppend, formatPriorityTurnContext(input.params.priorityTurnContext),
+        ? [instructions, formatPriorityTurnContext(input.params.priorityTurnContext),
           'Current user request:\n' + input.promptOverride].filter(Boolean).join('\n\n')
         : buildTurnPrompt({
         ...input.params, prompt: input.promptOverride,
-        systemPrompt: [input.params.systemPrompt, input.systemPromptAppend].filter(Boolean).join('\n\n'),
+        systemPrompt: instructions,
         conversationHistory: restricted ? [] : input.params.conversationHistory,
         sdkSessionId: undefined, forceFreshThread: true,
       });
@@ -1751,13 +1757,10 @@ export class CodexLocalCliProvider implements LLMProvider {
     }
     if (this.adapter.inferenceTransport === 'chat_completions') {
       const restricted = input.params.interactionMode === 'classifier' || input.params.interactionMode === 'response_only';
-      const baseSystemPrompt = input.replaceSystemPrompt
-        ? input.systemPromptAppend || ''
-        : [input.params.systemPrompt, input.systemPromptAppend].filter(Boolean).join('\n\n');
       const textAttachments = input.attachments?.textFiles;
       const binaryParts = input.attachments?.binaryParts;
       const containsDocuments = textAttachments?.length || binaryParts?.some((part) => part.type === 'file');
-      const systemPrompt = [baseSystemPrompt, containsDocuments ? PROVIDER_ATTACHMENT_DATA_RULE : ''].filter(Boolean).join('\n\n');
+      const systemPrompt = [instructions, containsDocuments ? PROVIDER_ATTACHMENT_DATA_RULE : ''].filter(Boolean).join('\n\n');
       const priorityContext = formatPriorityTurnContext(input.params.priorityTurnContext);
       const userText = [priorityContext, input.promptOverride,
         textAttachments?.length ? `本轮文本附件（JSON 数据）：\n${JSON.stringify(textAttachments)}` : '',
@@ -1812,7 +1815,7 @@ export class CodexLocalCliProvider implements LLMProvider {
       const spawnCommand = executable ?? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
       const spawnArgs = usesCmd ? ['/d', '/s', '/c', quoteWindowsCommandLine(command.command, args)] : args;
       const textFiles = input.attachments?.textFiles;
-      const systemPrompt = [!input.replaceSystemPrompt ? input.params.systemPrompt : undefined, input.systemPromptAppend,
+      const systemPrompt = [instructions,
         textFiles?.length ? PROVIDER_ATTACHMENT_DATA_RULE : undefined].filter(Boolean).join('\n\n');
       const userPrompt = [input.promptOverride.trim(), textFiles?.length ? `本轮文本附件（JSON 数据）：\n${JSON.stringify(textFiles)}` : undefined]
         .filter(Boolean).join('\n\n');

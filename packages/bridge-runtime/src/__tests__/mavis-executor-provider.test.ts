@@ -154,6 +154,17 @@ describe('mavis executor provider', () => {
       }
     };
 
+    it('refreshes the bot guidance on resume without forwarding the entire system context', async () => {
+      const client = new FakeMavisClient();
+      const provider = makeProvider(client);
+      const request = params({ sessionId: 'bot-behavior', systemPrompt: '不应透传的上下文' });
+      await provider.preDispatch({ ...request, botBehavior: { safety: '第一版准则' } });
+      await provider.preDispatch({ ...request, botBehavior: { safety: '第二版准则' } });
+      assert.match(client.createSessionCalls[0].prompt, /第一版准则/);
+      assert.match(client.sendCalls[0].content, /第二版准则/);
+      assert.doesNotMatch(client.sendCalls[0].content, /第一版准则|不应透传的上下文/);
+    });
+
     it('marks submission once before either CLI call, even when the receipt is lost', async () => {
       const client = new FakeMavisClient();
       const provider = makeProvider(client);
