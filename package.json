@@ -16,6 +16,7 @@
     "check:packages": "npm run typecheck:contracts && npm --workspace packages/contracts run build && npm run test:contracts && npm --workspace packages/bridge-core run build && npm run test:core && node packages/bridge-runtime/scripts/build-windows-isolation.mjs && node packages/bridge-runtime/scripts/build-isolated-mcp.mjs && npm --workspace packages/bridge-runtime run typecheck && npm run test:runtime && npm --workspace packages/bridge-runtime run build && npm --workspace apps/control-panel/web test && npm --workspace apps/control-panel/web run build",
     "build": "powershell -ExecutionPolicy Bypass -File ./scripts/build-packages.ps1",
     "snapshot:dev": "node scripts/inventory-development-changes.mjs --snapshot",
+    "archive:release": "node scripts/archive-release.mjs",
     "test:contracts": "npm --workspace @codex-im-suite/contracts test",
     "typecheck:contracts": "npm --workspace @codex-im-suite/contracts run typecheck",
     "test:core": "npm --workspace packages/bridge-core test",

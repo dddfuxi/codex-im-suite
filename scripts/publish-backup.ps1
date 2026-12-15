@@ -55,8 +55,9 @@ function Test-GitLfsAvailable {
 function Test-RepoUsesGitLfs {
     Push-Location $suiteRoot
     try {
-        $tracked = @(& git lfs ls-files --all --name-only 2>$null)
-        return ($LASTEXITCODE -eq 0 -and $tracked.Count -gt 0)
+        $tracked = @(& git lfs ls-files --name-only HEAD 2>$null)
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the current LFS file list.' }
+        return ($tracked.Count -gt 0)
     }
     finally {
         Pop-Location
@@ -103,7 +104,7 @@ function Sync-GitLfsBeforePush {
     }
 
     Write-Host "syncing Git LFS objects to remote '$remote' before git push..."
-    & git lfs push $remote --all
+    & git lfs push $remote HEAD
     if ($LASTEXITCODE -ne 0) {
         throw "git lfs push failed ($LASTEXITCODE)"
     }
@@ -389,10 +390,27 @@ function Write-PublishSummaryFiles {
     }
 }
 
-& (Join-Path $scriptDir 'package-release.ps1') -NoForceUpdate:$NoForceUpdate
+function Assert-SourceIndex {
+    $localOnly = @('release/', '.codex/config.toml', 'speech-clone-live-test.ogg', '$null')
+    $privateFiles = @(& git ls-files -- @localOnly)
+    if ($LASTEXITCODE -ne 0 -or $privateFiles.Count -ne 0) {
+        throw 'The source index must exclude generated releases and private local files.'
+    }
+    $ignored = @(& git check-ignore -- @localOnly)
+    if ($LASTEXITCODE -ne 0 -or $ignored.Count -ne $localOnly.Count) {
+        throw 'Local file exclusions are incomplete; review .gitignore before backup publishing.'
+    }
+}
 
 Push-Location $suiteRoot
 try {
+    Assert-SourceIndex
+    & git diff --cached --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Review existing staged changes before backup publishing.' }
+    & (Join-Path $scriptDir 'package-release.ps1') -NoForceUpdate:$NoForceUpdate
+    & node (Join-Path $scriptDir 'archive-release.mjs')
+    if ($LASTEXITCODE -ne 0) { throw 'Release archive failed; source was not committed.' }
+
     $changedBeforeAdd = Get-ChangedLines
     $fallbackSummary = Get-PublishSummary -Lines $changedBeforeAdd
     $diffSnippet = Get-DiffSnippet
@@ -407,16 +425,24 @@ try {
 
     Write-PublishSummaryFiles -Summary $summary
 
-    git add .
-    if (-not (git diff --cached --quiet)) {
+    Assert-SourceIndex
+    & git diff --cached --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'The index changed while packaging; review staged changes.' }
+    & git add -- .
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to stage source changes.' }
+    Assert-SourceIndex
+    & git diff --cached --quiet
+    if ($LASTEXITCODE -eq 1) {
         if ([string]::IsNullOrWhiteSpace($summary.Body)) {
             git commit -m $summary.Subject
         } else {
             git commit -m $summary.Subject -m $summary.Body
         }
-    }
+        if ($LASTEXITCODE -ne 0) { throw 'Source commit failed.' }
+    } elseif ($LASTEXITCODE -ne 0) { throw 'Cannot inspect staged source changes.' }
     Sync-GitLfsBeforePush
     git push
+    if ($LASTEXITCODE -ne 0) { throw 'Source push failed.' }
 }
 finally {
     Pop-Location

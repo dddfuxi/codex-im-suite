@@ -8,6 +8,8 @@ flowchart LR
     Dev --> Scratch[scratch 临时构建和隔离夹具]
     Dev --> Archive[archive 受审前像、候选与回执]
     Archive --> Snap[source-snapshots 按版本保存工作树差异]
+    Release[release 生成目录] -->|两份发行指纹批次一致| Artifacts[release-artifacts 分发文件与 SHA-256 清单]
+    Archive --> Artifacts
     Archive -->|校验固定前像和源码| Prepare[受审候选脚本]
     Legacy[旧 tmp 同版材料] -->|仅该版本归档目录不存在且脚本显式允许| Prepare
     Prepare -->|独占新建或确认字节一致| Archive
@@ -15,7 +17,9 @@ flowchart LR
 
 `scripts/lib/development-paths.mjs` 由 Node 生成器和 PowerShell 的 `scripts/development-path.mjs` 入口共用，按物理仓库根分区。Windows 使用 `%LOCALAPPDATA%\CodexImSuite\development\<id>`。拒绝仓内根、目录重定向、越界和非普通输入。已有版本归档目录时，缺件不借用旧目录。旧专用部署的临时目录校验及更新中心独立的包、备份、回退规则不变；历史回执内绝对路径仅记录当时位置，迁移后通过对应目录映射查找。运行版与 `CTI_HOME` 均不依赖开发归档。
 
-`scripts/inventory-development-changes.mjs` 以只读 Git 命令采集当前分支、HEAD、暂存索引指纹和工作树差异。发布目录和待判断项只列状态；快照仅复制选定开发文件的当前工作树字节，逐文件复核并重读 Git 状态，最后写完成清单。该快照不提供发布或自动恢复权限。
+`scripts/inventory-development-changes.mjs` 以只读 Git 命令采集当前分支、HEAD、暂存索引指纹和工作树差异。快照仅复制选定开发文件的当前工作树字节，逐文件复核并重读 Git 状态，最后写完成清单。该快照不提供发布或自动恢复权限。
+
+源码树保留项目 hooks 和 `.codex/config.example.toml`；个人配置、指定本机样本和 `release/` 不参与源码提交。`scripts/archive-release.mjs` 只接受固定分发路径，复核 portable 与 installer payload 指纹的角色与批次后，将 ZIP、便携指纹和 installer 目录复制到新目录。拒绝链接，比较源与副本 Hash，并重读源目录清单，最后写 `manifest.json`。这证明存档时的文件内容，不验证 ZIP 内部、发行完整性或当前运行版本。
 
 ### 3.5 多机器人与执行后端
 
@@ -2397,14 +2401,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\publish-backup.ps1
 - 构建控制面板。
 - 用开发版生成 live skill。
 - 组装 portable。
-- 生成 `release\codex-im-suite-portable.zip` 便携分发包；zip 通过 Git LFS 跟踪 `release/*.zip`，避免超过 GitHub 普通 Git blob 上限。
+- 生成 `release\codex-im-suite-portable.zip` 便携分发包；整个生成目录独立于 Git。
 - 组装 installer。
 - 完整 Windows 发布通过 `scripts/shared.ps1` 的 Runtime 文件清单检查 daemon、模型 API CLI、隔离自检 CLI、隔离 MCP worker 及原生 Host 的四个文件。portable 和 installer 在覆盖旧目录前检查输入，并在写发布指纹前检查复制结果；完整 live 同步在检查构建输出后才停止目标进程，复制后复验。分叉体检把缺件与 Hash 不一致分开报告，源和目标一起缺件时也会失败。仅面板或已有窄同步不执行完整 Runtime 发布检查，文件齐备也不代表服务已经启动或通过真实端点验收。
 - 执行发布前分叉体检，比较开发版、live skill、portable、installer payload 的关键文件 hash、manifest、构建时间、commit 和 `.suite-release.json` 指纹。
+- 分叉体检成功后先执行本机分发文件存档，失败时不进入源码提交。
 - 生成 `publish-summary.md`。
 - 追加 `release-notes.md`。
-- git add / commit。
-- 在普通 `git push` 前按上游 remote 自动执行 Git LFS 预同步；只要仓库中存在 LFS 跟踪文件，就先补传缺失对象，避免发布产物已入库但远端缺少 LFS blob 时被 GitHub 预接收钩子拒绝。
+- 本机备份发布启动前拒绝已有暂存内容；暂存源码时排除发布目录、个人配置与指定本机样本，提交前复核索引。
+- 如果当前提交仍有 LFS 文件，仅对 HEAD 执行预同步，不遍历所有分支的历史 ZIP。
 - git push。
 
 主干发布预检：
@@ -2443,12 +2448,15 @@ flowchart TD
   DevTree --> ArchCheck[update-architecture-docs.ps1]
   BuildPackages --> Assemble[assemble-portable.ps1]
   Assemble --> Portable[release/portable]
-  Portable --> Zip[portable zip via Git LFS]
+  Portable --> Zip[本机便携 ZIP]
   Portable --> Installer[Windows installer]
   LiveRuntime --> ForkHealth[test-release-fork-health.ps1]
   Portable --> ForkHealth
   Installer --> ForkHealth
-  ForkHealth --> PublishSummary[publish-summary.md]
+  ForkHealth -->|本机备份| LocalArchive[archive-release.mjs]
+  Zip --> LocalArchive
+  LocalArchive --> PublishSummary[publish-summary.md]
+  ForkHealth -->|主干预检| PublishSummary
   DevTree --> MainPreflight[prepare-main-release.ps1]
   MainPreflight --> ValidateManifest
   MainPreflight --> ArchCheck

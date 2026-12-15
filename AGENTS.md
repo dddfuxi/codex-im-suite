@@ -426,6 +426,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-architecture-docs.ps1
 
 ## 10. 提交与发布
 
+- 开发基线使用 `dev/<版本号>`，不代替稳定发行标签或运行版验收。Git 只保留项目级 hooks 和配置样例；不得提交 `.codex/config.toml`、根目录 `speech-clone-live-test.ogg`、`$null` 或 `release/`。分发件用 `npm run archive:release` 按原批次独立保存，以末尾生成的 `manifest.json` 核验副本；不要用 Git 历史覆盖本机发布目录或使用归档代替发布门禁。
 - 开发缓存必须按物理工作树分开。新构建、验收、日志与独立状态副本用 `node scripts/development-path.mjs scratch`，受审前像、候选和回执用 `node scripts/development-path.mjs archive`。新任务使用新的子目录。不得在仓库 `tmp/` 下创建新的日常构建或把该目录做成链接；旧部署流程强制绑定原暂存路径的仍按原门禁。不得按忽略规则、时间或名字批量清理旧目录、联接、工具清单依赖、用户产物和回滚证据。
 - 阶段性开发快照使用 `npm run snapshot:dev -- <版本号>`，确认新目录中已生成 `inventory.json`，不把工作树快照当作 Git 提交、暂存备份、可发布包或线上版本。不得从快照整树覆盖项目。
 - 不要自动提交或推送，除非用户明确要求。

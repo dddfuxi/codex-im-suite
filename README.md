@@ -156,7 +156,7 @@ stdio MCP 隔离配置在 `config/mcp.d` 的服务 manifest 增加可选 `isolat
 
 ## 项目内 Git 会话存档
 
-本仓库启用了项目内 Git 会话存档，用于把 Codex/AI 维护过程和 Git commit 关联留痕。安装入口只写当前仓库的 `.git/config`：
+本仓库支持项目内 Git 会话存档，用于把 Codex/AI 维护过程和 Git commit 关联留痕。Git 配置仅作用于当前仓库。新工作树可参考 [配置样例](./.codex/config.example.toml) 启用 hooks；已有 `.codex/config.toml` 请保留个人设置，按样例核对 `[features]`，安装脚本不会用模板覆盖它。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install-git-session-archive.ps1
@@ -170,8 +170,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-git-session-archive.p
 
 - 开发入口收口到本仓库，不再依赖散落在外部目录的历史副本。
 - 运行版 live skill 可以从本仓库同步生成。
-- 本机备份发布继续先同步、构建、打包，再提交和推送，保证 GitHub 备份与可运行产物一致。
-- 本机备份发布在 `git push` 前会自动执行 Git LFS 预同步；只要仓库里存在 LFS 跟踪文件，就会先向目标 remote 补传缺失对象，避免发布产物已提交但远端缺少 LFS blob 时被 GitHub 预接收钩子拒绝。
+- 本机备份发布先构建、同步、打包和检查，再把分发文件存到本机独立目录，GitHub 保存源码和发布摘要。只有当前提交仍含 LFS 文件时才针对当前分支预同步。
 - `main` 主干发布先做协议校验、架构检查和可复现打包，不把本机 live skill 当作主干事实来源。
 
 ## 本次大更新
@@ -344,7 +343,9 @@ npm run snapshot:dev -- 3.5.0
 
 Windows 路径为 `%LOCALAPPDATA%\CodexImSuite\development\<工作树标识>\`。临时构建、验收副本和调试日志放 `scratch`，需保留的前像、候选与回执放 `archive`。历史记录的 `tmp/suite…` 优先按外部 `archive/suite…` 同名查找。旧专用部署仍要求真实仓库内的固定暂存目录；不要把整个 `tmp` 做成链接或整批删除。目录被 Git 忽略不表示可以清除。
 
-快照在 `archive/source-snapshots/<版本号>-<时间>/`。先看 `inventory.md`，按需要取出 `source/` 里的文件，与原项目对比后再恢复；只有生成 `inventory.json` 才算完成。快照只记录相对 HEAD 的开发改动和未跟踪开发文件；发布产物、待判断项、删除项仅记状态。它不保存暂存区的独立副本，也不会提交、推送或切换运行版。
+快照在 `archive/source-snapshots/<版本号>-<时间>/`。先看 `inventory.md`，按需要取出 `source/` 里的文件，与原项目对比后再恢复；只有生成 `inventory.json` 才算完成。快照只记录 Git 可见的开发改动和未跟踪开发文件；待判断项和删除项仅记状态。它不保存暂存区的独立副本，也不会提交、推送或切换运行版。
+
+开发基线用 `dev/<版本号>` 标签定位，稳定发行保留 `v<版本号>`。本机 Codex 配置、根目录语音联调样本和 `$null` 文件不随源码提交。切换到仍跟踪这些路径或 `release/` 的旧版本时，请用独立工作树，避免旧文件覆盖本地副本。
 
 ### 旧上传缓存与测试夹具
 
@@ -504,7 +505,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-packages.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 ```
 
-`release\codex-im-suite-portable.zip` 是便携版分发包，体积通常超过 GitHub 普通 Git 单文件 100MB 限制；仓库使用 Git LFS 跟踪 `release/*.zip`，首次克隆或发布前请确认本机已安装并启用 `git lfs`。
+`release/` 是本机生成目录。要在下次打包前保留这一批文件，运行 `npm run archive:release`。命令只复制便携 ZIP、便携版指纹和完整安装目录（含载荷），在 `archive/release-artifacts/<批次>/<时间和随机后缀>/` 保存独立副本。核对 `manifest.json` 中的相对路径、大小和 SHA-256；没有清单的副本不完整。此操作不构建、不上传、不更新运行版。历史提交中的 ZIP 仍可能需要 Git LFS。
 
 完整 Windows 发布要求 Runtime 带齐 daemon、两个模型与隔离诊断入口、隔离 MCP worker 和原生 Host 的发布文件。portable、installer 和完整 live 同步都会在覆盖已有目标前检查输入；缺件请重建 Runtime 后再打包。仅同步面板不会更新 Runtime。
 

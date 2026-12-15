@@ -118,7 +118,6 @@ function Write-CodexHooks {
   $agentsPath = Join-Path $codexPath 'agents'
   New-Item -ItemType Directory -Force -Path $codexPath | Out-Null
   New-Item -ItemType Directory -Force -Path $agentsPath | Out-Null
-  Set-Utf8NoBomContent -Path (Join-Path $codexPath 'config.toml') -Value "[features]`nhooks = true`n"
 
   $resolveProjectTools = 'repo=$(git rev-parse --show-toplevel 2>/dev/null || pwd); entire="$repo/.codex-tools/bin/entire.exe"; if [ ! -f "$entire" ]; then entire="$repo/.codex-tools/bin/entire"; fi'
   $codexHookPrefix = "$resolveProjectTools; if [ -f " + '"$entire"' + ' ]; then "$entire" hooks codex'
@@ -170,6 +169,22 @@ Keep answers concise and evidence-based.
 $repoRoot = Get-RepoRoot
 $config = Read-ArchiveConfig -RepoRoot $repoRoot
 
+# Entire can edit the project TOML during enable. An existing local file must
+# already satisfy its exact feature-line check; never replace personal settings.
+$codexDir = Join-Path $repoRoot '.codex'
+$localToml = Join-Path $codexDir 'config.toml'
+foreach ($item in @($codexDir, $localToml)) {
+  if ((Test-Path -LiteralPath $item) -and ((Get-Item -Force -LiteralPath $item).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Refusing a redirected Codex configuration path.'
+  }
+}
+if (Test-Path -LiteralPath $localToml) {
+  $lines = @(Get-Content -LiteralPath $localToml -Encoding UTF8 | ForEach-Object { $_.Trim() })
+  if ($lines -cnotcontains 'hooks = true' -or $lines -ccontains 'codex_hooks = true') {
+    throw 'Preserving existing .codex/config.toml. Review [features] against .codex/config.example.toml before installing hooks.'
+  }
+}
+
 if ($config.scope.gitConfigScope -ne 'local') {
   throw 'Only local Git config is allowed for this installer.'
 }
@@ -182,6 +197,9 @@ New-Item -ItemType Directory -Force -Path $hooksPath | Out-Null
 git config --local core.hooksPath $config.scope.hooksPath
 
 & $binaryPath enable --agent codex --project --skip-push-sessions --no-init-repo --telemetry=false --force | Write-Host
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $localToml -PathType Leaf)) {
+  throw 'Entire failed to enable project hooks.'
+}
 
 $entireSettingsPath = Join-Path $repoRoot '.entire/settings.json'
 $entireSettings = Get-Content -LiteralPath $entireSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json

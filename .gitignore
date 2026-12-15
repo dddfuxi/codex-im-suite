@@ -38,8 +38,12 @@ Thumbs.db
 input/
 output/
 
-# Release working dirs
-release/artifacts/
-release/portable/packages/*/dist/
+# Per-checkout settings and local test inputs (keep shared hooks and examples)
+/.codex/config.toml
+/speech-clone-live-test.ogg
+/$null
+
+# Generated packages have their own release archive, never stage them as source.
+/release/
 *.WebView2/
 

@@ -1,2 +1,1 @@
-release/*.zip filter=lfs diff=lfs merge=lfs -text
 scripts/isolated-git/* text eol=lf
