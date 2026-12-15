@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import type { StickerDeliveryEvidence } from 'claude-to-im/policy';
+import { readAgentHomeDocument, writeAgentHomeDocument } from '../agent-home-document.js';
 
 import { buildStickerSemanticHumanReadableProjections } from './human-readable-projection.js';
 import type {
@@ -102,7 +103,7 @@ interface LegacyStickerFile {
 }
 
 interface BeforeImage { filePath: string; existed: boolean; content: string }
-interface Mutation { filePath: string; content: string; kind: 'machine' | 'projection' }
+interface Mutation { filePath: string; content: string; kind: 'machine' | 'projection'; homeBefore?: string | null }
 
 const LOCK_STALE_MS = 10 * 60_000;
 
@@ -261,24 +262,40 @@ export function createStickerSemanticStore(options: StickerSemanticStoreOptions)
   const projectionMutations = (snapshot: StickerSemanticSnapshot): Mutation[] => {
     const masterIndexPath = path.join(memoryRoot, '记忆总索引.md');
     const memoryGuidePath = path.join(memoryRoot, '记忆库说明.md');
+    const masterBefore = readAgentHomeDocument(masterIndexPath);
+    const guideBefore = readAgentHomeDocument(memoryGuidePath);
     return buildStickerSemanticHumanReadableProjections({
       memoryRoot,
       snapshot,
-      masterIndexContent: fs.existsSync(masterIndexPath) ? fs.readFileSync(masterIndexPath, 'utf8') : '# 记忆总索引\n',
-      memoryGuideContent: fs.existsSync(memoryGuidePath) ? fs.readFileSync(memoryGuidePath, 'utf8') : '# 记忆库说明\n',
-    }).map((item) => ({ filePath: item.path, content: item.content, kind: 'projection' as const }));
+      masterIndexContent: masterBefore ?? '# 记忆总索引\n',
+      memoryGuideContent: guideBefore ?? '# 记忆库说明\n',
+    }).map((item) => ({
+      filePath: item.path, content: item.content, kind: 'projection' as const,
+      homeBefore: item.kind === 'master_index' ? masterBefore : item.kind === 'memory_guide' ? guideBefore : undefined,
+    }));
   };
 
   const commit = (machineMutations: Mutation[], projections: Mutation[]): void => {
     const all = [...machineMutations, ...projections];
     const before = captureBeforeImages(all);
+    const completed = new Set<string>();
     let phase: Mutation['kind'] = 'machine';
     try {
-      for (const mutation of machineMutations) fileOps.writeAtomic(mutation.filePath, mutation.content);
+      for (const mutation of machineMutations) {
+        fileOps.writeAtomic(mutation.filePath, mutation.content);
+        completed.add(mutation.filePath);
+      }
       phase = 'projection';
-      for (const mutation of projections) fileOps.writeAtomic(mutation.filePath, mutation.content);
+      for (const mutation of projections) {
+        if (mutation.homeBefore !== undefined && !options.fileOps) {
+          writeAgentHomeDocument(mutation.filePath, mutation.homeBefore, mutation.content);
+        } else {
+          fileOps.writeAtomic(mutation.filePath, mutation.content);
+        }
+        completed.add(mutation.filePath);
+      }
     } catch (error) {
-      restoreBeforeImages(before);
+      restoreBeforeImages(before.filter(image => completed.has(image.filePath)));
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(phase === 'projection' ? `projection_write_failed: ${message}` : `sticker_semantic_mutation_failed: ${message}`);
     }

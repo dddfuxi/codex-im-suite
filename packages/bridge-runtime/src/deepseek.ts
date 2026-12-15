@@ -5,9 +5,11 @@ import { unprotectCurrentUserText } from './mcp-credential-vault.js';
 
 export const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
 export const DEEPSEEK_SECRET = 'CTI_DEEPSEEK_API_KEY_DPAPI';
-export const isDeepSeekSecret = (name: string) => /^(?:CTI_)?DEEPSEEK_API_KEY(?:_DPAPI)?$/i.test(name);
-export function deepSeekCiphertext(env: ReadonlyMap<string, string>) {
-  const data = env.get(DEEPSEEK_SECRET);
+export const DSH_ENDPOINT = 'https://api.deepseek.com/anthropic/v1/messages';
+export const DSH_SECRET = 'CTI_DSH_API_KEY_DPAPI';
+export const isDeepSeekSecret = (name: string) => /^(?:CTI_)?(?:DEEPSEEK|DSH)_API_KEY(?:_DPAPI)?$/i.test(name);
+export function deepSeekCiphertext(env: ReadonlyMap<string, string>, field = DEEPSEEK_SECRET) {
+  const data = env.get(field);
   if (!data) return undefined;
   if (data.length > 32768 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(data) || Buffer.from(data, 'base64').toString('base64') !== data) {
     throw new Error('未执行：DeepSeek 密钥记录无效，请在机器人管理中重新保存。');
@@ -49,6 +51,35 @@ export async function openDeepSeek(config: Config) {
 }
 export type DeepSeekGrant = Awaited<ReturnType<typeof openDeepSeek>>;
 
+// Separate consent and DPAPI entropy: a legacy Chat Completions key never authorizes DSH.
+export async function openDsh(config: Config) {
+  const id = config.managedBotId ?? 'default';
+  const app = config.feishuAppId;
+  const encrypted = config.dshApiKeyDpapi;
+  const allowed = config.enabledExecutorIds?.includes('deepseek-harness')
+    ?? (config.pinnedHarness && config.defaultExecutorId === 'deepseek-harness');
+  if (!allowed || (id !== 'default' && !/^[0-9a-f]{32}$/.test(id))
+      || !app || !/^[A-Za-z0-9_-]{1,180}$/.test(app) || !encrypted) {
+    throw new Error('未执行：请在本机「设置 → DeepSeek Harness」为当前机器人配置模型授权。');
+  }
+  const model = deepSeekModel(config.dshModel);
+  try {
+    const key = await unprotectCurrentUserText(encrypted, 'codex-im-suite/dsh/v1\n' + id + '\n' + app);
+    if (!/^sk-[A-Za-z0-9_-]{12,240}$/u.test(key)) throw new Error();
+    return Object.freeze({
+      model,
+      authorize(endpoint: string) {
+        if (endpoint !== DSH_ENDPOINT) throw new Error('未执行：DeepSeek Harness 模型地址不匹配。');
+        return 'Bearer ' + key;
+      },
+      containsKey(text: string) { return text.includes(key); },
+    });
+  } catch {
+    throw new Error('未执行：请在本机「设置 → DeepSeek Harness」重新保存此机器人的模型授权。');
+  }
+}
+export type DshGrant = Awaited<ReturnType<typeof openDsh>>;
+
 export function deepSeekManifest(config: Config): ExecutorManifest {
   const model = deepSeekModel(config.deepseekModel);
   return {
@@ -63,15 +94,15 @@ export function deepSeekManifest(config: Config): ExecutorManifest {
 
 export function deepSeekToolSettings(config: Config, grant: DeepSeekGrant): Config {
   return {
-    ...config, deepseekApiKeyDpapi: undefined, localAiKind: 'openai-compatible', localAiModel: grant.model,
-    localAiApiKey: undefined, localAiBaseUrl: DEEPSEEK_ENDPOINT, localAiStream: false,
+    ...config, deepseekApiKeyDpapi: undefined, dshApiKeyDpapi: undefined, localAiKind: 'openai-compatible', localAiModel: grant.model,
+    localAiApiKey: undefined, localAiBaseUrl: config.defaultExecutorId === 'deepseek-harness' ? DSH_ENDPOINT : DEEPSEEK_ENDPOINT, localAiStream: false,
     localAiImageInput: false, localAiTextFileInput: false, localAiPdfInput: false,
     codexApiKey: undefined, codexBaseUrl: undefined, codexApiFallbackChain: [], codexRoutingMode: 'manual',
   };
 }
 
 export function deepSeekRejection(params: StreamChatParams, config: Config): string | undefined {
-  if (/^\s*@(codex|claude|claude-cli|mavis|minimax|minimax-code|mavis-agent|ollama|local|codex-oss-ollama)(?=\s|$)/i.test(params.prompt)) {
+  if (/^\s*@(dsh|deepseek-harness|codex|claude|claude-cli|mavis|minimax|minimax-code|mavis-agent|ollama|local|codex-oss-ollama)(?=\s|$)/i.test(params.prompt)) {
     return '未执行：当前机器人已绑定 DeepSeek，请改发给对应机器人或在中控切换执行器。';
   }
   if (params.files?.length || params.executionRequirement?.kind === 'input_evidence_required') {

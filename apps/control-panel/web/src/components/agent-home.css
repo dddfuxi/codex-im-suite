@@ -1,0 +1,25 @@
+.agent-docs { display: grid; min-width: 0; gap: 8px; }
+.agent-doc-heading, .agent-doc-row, .agent-doc-actions, .agent-doc-preview header {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px;
+}
+.agent-doc-heading { margin-top: 12px; color: var(--text-soft); }
+.agent-doc-heading h3 { margin: 0; font-size: 15px; color: var(--text); }
+.agent-doc-heading span, .agent-maintenance p, .agent-doc-preview p { font-size: 13px; line-height: 1.6; }
+.agent-doc-row { justify-content: space-between; background: var(--panel-muted); padding: 12px 14px; border-radius: 9px; }
+.agent-doc-file { flex: 1 1 260px; display: grid; min-width: 0; gap: 4px; }
+.agent-doc-file code { color: var(--text-soft); font: 12px/1.5 Consolas, monospace; overflow-wrap: anywhere; white-space: normal; }
+.agent-doc-file span, .agent-docs [role="alert"] { color: var(--warning-text); font-size: 13px; line-height: 1.6; }
+.agent-doc-actions { gap: 7px; }
+.agent-doc-actions .mini-button { font-size: 13px; min-height: 32px; }
+.agent-doc-preview { width: min(840px, 94vw); max-height: 90vh; padding: 18px; background: var(--panel-strong);
+  color: var(--text); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--overlay-shadow); }
+.agent-doc-preview::backdrop { background: rgba(10, 20, 24, 0.42); }
+.agent-doc-preview header { justify-content: space-between; }
+.agent-doc-preview pre { background: var(--code-bg); padding: 14px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  overflow: auto; max-height: 60vh; border-radius: 8px; font: 14px/1.75 Consolas, "Microsoft YaHei UI", monospace; user-select: text; }
+.agent-maintenance { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 12px; }
+.agent-maintenance summary { cursor: pointer; font-weight: 600; line-height: 1.8; }
+.agent-maintenance summary span { display: inline-block; margin-left: 18px; font-size: 13px; font-weight: 400; color: var(--text-soft); }
+.agent-maintenance dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 16px; }
+.agent-maintenance dt { color: var(--text-soft); font-size: 12px; }
+.agent-maintenance dd { margin: 4px 0 0; font-weight: 600; }

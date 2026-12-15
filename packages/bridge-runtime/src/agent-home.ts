@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import type { KnowledgeIndex, KnowledgeItem } from './knowledge-indexer.js';
-import { readManagedMemoryDocument } from './memory-items/managed-document.js';
-import { classifyMemoryV2Source } from './memory-source-policy.js';
+import type { KnowledgeIndex, KnowledgeItem, KnowledgeSourceFile } from './knowledge-indexer.js';
+import { tryReadManagedStateFromContent } from './memory-items/managed-document.js';
+import { classifyMemoryV2Source, parseMemorySourceFrontmatter } from './memory-source-policy.js';
 import { resolveWorkspaceIdentity } from './workspace-identity.js';
 import { retrieveWorkProfile } from './work-profile-retrieval.js';
 import {
@@ -11,7 +11,10 @@ import {
   MEMORY_INDEX_BLOCK_START,
   upsertMemoryIndexManagedBlock,
 } from './human-readable-markdown.js';
-import { refreshHumanDocumentGovernanceProjection } from './human-document-governance.js';
+import { projectHumanDocumentGovernance, scanHumanReadableDocuments } from './human-document-governance.js';
+import { AgentHomeDocumentError, readAgentHomeDocument, validateAgentHomeContent, writeAgentHomeDocument } from './agent-home-document.js';
+import { updateMemoryGuideCounts } from './memory-items/human-readable-projections.js';
+import { verifyUnredirectedPath } from './verified-file.js';
 
 export interface AgentHomePromptSection {
   selectedForQuery?: true;
@@ -207,11 +210,12 @@ const WORK_PROFILE_QUERY_LIMIT = 700;
 function resolvePromotedWorkProfilePath(root: string, workspace: ReturnType<typeof resolveWorkspaceIdentity>): string {
   const stableDirectory = path.join(root, 'work', workspace.id);
   const stablePath = path.join(stableDirectory, '工作档案.md');
+  verifyUnredirectedPath(stablePath, true, () => new AgentHomeDocumentError('unsafe_file'));
   if (fs.existsSync(stablePath)) return stablePath;
   for (const legacyId of workspace.legacyIds) {
     const legacyDirectory = path.join(root, 'work', legacyId);
     const legacyPath = path.join(legacyDirectory, '工作档案.md');
-    if (!fs.existsSync(legacyPath)) continue;
+    if (readAgentHomeDocument(legacyPath) === null) continue;
     try {
       fs.mkdirSync(path.dirname(stableDirectory), { recursive: true });
       fs.renameSync(legacyDirectory, stableDirectory);
@@ -241,44 +245,54 @@ function buildBoundedWorkProfileEvidence(original: string, limit: number): { con
   };
 }
 
-function atomicWrite(filePath: string, content: string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.tmp`;
-  fs.writeFileSync(tempPath, content, 'utf8');
-  fs.renameSync(tempPath, filePath);
+function templateContent(name: string, existing: string | null): string {
+  const template = AGENT_HOME_TEMPLATES[name];
+  if (existing === null) return template;
+  const bom = existing.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const body = existing.slice(bom.length);
+  if (name === '工具与环境.md' && body.startsWith(TOOL_ENVIRONMENT_TEMPLATE_V4)) {
+    return bom + template + body.slice(TOOL_ENVIRONMENT_TEMPLATE_V4.length);
+  }
+  return LEGACY_AGENT_HOME_TEMPLATES[name]?.includes(body) ? bom + template : existing;
 }
 
-export function ensureAgentHome(memoryRoot: string): { root: string; files: string[]; created: string[]; updated: string[] } {
+/** Isolate failures per entry. The prompt path needs the three originals and the governance refresh,
+ * never the generated master index; projection rebuilds handle both shared documents together. */
+function prepareAgentHome(memoryRoot: string, mode: 'initialize' | 'prompt' | 'rebuild') {
   const root = path.resolve(memoryRoot);
-  fs.mkdirSync(root, { recursive: true });
   const files: string[] = [];
   const created: string[] = [];
   const updated: string[] = [];
-  for (const [name, content] of Object.entries(AGENT_HOME_TEMPLATES)) {
+  const documents = new Map<string, string>();
+  const issues: Array<{ name: string; code: AgentHomeDocumentError['code'] }> = [];
+  for (const name of Object.keys(AGENT_HOME_TEMPLATES)) {
+    if (name === '记忆总索引.md' && mode !== 'initialize') continue;
+    if (name === '记忆库说明.md' && mode === 'rebuild') continue;
     const filePath = path.join(root, name);
     files.push(filePath);
-    if (!fs.existsSync(filePath)) {
-      atomicWrite(filePath, content);
-      created.push(filePath);
-      continue;
-    }
-    const existing = fs.readFileSync(filePath, 'utf8');
-    if (name === '工具与环境.md' && existing.startsWith(TOOL_ENVIRONMENT_TEMPLATE_V4)) {
-      atomicWrite(filePath, `${content}${existing.slice(TOOL_ENVIRONMENT_TEMPLATE_V4.length)}`);
-      updated.push(filePath);
-      continue;
-    }
-    if ((LEGACY_AGENT_HOME_TEMPLATES[name] || []).includes(existing)) {
-      atomicWrite(filePath, content);
-      updated.push(filePath);
+    try {
+      const existing = readAgentHomeDocument(filePath);
+      let content = templateContent(name, existing);
+      if (name === '记忆库说明.md') {
+        content = projectHumanDocumentGovernance(content, scanHumanReadableDocuments(root));
+      }
+      if (existing !== content) {
+        writeAgentHomeDocument(filePath, existing, content);
+        (existing === null ? created : updated).push(filePath);
+      }
+      documents.set(name, content);
+    } catch (error) {
+      const code = error instanceof AgentHomeDocumentError ? error.code : 'unsafe_file';
+      issues.push({ name, code });
+      console.warn('[agent-home] 已跳过异常文档：', name, code);
     }
   }
-  // 每轮以真实目录状态刷新人类阅读入口；内容不变时不会重写文件或制造时间戳噪声。
-  const governance = refreshHumanDocumentGovernanceProjection(root);
-  if (governance.changed && !created.includes(governance.guidePath) && !updated.includes(governance.guidePath)) {
-    updated.push(governance.guidePath);
-  }
-  return { root, files, created, updated };
+  return { root, files, created, updated, issues, documents };
+}
+
+export function ensureAgentHome(memoryRoot: string) {
+  const { root, files, created, updated, issues } = prepareAgentHome(memoryRoot, 'initialize');
+  return { root, files, created, updated, issues };
 }
 
 /**
@@ -289,7 +303,7 @@ export function readAgentHomePromptSections(
   memoryRoot: string,
   options: ReadAgentHomePromptOptions = {},
 ): AgentHomePromptSection[] {
-  const root = ensureAgentHome(memoryRoot).root;
+  const { root, documents } = prepareAgentHome(memoryRoot, 'prompt');
   const maxDocumentChars = Math.max(64, Math.floor(options.maxDocumentChars ?? 4_000));
   const maxWorkProfileChars = Math.max(64, Math.floor(options.maxWorkProfileChars ?? 3_000));
   let remaining = Math.max(maxDocumentChars, Math.floor(options.maxTotalChars ?? 10_000));
@@ -297,8 +311,7 @@ export function readAgentHomePromptSections(
 
   for (const document of AGENT_HOME_PROMPT_DOCUMENTS) {
     if (remaining <= 0) break;
-    const filePath = path.join(root, document.name);
-    const original = fs.readFileSync(filePath, 'utf8').replace(/\r\n/gu, '\n').trim();
+    const original = documents.get(document.name)?.replace(/\r\n/gu, '\n').trim();
     if (!original) continue;
     const limit = Math.min(maxDocumentChars, remaining);
     const truncated = original.length > limit;
@@ -315,10 +328,10 @@ export function readAgentHomePromptSections(
   }
 
   if (remaining > WORK_PROFILE_EVIDENCE_GUARD.length && options.workingDirectory?.trim()) {
-    const workspace = resolveWorkspaceIdentity(options.workingDirectory);
-    const filePath = resolvePromotedWorkProfilePath(root, workspace);
-    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-      const original = fs.readFileSync(filePath, 'utf8').replace(/\r\n/gu, '\n').trim();
+    try {
+      const workspace = resolveWorkspaceIdentity(options.workingDirectory);
+      const filePath = resolvePromotedWorkProfilePath(root, workspace);
+      const original = readAgentHomeDocument(filePath)?.replace(/\r\n/gu, '\n').trim();
       if (original) {
         const limit = Math.min(maxWorkProfileChars, remaining);
         const retrieved = retrieveWorkProfile(filePath, original, options.query?.trim() ?? '',
@@ -337,6 +350,8 @@ export function readAgentHomePromptSections(
           truncated,
         });
       }
+    } catch (error) {
+      console.warn('[agent-home] 已跳过异常工作档案：', error instanceof AgentHomeDocumentError ? error.code : 'unsafe_file');
     }
   }
 
@@ -364,59 +379,36 @@ function sourceGroup(memoryRoot: string, item: KnowledgeItem): SourceSummary['gr
   return 'legacy';
 }
 
-function summarizeSources(memoryRoot: string, index: KnowledgeIndex): SourceSummary[] {
-  const root = path.resolve(memoryRoot);
-  const archivedBySource = new Map<string, number>();
-  const archiveDirectory = path.join(root, 'archive', 'memory-items');
-  const visitArchives = (directory: string): void => {
-    if (!fs.existsSync(directory)) return;
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const fullPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) visitArchives(fullPath);
-      else if (entry.isFile() && entry.name.toLowerCase().endsWith('.json')) {
-        try {
-          const archive = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as { sourceRelativePath?: string };
-          if (archive.sourceRelativePath) {
-            archivedBySource.set(archive.sourceRelativePath, (archivedBySource.get(archive.sourceRelativePath) || 0) + 1);
-          }
-        } catch {
-          // 损坏归档由生命周期服务隔离；总索引不从损坏 JSON 猜事实。
-        }
-      }
-    }
-  };
-  visitArchives(archiveDirectory);
+/** Transient projection inputs, never persisted to knowledge.json. Reuse the exact
+ * source snapshot accepted by the indexer, including candidate-only documents. */
+type ReadableIndex = KnowledgeIndex & {
+  readableSources?: readonly KnowledgeSourceFile[];
+  archivedBySource?: ReadonlyMap<string, number>;
+};
 
+function summarizeSources(memoryRoot: string, index: ReadableIndex): SourceSummary[] {
+  const root = path.resolve(memoryRoot);
+  const archivedBySource = index.archivedBySource ?? new Map<string, number>();
   const summaries = new Map<string, SourceSummary>();
-  const memoryDirectory = path.join(root, 'memory');
-  const visitManagedDocuments = (directory: string): void => {
-    if (!fs.existsSync(directory)) return;
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const fullPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) visitManagedDocuments(fullPath);
-      else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-        const content = fs.readFileSync(fullPath, 'utf8');
-        if (!content.includes('cti-memory-state:')) continue;
-        const document = readManagedMemoryDocument(fullPath);
-        const relativePath = path.relative(root, fullPath).replace(/\\/gu, '/');
-        summaries.set(path.resolve(fullPath), {
-          path: fullPath,
-          relativePath,
-          label: document.metadata.displayName
-            || document.metadata.userId
-            || document.metadata.chatId
-            || path.basename(fullPath, path.extname(fullPath)),
-          group: document.metadata.scope,
-          updatedAt: document.metadata.updatedAt || index.generatedAt,
-          confirmedCount: Object.keys(document.state.confirmed).length,
-          candidateCount: Object.keys(document.state.candidates).length,
-          archivedCount: archivedBySource.get(relativePath) || 0,
-          legacyCount: 0,
-        });
-      }
-    }
-  };
-  visitManagedDocuments(memoryDirectory);
+  for (const source of index.readableSources ?? []) {
+    const metadata = parseMemorySourceFrontmatter(source.content);
+    const category = classifyMemoryV2Source(root, source.path, metadata);
+    if (!category.ok || !category.scope || category.legacy || !metadata) continue;
+    const state = tryReadManagedStateFromContent(source.content);
+    if (!state) continue;
+    const fullPath = path.resolve(source.path);
+    const relativePath = path.relative(root, fullPath).replace(/\\/gu, '/');
+    summaries.set(fullPath, {
+      path: fullPath, relativePath,
+      label: metadata.displayName || metadata.userId || metadata.chatId || path.basename(fullPath, path.extname(fullPath)),
+      group: category.scope,
+      updatedAt: metadata.updatedAt || source.updatedAt || '',
+      confirmedCount: Object.keys(state.confirmed).length,
+      candidateCount: Object.keys(state.candidates).length,
+      archivedCount: archivedBySource.get(relativePath) || 0,
+      legacyCount: 0,
+    });
+  }
 
   const grouped = new Map<string, KnowledgeItem[]>();
   for (const item of index.items) {
@@ -436,7 +428,7 @@ function summarizeSources(memoryRoot: string, index: KnowledgeIndex): SourceSumm
       relativePath,
       label,
       group: sourceGroup(memoryRoot, items[0]),
-      updatedAt: items.map((item) => item.source.updatedAt || '').sort().at(-1) || index.generatedAt,
+      updatedAt: items.map((item) => item.source.updatedAt || '').sort().at(-1) || '',
       confirmedCount: 0,
       candidateCount: 0,
       archivedCount: archivedBySource.get(relativePath) || 0,
@@ -457,9 +449,26 @@ function renderSection(title: string, sources: SourceSummary[]): string[] {
   ];
 }
 
-export function writeMemoryMasterIndex(memoryRoot: string, index: KnowledgeIndex): { filePath: string; sourceCount: number } {
+function archiveIndexEntry(root: string): string[] {
+  const relativePath = 'archive/memory-items/记忆归档索引.md';
+  const filePath = path.join(root, relativePath);
+  verifyUnredirectedPath(filePath, true, () => new AgentHomeDocumentError('unsafe_file'));
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink !== 1) return [];
+  return ['## 归档入口', '', `- \`${relativePath}\`：查看可还原项目。`];
+}
+
+export function writeMemoryMasterIndex(
+  memoryRoot: string,
+  index: ReadableIndex,
+  writeProjection = writeAgentHomeDocument,
+): { filePath: string; sourceCount: number } {
   const root = path.resolve(memoryRoot);
-  ensureAgentHome(root);
+  const filePath = path.join(root, '记忆总索引.md');
+  const guidePath = path.join(root, '记忆库说明.md');
+  const existing = readAgentHomeDocument(filePath);
+  const guide = readAgentHomeDocument(guidePath);
+  prepareAgentHome(root, 'rebuild');
   const sources = summarizeSources(root, index);
   const byGroup = (group: SourceSummary['group']) => sources.filter((item) => item.group === group);
   const managedBlock = [
@@ -474,11 +483,36 @@ export function writeMemoryMasterIndex(memoryRoot: string, index: KnowledgeIndex
     ...renderSection('群聊记忆', byGroup('group')),
     ...renderSection('公共长期记忆', byGroup('long_term')),
     ...renderSection('待迁移旧记忆', byGroup('legacy')),
+    ...archiveIndexEntry(root),
     MEMORY_INDEX_BLOCK_END,
   ].join('\n');
-  const filePath = path.join(root, '记忆总索引.md');
-  const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
-  const content = upsertMemoryIndexManagedBlock(existing, managedBlock);
-  atomicWrite(filePath, content);
+  const content = upsertMemoryIndexManagedBlock(existing ?? '', managedBlock);
+  const nextGuide = updateMemoryGuideCounts(
+    projectHumanDocumentGovernance(templateContent('记忆库说明.md', guide), scanHumanReadableDocuments(root)),
+    index.stats,
+    index.generatedAt,
+  );
+  // Compare only this block's own timestamp. All user and other-domain text is significant.
+  const stable = (text: string) => text.replace(
+    /(<!-- cti-memory-index:start -->\r?\n生成时间：)\d{4}-\d\d-\d\dT[\d:.]+Z(?=\r?\n)/u, '$1',
+  );
+  const changed = existing === null || stable(content) !== stable(existing);
+  validateAgentHomeContent(content);
+  validateAgentHomeContent(nextGuide);
+  if (changed) writeProjection(filePath, existing, content);
+  try {
+    if (guide !== nextGuide) writeProjection(guidePath, guide, nextGuide);
+  } catch (error) {
+    // Compensate a failed second write only if the first is still our exact image.
+    // An intervening edit is never overwritten. This is not crash-atomic across files.
+    if (changed) {
+      try {
+        if (existing !== null) writeAgentHomeDocument(filePath, content, existing);
+        else if (readAgentHomeDocument(filePath) === content) fs.unlinkSync(filePath);
+        else throw new AgentHomeDocumentError('conflict');
+      } catch { throw new AgentHomeDocumentError('rollback_failed'); }
+    }
+    throw error;
+  }
   return { filePath, sourceCount: sources.length };
 }

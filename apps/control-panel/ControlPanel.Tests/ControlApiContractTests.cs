@@ -42,8 +42,16 @@ public sealed class ControlApiContractTests
         using var schema = JsonDocument.Parse(File.ReadAllText(schemaPath));
         var definitions = schema.RootElement.GetProperty("$defs");
         AssertDtoProperties(panelStateType!, definitions.GetProperty("ControlPanelStateContract"));
+        AssertDtoProperties(typeof(ClaudeToImControlPanel.AgentHomeRequest), definitions.GetProperty("AgentHomeRequest"));
+        AssertDtoProperties(typeof(ClaudeToImControlPanel.AgentHomeEntry), definitions.GetProperty("AgentHomeEntry"));
+        AssertDtoProperties(typeof(ClaudeToImControlPanel.AgentHomePreview), definitions.GetProperty("AgentHomePreview"));
+        AssertDtoProperties(typeof(ClaudeToImControlPanel.SelfMaintenanceLayoutSnapshot), definitions.GetProperty("SelfMaintenanceLayoutSnapshot"));
+        Assert.Equal(ClaudeToImControlPanel.AgentHomeDocuments.Names.Keys,
+            definitions.GetProperty("AgentHomeDocumentId").GetProperty("enum").EnumerateArray().Select(x => x.GetString()));
+        Assert.Equal(ClaudeToImControlPanel.AgentHomeDocuments.MaxBytes, definitions.GetProperty("AgentHomePreview")
+            .GetProperty("properties").GetProperty("text").GetProperty("maxLength").GetInt32());
         AssertDtoProperties(typeof(ClaudeToImControlPanel.BotFleetItem), definitions.GetProperty("BotFleetItem"));
-        Assert.Equal(new[] { "codex", "deepseek", "minimax", "claude", "custom" },
+        Assert.Equal(new[] { "codex", "deepseek", "deepseek-harness", "minimax", "claude", "custom" },
             definitions.GetProperty("BotFleetItem").GetProperty("properties").GetProperty("harness").GetProperty("enum")
                 .EnumerateArray().Select(value => value.GetString()));
         AssertDtoProperties(typeof(ClaudeToImControlPanel.BotFleetSnapshot), definitions.GetProperty("BotFleetSnapshot"));
@@ -113,7 +121,14 @@ public sealed class ControlApiContractTests
         Assert.Equal(1, bridgeTimeout.GetProperty("minimum").GetInt32());
         Assert.Equal(1_800_000, bridgeTimeout.GetProperty("maximum").GetInt32());
         Assert.Contains(definition.GetProperty("required").EnumerateArray(), item => item.GetString() == "bridgeProcessingTimeoutMs");
-        foreach (var name in new[] { "LocalAiImageInput", "LocalAiTextFileInput", "LocalAiPdfInput", "LocalAiStream" })
+        foreach (var name in new[] { "EnabledExecutorIds", "DshModel" })
+        {
+            Assert.Equal(typeof(string), snapshot.GetProperty(name)!.PropertyType);
+            var wireName = JsonNamingPolicy.CamelCase.ConvertName(name);
+            Assert.Equal("string", definition.GetProperty("properties").GetProperty(wireName).GetProperty("type").GetString());
+            Assert.Contains(definition.GetProperty("required").EnumerateArray(), item => item.GetString() == wireName);
+        }
+        foreach (var name in new[] { "LocalAiImageInput", "LocalAiTextFileInput", "LocalAiPdfInput", "LocalAiStream", "DshApiKeySet" })
         {
             Assert.Equal(typeof(bool), snapshot.GetProperty(name)!.PropertyType);
             var wireName = JsonNamingPolicy.CamelCase.ConvertName(name);

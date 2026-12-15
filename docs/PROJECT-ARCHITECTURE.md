@@ -1,5 +1,24 @@
 # codex-im-suite 项目架构
 
+### 3.6.1 记忆文档、检索与监听
+
+```mermaid
+flowchart LR
+    Source[记忆源 Markdown 与归档] --> Scan[合并源事件并核对指纹]
+    Scan --> Snapshot[校验后的来源快照]
+    Snapshot --> Search[已确认项索引与关系图]
+    Snapshot --> Views[总索引和说明的受控区块]
+    Rules[身份、规则、工具说明] --> Prompt[逐份校验的行为上下文]
+    Rules --> Local[本机五个固定文档 ID]
+    Views --> Local
+    Local -->|按需读取| Preview[只读文本预览或默认编辑器]
+```
+
+- Runtime `knowledge-index-service.ts` 只采集记忆分区、兼容 v2 和指定归档。监听合并短时事件并比较内容与来源元数据，根目录阅读入口、状态和备份不作为事实源。两份阅读入口共享来源与计数；只有时间变化时保留已有文档。源读取或编码失败时保持上次可用索引并报告错误，可修正后重建。受控块先于派生索引写入，各文件独立替换，不保证跨文件原子性。
+- `verified-file.ts` 与 `agent-home-document.ts` 负责有界读取、文件身份与严格解码。异常行为文件不进入当轮上下文；其他文件独立读取。机器状态兼容读取旧位置，生成时放在正文后；候选和归档不进入默认检索。
+- 原生 `AgentHomeDocuments.cs` 按当前记忆根和固定 ID 复核文件。共享 Control API 的 `memory.previewAgentHome` 和 `memory.openAgentHome` 只供本机桌面；状态快照只携带文档元数据，预览结果以纯文本局部显示。关闭预览、切换目录或隐藏页面后清除内容。自维护统计与实际写入时间独立展示。
+- 历史故障修复工具 `scripts/repair-memory-index.mjs` 独立于日常重建，只识别连续空字节前缀和完整旧版四节索引。默认只检查；停机后按原 SHA-256 备份、复验、替换。若状态仍标记正在监听，须核对已退出的原进程、根目录及停机状态摘要。回退只接受完全匹配的修复后字节，后续重建或编辑会阻止覆盖。
+
 ### 开发工作树、缓存和归档
 
 ```mermaid
@@ -21,32 +40,57 @@ flowchart LR
 
 源码树保留项目 hooks 和 `.codex/config.example.toml`；个人配置、指定本机样本和 `release/` 不参与源码提交。`scripts/archive-release.mjs` 只接受固定分发路径，复核 portable 与 installer payload 指纹的角色与批次后，将 ZIP、便携指纹和 installer 目录复制到新目录。拒绝链接，比较源与副本 Hash，并重读源目录清单，最后写 `manifest.json`。这证明存档时的文件内容，不验证 ZIP 内部、发行完整性或当前运行版本。
 
-### 3.5 多机器人与执行后端
+### 3.6 多机器人与并发执行器
 
 ```mermaid
 flowchart LR
-    UI[本机机器人页] -->|受限 ID 与配置版本| Host[原生 BotFleet]
-    Setup[本机接入窗口] -->|应用与首次 Owner| Host
-    Host --> Main[原主状态根]
-    Host --> Child[独立面板与子状态根]
-    Main --> A[主 Bridge]
-    Child --> B[按状态根启动的独立 Bridge]
-    B --> Route{固定后端与权限核验}
-    Route --> Codex[Codex]
-    Route -->|专用官方 API 授权| DS[DeepSeek Flash / V4 Pro]
-    DS --> Transport[ModelApiTransport]
-    DS -->|需工具且权限允许| Tools[Runtime 工具循环与工作区计划]
-    Route --> Claude[Claude]
-    Route -->|无工具文字问答| MCode[MiniMax Code CLI 0.8.x]
-    Route -->|Owner 单可写工作区| Mavis[旧版 Mavis]
-    Route -->|不可用或不支持| Stop[说明原因并保持原路由]
+    UI[本机机器人管理] -->|机器人 ID 和配置版本| Host[原生 BotFleet]
+    Setup[原生接入窗口] -->|用户点自动识别| Lookup[本机 FeishuApplicationOwner]
+    Lookup -->|应用凭据换临时令牌| Self[飞书当前应用信息]
+    Self -->|仅当前企业成员所有者| Review[本机核对姓名和 Open ID]
+    Setup -->|手动指定| Review
+    Review -->|确认并保存| Host
+    Host --> Main[主状态根与 Bridge]
+    Host --> Child[子状态根与独立 Bridge]
+    Panel[对应面板的执行器与模型] -->|启用列表和唯一默认| Profile[当前机器人的配置]
+    Panel -->|本机窗口单独授权| Grant[绑定机器人与应用的 DSH 密文]
+    Session[有本地绑定的会话详情] -->|单独选择或清除| Pref[本状态根的会话偏好 v2]
 ```
 
 本机桌面命令 `botFleet.list/create/edit/configure/open` 使用共享 `BotFleetItem / BotFleetSnapshot`。列表单独显示配置完整度、进程和本次运行的新鲜飞书连接，不能据此宣称真实收发成功。HTTP 与飞书 Owner stdio 不提供集合管理。主面板列举直属 `bot-instances/<id>/config.env`，用配置摘要拒绝过期编辑，原生对话框接收凭据。子窗口通过同版 EXE 的精简环境固定 `CTI_HOME`，使用独立 WebView、记忆、授权、项目和任务目录，默认工作区在状态树外。各进程仍使用同一 Windows 用户，不等同于操作系统用户隔离。
 
-新机器人或主动换后端的主机器人固定执行路由，普通模型设置不能覆盖绑定。Windows supervisor 的互斥、PID 及启动标记同时约束安装路径和状态根；旧版无根标记只兼容默认实例。更新中心切换共享程序前检查子实例，3.4.0 的 supervisor 和语音 CLI 限定唯一前后像并与 daemon 和面板一并回退。语音设置写入只变更语音白名单键，保留各机器人身份与路由；首次接入复用原生权限快照，启动前核对 Owner、允许名单和后端。配置与权限各自核验，不声称跨文件事务。
+3.6.2 首次接入由 `FeishuOwnerPicker` 保管窗口内候选。查询前后按同一机器人重验配置版本、停机与应用唯一性，网络请求不持保存锁。仅向飞书固定 HTTPS 地址请求自建应用令牌和 `application/v6/applications/me`，指定 `open_id`；总限时 12 秒，单份回包上限 256 KiB，禁重定向。应用 ID 一致、类型为自建应用且当前所有者为企业成员时才展示候选；姓名只作显示。切换模式、改凭据或关闭窗口即撤销候选和未完成请求。确认时复核凭据绑定，再走 `BotFleet.Configure`、权限快照和配置保存；不新增 Web 命令，不把令牌或原始应用回包写入状态。
 
-DeepSeek 的控制面是已有的 `botFleet.*`，Web 只读配置摘要。原生窗口用当前 Windows 用户 DPAPI 加密密钥，附加绑定机器人 ID 和飞书应用 ID。模型只接受 `deepseek-flash` 或 `deepseek-v4-pro`。Runtime 只为明确固定的 `deepseek` 创建传输授权；仅本机模式、错配凭据或输入附件均不得发起推理。官方 Chat Completions 端点固定，禁重定向，校验完整终答并沿用用量记录。兼容提供方只复用当前计划内的工具循环，不启动 Codex 客户端，也不从模型输出、旧会话或失败回退取得其他后端权限。密钥未交给本地工具或前端；这条链路不使用桌面 DSH 的配置、账号或历史。
+新机器人或主动换后端的主机器人固定默认执行器。只有主面板的原生机器人管理可更换这一绑定，已启用的其他执行器可按会话或合规的单轮指令选择。Windows supervisor 的互斥、PID 及启动标记同时约束安装路径和状态根；旧版无根标记只兼容默认实例。更新中心切换共享程序前检查子实例，3.4.0 的 supervisor 和语音 CLI 限定唯一前后像并与 daemon 和面板一并回退。语音设置写入只变更语音白名单键，保留各机器人身份与路由；首次接入复用原生权限快照，启动前核对 Owner、允许名单和后端。配置与权限各自核验，不声称跨文件事务。
+
+**本机配置。** `ExecutorSettings` 和 Runtime 的 `config.ts` 共同校验 `CTI_ENABLED_EXECUTOR_IDS`：只能包含不重复的 `codex`、`deepseek-harness`、`mavis-agent`、`claude-cli`，且必须包含 `CTI_DEFAULT_EXECUTOR_ID`。设置快照对应 `enabledExecutorIds`、`defaultExecutorId`、`dshModel` 和只读的 `dshApiKeySet`。按改动字段提交执行器与模型设置，重启后加载。未提供列表的旧配置保留原路由；旧 `deepseek` 只供既有固定机器人沿原官方 Chat Completions 链使用，不进入新列表。
+
+`executor.setSessionDefault` 只允许本机 WebView 提交会话 ID 和执行器 ID。原生 `ExecutorSessionDefaults` 在当前机器人锁内复读本地会话和启用列表，经 `VersionedJsonFile` 保存到 `CTI_HOME/runtime/executor-session-defaults-v2.json`。空执行器 ID 清除单条偏好；本地读失败显示未知。停用时不删除或改派原绑定，即使只剩一个执行器也允许主动清除。不从旧 `executor-session-defaults.json` 导入选择。
+
+```mermaid
+flowchart TD
+    In[原生入站及当前绑定] --> Pick{当前回合首次选择}
+    Pick -->|新鲜 Owner 私聊开头的指令| Check[复核身份、绑定与启用列表]
+    Pick -->|未指定| Session[会话偏好或机器人默认]
+    Session --> Check
+    Retry[已获准的执行重试] -->|仅原执行器| Check
+    Check -->|缺授权、停用或来源受限| Stop[说明阻塞，不改派]
+    Check -->|按本轮固定| Map[本进程的执行器实例表]
+    Map --> Codex[Codex 及其模型来源链]
+    Map --> DSH[DeepSeek Harness 无窗口 CLI]
+    Map --> MiniMax[MiniMax Code 或兼容 Mavis]
+    Map --> Claude[Claude CLI]
+    DSH -->|单次文本规划或回答| Loop[Runtime 校验计划与工具权限]
+    Loop -->|获准后执行| Tool[TurnToolExecutor 与同轮回执]
+```
+
+**并发与路由。** Core 的 `withInboundTurn` 传入原始来源及新鲜本人私聊判定。Runtime `main.ts` 按当前状态根创建 Provider 表；`harness-router.ts` 以 `AsyncLocalStorage` 为每次入站保存会话与首次选择，分类、证据恢复和回答共用该选择。使用新 SDK 线程，不改变 Bridge 会话和历史。多会话可并发，同一请求不广播。先取原消息开头的 `@dsh / @codex / @minimax / @claude` 指令，再取当前会话偏好，最后取机器人默认；指令须复核当前 Owner、原飞书私聊和有效绑定。群、历史、模型文本、回调及内部恢复不能签发临时选择。工作流重试由进程内标记固定原执行器。状态损坏、执行器未启用或未就绪时失败关闭，不进入另一执行器。仅本地模式只允许 Codex 继续按已有本地策略判断；Codex 自身的模型来源链不跨执行器。
+
+**DeepSeek Harness。** 本机 `executor.configureDshModel` 只接受空对象，原生 `DshModelAccess` 在已配置飞书应用的当前机器人窗口接收新授权，按 Windows 当前用户、机器人 ID 和应用 ID 绑定独立 DPAPI 密文。只选择 Flash 或 V4 Pro，不借旧版 API 密文、桌面账号、历史或全局环境。Runtime `openDsh` 仅为受信配置中的 DSH 模型创建授权。下游地址固定为官方 Messages 服务，不由 Web 或提示词指定。
+
+Bridge 在启动时创建执行器。后续启动自动复用同一绑定下的本机凭证；更改或清除后要重启此实例。3.6.3 的 `DshModelAccess.ProjectStatus` 只向本机 WebView2 的 DSH 报告补充只读提示：按相同用途校验 DPAPI 后立即清零明文字节；按当前状态根核对 PID、运行代际、新鲜心跳、报告与配置时间。配置晚于启动只提示可能待应用，无法核对时不把历史报告当本轮状态。仅本地模式独立拦截。提示不写回执行器报告、不提交密钥摘要、不发模型请求，HTTP/API 及共享服务状态不做解密检查。
+
+`deepseek-harness-layout.ts` 核对 Windows 桌面安装布局和内置命令行入口；`runtime-process.ts` 仅在该专用启动路径启用 Electron 的 Node 模式。每次推理创建独立临时 Home 和最小 profile，通过标准输入传入文本，模型密钥只交给相应子进程。禁用 DSH 自带文件、Shell、Skill 和子代理能力；这不是操作系统沙箱。启动与输出有界，`deepseek-harness.ts` 校验单轮会话、阶段、终态、完整文本与用量，缺失用量保留未知，结束时核验临时目录身份并清理。输入附件、不明授权、仅本地模式均不能发起 DSH 推理。工具任务仅复用 `CodexLocalCliProvider` 的受控 JSON 计划循环，不启动 Codex 代办。工作区、角色及工具准入由套件复验，只有同轮配对的成功工具回执可证明执行。超时、输出不完整或清理未确认时不跨执行器重放。
 
 ### 3.2.5 当前项目权限与本轮写入
 
@@ -1253,15 +1297,16 @@ flowchart LR
 - `C:\Users\admin\.claude-to-im\runtime\executor-status.json`
 - `C:\Users\admin\.claude-to-im\runtime\executor-session-defaults.json`
 
-Executor 目录当前内置四类：
+可选执行器与旧注册表的兼容项：
 
 - `codex`：默认主脑 CLI / SDK 执行器，能力包含对话、代码、仓库查询、文件读写、图片输入和 artifact delivery。它可以按配置使用官方 Codex、本地 API、外部 API，或按自动切换链尝试多个模型来源。
 - `claude-cli`：可切换 CLI 后端，能力包含对话、代码、仓库查询、文件读写和图片输入。
 - 本地模型不再注册为独立 `local-tool-agent` 执行器；它只作为 `codex` 执行器的 `local_api` 模型来源参与。
-- `codex-oss-ollama`：实验性只读执行器，仅在本地 AI 类型为 Ollama 时可用，声明 `codex exec --oss --local-provider ollama`。
+- `deepseek-harness`：调用已安装桌面版的独立 headless 入口，模型与工具边界见「3.6 多机器人与并发执行器」。
+- `codex-oss-ollama`：旧注册表的实验性只读执行器，不在 3.6 可选列表，仅在本地 AI 类型为 Ollama 时可用，声明 `codex exec --oss --local-provider ollama`。
 - `mavis-agent`（截至本次记录新增 — v3.4 设计稿落地）：首个 **external agent executor**。Mavis / MiniMax Code 通过本地 `mavis` CLI 派发任务、轮询结果；opt-in，默认不启用，启用需在 `config.env` 设 `CTI_MAVIS_ENABLED=true` 且 `CTI_MAVIS_CLI_PATH=<path>`。真实路由来源是 `executor-registry.ts:buildExecutorManifests(config)`，依据 `Config.mavisEnabled` 和 `Config.mavisCliPath` 决定 manifest 是否注册；`config/runtime.d/executor.mavis-agent.json` 只供控制面板展示，不参与 `selectExecutor` 路由。
 
-外部 Agent Executor 边界（v3.4）：
+外部 Agent Executor 边界（v3.4 旧路径；3.6 显式启用集合不允许跨执行器回退）：
 
 - 真分派点：`ExecutorProviderRegistry.resolveForRequest(config, ExecutorRequest, defaultProvider)`。registry 在 `selectExecutor` 之后立刻分派，命中 external executor 时**完全忽略** `defaultProvider`（Codex 主链），与 v1 "构造期替换 fallbackProvider" 无关。
 - `ExecutorRequest` **只**含 `requestedExecutorId` / `preferredExecutorId` / `taskKind` 三个可选字段 + 必需 `sessionId/prompt/workingDirectory/permissionMode/params`。registry **不**接 `sessionDefaultId` 第 4 参；caller（`HubLlmProvider.streamChat`）通过 `resolveRequestedExecutorId(config, prompt, sessionDefaultId)` 把显式 hint、全局默认 executor 和历史 session default 折进 `requestedExecutorId`，优先级为 `@hint > CTI_DEFAULT_EXECUTOR_ID > sessionDefault > auto`。
@@ -1282,7 +1327,7 @@ Executor 目录当前内置四类：
 - **判据 / 不变量**：
   - 任何 capability 不在 `MAVIS_READ_ONLY_ALLOWED_CAPABILITIES` 的推理结果都必须让 `preDispatch` 抛 `read_only_violation`，**不允许**让 mavis CLI 默默接收写意图；测试在 `mavis-executor-provider.test.ts` 与 `executor-registry.test.ts` 各加一条 drift guard（manifest capabilities ⊆ allow-list）防止后续改 manifest 时忘了同步 allow-list。
   - 外部 executor 执行的 turn 必须经过 `startObservedWorkflow → writeExecutorStatus → flushWorkflowEvidence → complete/failWorkflowRun` 完整链路；`streamExternalDispatch` 不允许再绕过 `startObservedWorkflow`。`streamLocalFallback(observedController, ...)` 的 fallback 路径也允许触发 auto-retry，但失败回收只走 outer `failWorkflowRun + requestWorkflowRetry`，不让 `streamExternalDispatch` 内部产生「未观测的 workflow run」。
-  - 语义点（已确认）：`applyMavisDefaultExecutor` 是旧 `mavisDefaultExecutor` 开关的兼容层；新默认入口是 `CTI_DEFAULT_EXECUTOR_ID`，由面板写入全局 executor 默认值。`@codex` / `@mavis` 等 hint 只覆盖当轮路由，不反向改写全局默认；需要长期切换时走控制面板“设为默认 / 恢复自动”。
+  - 语义点（已确认）：`applyMavisDefaultExecutor` 是旧 `mavisDefaultExecutor` 开关的兼容层；新默认入口是 `CTI_DEFAULT_EXECUTOR_ID`，由面板写入全局 executor 默认值。`@codex` / `@mavis` 等 hint 只覆盖当轮路由，不反向改写全局默认；该段描述旧路由。3.6 新列表下按会话偏好和本轮可信指令选择。
 
 外部 Agent Executor v3.7 修复（codex 9 轮 review 新增 P1）：
 
@@ -1311,13 +1356,12 @@ Executor 目录当前内置四类：
       - `timeout` → `run.status='failed'` 且 `run.retry.status !== 'auto_pending'/'manual_pending'/'retrying'`
   - **附带改动**：`main.ts` 末尾加 `isEntryPoint` guard（`import.meta.url === pathToFileURL(process.argv[1]).href`）——只有直接跑 `tsx src/main.ts` 时才调 `main().catch(...)` 启 bridge；test 里 `await import('../main.js')` 不会触发桥接启动。同时 `export { HubLlmProvider }` 让 `hub-llm-provider.test.ts` 能在不破坏生产代码结构的前提下构造 HubLlmProvider 做端到端验证。
 
-外部 Agent Executor v3.9 来源可观测与面板默认来源（2026-06-29）：
+外部 Agent Executor v3.9 来源可观测与面板默认来源（2026-06-29，历史设计；3.6 多选路由与设置入口见本文开头）：
 
-- `CTI_DEFAULT_EXECUTOR_ID` 是通用全局默认 executor 配置，可写 `codex`、`claude-cli`、`mavis-agent` 等 registry 已知 executor id；`loadConfig` / `saveConfig` 只接受规范化的小写 id，不为某个外部 agent 写死特例。该配置由控制面板“执行器”页的“设为默认 / 恢复自动”按钮和设置页“AI 执行与模型来源”统一写入。
-- `executor-registry.ts:resolveRequestedExecutorId(config, prompt, sessionDefaultId)` 是唯一请求级 executor 默认解析入口，优先级固定为 `@hint > CTI_DEFAULT_EXECUTOR_ID > sessionDefault > auto`。旧 `executor.setSessionDefault` 和 `mavisDefaultExecutor` 仅作为兼容来源保留；不再要求用户通过命令才能切换长期默认执行器。
+- 无显式启用列表的旧路由保留 `resolveRequestedExecutorId`，按旧版提示、全局默认、兼容会话偏好和自动选择处理。新列表由 `harness-router.ts` 在入站作用域内解析，不能通过旧提示解析器覆盖。
 - runtime 在 external dispatch 开始时发送 `status` SSE，包含 `executorId`、`executorName`、`executorKind` 以及 manifest 暴露的模型字段；pre-dispatch 回落 Codex 时会补发 Codex 的来源状态，避免 Feishu 最终卡片误显示为外部 agent 已执行。
 - `StreamEvidence`、`workflow-runs.json.execution` 与 `RunSummary` 现在保留 executor 来源字段。Feishu final card 底部按 `来源：executorName (executorId)` 与 `模型：model` 分开展示；只有模型字段真实存在时才显示模型，避免把 `mavis-agent` 误当成模型名。
-- 控制面板执行器页读取 `executor-status.json.defaultExecutorId` 和配置快照，行内标记当前默认来源，详情区提供“设为默认”和“恢复自动”。设置页标题从“Codex CLI 模型来源”收口为“AI 执行与模型来源”，同页同时处理 executor 来源和 Codex 模型来源。
+- 面板执行器页展示最近的运行报告，设置页「执行器与模型」维护选择。配置、启动和实际执行分别核验。
 - 设置页“自适应安全策略”通过 `CTI_SAFETY_POLICY_PROFILE` 保存 `balanced / fluent / strict`，保存并重启 Bridge 后由 runtime 映射为 `bridge_safety_policy_profile`。该入口明确展示档位只影响可降级的低风险动作，不承诺关闭 Owner、平台授权、身份冲突、广播或高风险确认。
 
 外部 Agent Executor v3.10 Windows CLI shim（2026-06-30）：
@@ -1398,9 +1442,9 @@ flowchart TD
   Fallback --> Default
 ```
 
-路由规则：
+以下为旧版路由规则，未使用 3.6 显式启用列表时保留：
 
-- `@codex`、`@claude`、`@local`、`@本地`、`@ollama`、`@codex-oss` 显式覆盖当前会话路由；`@local` / `@本地` 现在指向 `codex`，语义是本轮 Codex 使用 `local_api` 模型来源，不再进入独立 `codex-local-fallback` 执行器。
+- 仅旧路由：`@codex`、`@claude`、`@local`、`@本地`、`@ollama`、`@codex-oss` 显式覆盖当前会话路由；`@local` / `@本地` 现在指向 `codex`，语义是本轮 Codex 使用 `local_api` 模型来源，不再进入独立 `codex-local-fallback` 执行器。
 - 控制面板可写入全局默认 executor；旧 session 默认只作为兼容 fallback，优先级低于全局默认。
 - 没有显式覆盖时，按 capability、executor priority 和当前真实 provider 偏好做自动选择。
 - 本地 agent 的历史工具边界仍由 `ToolSandboxPolicy` 声明，但不再参与 Codex CLI 模型来源切换；本地 API 作为 Codex 模型来源时承接同等 Codex agent 工具能力。
@@ -1530,7 +1574,7 @@ flowchart LR
 - 2026-11-18 本机原生沙箱探测：`:workspace` 能启动受限命令；当前默认 Windows 后端拒绝 `:root=deny` 的严格只挂载策略，显式 MXC 返回当前执行器不可用。专用夹具未被改变；不能把命令启动成功当作越界禁读或完整隔离证明，也未修改系统沙箱配置、安装后端或启动生产 Bridge。
 - 同日补充实际边界探测：裸 `:workspace` 允许修改工作区外、同属系统临时范围的兄弟夹具，并可连接本机 TCP；显式把临时范围设为只读、仅本轮工作区可写且 `network.enabled=false` 后，工作区内写入成功、兄弟夹具写入被拒绝且前像保持，仍可读取兄弟文件和连接本机 TCP。此结果只描述专用本机夹具，不证明其他路径或公网行为；该后端不能据此验收为严格禁读/禁网络的通用执行宿主。`wsl.exe --status` 返回 50 且无可读输出，不能据此断言已安装发行版可用。未更改系统配置或安装组件。
 - 扩展目录会把 `qwen3-coder-next:latest`、`qwen3-coder-next:q4_K_M`、`qwen3-coder:30b`、`qwen3-coder:30b-a3b-q4_K_M`、`qwen3-coder:30b-a3b-q8_0`、`qwen3:14b`、`qwen3:30b`、`qwen3:32b`、`qwen2.5:32b` 标为本地工具候选，安装后仍必须先跑工具探测；默认 `qwen2.5-coder:7b` 定位为文本、总结和保守兜底，不宣称可稳定执行工具。
-- 设置页“AI 执行与模型来源”中的本地 API 通过模型目录读取当前服务实际提供的候选，选择后可保存并重启 Bridge。用户仍可手动输入模型名；扩展目录用于安装管理，不替代当前服务的可用性查询。
+- 设置页“执行器与模型 → Codex → 模型设置”中的本地 API 通过模型目录读取当前服务实际提供的候选，选择后可保存并重启 Bridge。用户仍可手动输入模型名；扩展目录用于安装管理，不替代当前服务的可用性查询。
 - 设置页的“自动识别可用模型”复用 `codex.modelCatalog.list/refresh -> CodexModelCatalogGateway -> codex-model-catalog-cli` 只读链路，按已保存的服务配置分别读取官方 Codex、外部兼容 API 或本地模型目录。浏览器通过 `@codex-im-suite/contracts/panel-settings` 共享类型消费候选；自动识别偏好只在浏览器保存，查询和选择不自动改写模型配置，服务地址变更须保存后重新加载。
 - 截至 2026-06-05，`settings.saveAndRestartBridge` 会先保存 `CTI_CODEX_MODEL_SOURCE`、`CTI_CODEX_ROUTING_MODE`、`CTI_CODEX_API_FALLBACK_CHAIN` 和 `CTI_LOCAL_AI_*`。如果手动来源是 `local_api`，或自动切换链包含 `local_api`，宿主会先准备本地 API 后端再重启 Bridge；Ollama 通过 `scripts/local-llm/start-local-llm.ps1` 启动或复用服务并继承模型目录，非 Ollama 本地后端只做健康探测并记录状态。
 - 扩展页的 Ollama 模型安装走控制面板后端 job：`extension.model.install.start` 启动 `ollama pull`，`extension.installJobs` 轮询进度，`extension.model.install.cancel` 暂停当前拉取，`extension.model.remove` 执行 `ollama rm`，`extension.model.use` 写入本地模型配置并重启 Bridge。模型目录通过 `CTI_OLLAMA_MODELS_DIR` / `OLLAMA_MODELS` 持久化，受控启动的 Ollama 进程会继承该目录。
@@ -1755,7 +1799,7 @@ Shell、可写隔离 stdio MCP 和 LocalAgent 结构化写入共用同一份工�
 
 关键能力：
 
-- 默认执行器来源由 `CTI_DEFAULT_EXECUTOR_ID` 控制；面板“执行器”页可把任一已启用 executor 设为默认或恢复自动，设置页“AI 执行与模型来源”也可选择默认 executor。请求级优先级为显式 `@hint` 高于全局默认 executor，高于兼容的 session default，再进入自动选择。
+- 使用启用列表时，运行时只从该机器人已启用的执行器中选择。临时指令和会话偏好不修改 `CTI_DEFAULT_EXECUTOR_ID`；服务页展示运行报告，选择入口见「3.6 多机器人与并发执行器」。
 - Codex CLI 主模型来源由 `CTI_CODEX_MODEL_SOURCE` 控制，可选官方 Codex、本地 API 或外部 API；本地 API 使用 `CTI_LOCAL_AI_*`，外部 API 使用 `CTI_CODEX_*`。
 - Codex CLI 模型来源由 `CTI_CODEX_ROUTING_MODE`、`CTI_CODEX_MODEL_SOURCE` 和 `CTI_CODEX_API_FALLBACK_CHAIN` 控制；本地 API / 外部 API / 官方 Codex 都是同一个 Codex agent 的模型来源。自动切换只在模型/API 层失败后按链尝试，链里没有 `official` 时不会调用官方 Codex。
 - 记忆索引分五层：Markdown 分区知识库索引、当前会话压缩摘要、按人/按聊天隔离的临时 profile、Feishu 历史片段、`audit.json` 已发结果；不再创建或检索 global profile。运行时按本轮 `memoryMode` 决定是否生成 `MemoryQueryPlan`：普通聊天默认 `off`，不预跑记忆检索；明确回忆请求为 `recall`，工具、Unity/MCP、文件等执行类请求可用 `augment` 少量补充上下文。检索结果会标注来源、置信度、可回答性、质量和结构化 key/value；模型上下文只注入当前用户、当前群和公共长期分区内命中的少量片段，当前请求始终优先。
@@ -1892,13 +1936,13 @@ Unity AIBridge 作为本机桌面工具显示在统一服务页；`tool.aibridge
 - 通过“设置”弹窗修改非敏感路径配置和回复风格配置。
 - 通过“查看会话”弹窗查看会话、历史索引检索和同步状态。
 - WebView 会话列表会合并 `bindings.json`、`sessions.json`、Feishu chat index 和 `feishu-history-index.json`：`localMessageCount` 表示本地 bridge session 消息数，`remoteMessageCount` 表示已同步的飞书远端历史条数；来源标签按远端当前可见、本地绑定和远端历史索引统一推导，避免把已有远端历史误显示成“仅本地”。
-- 查看 workflow run、executor 目录、最近路由选择、全局默认 executor 和兼容的会话默认 executor。
+- 查看 workflow run、执行器目录、最近路由及机器人默认；在本机有绑定的会话详情里设置或清除该会话的选择。
 - 查看计划任务总数、启用/暂停/运行/失败/隔离统计、nextRunAt、执行状态、投递状态和运行历史。正式 CLI Gateway 按窗口来源选择 Runtime；立即运行与取消仅在同一 `CTI_HOME` 的 Bridge 控制入口在线时开放，分别绑定任务版本和具体 runId。调度器负责运行准入、取消信号、最终账本和投递回执；面板只确认受理。正在投递或收尾的实例拒绝取消，仅重试投递依然禁用。
 - 查看节点拓扑、heartbeat、capability inventory 和 fake remote node 状态。
 - 管理 IM 用户权限、角色和最近会话参与人。
 - 本机备份发布和主干发布预检。
 - 查看可操作系统蓝图、机器人八层架构、Prompt Snapshot、Memory 关系与资产索引；Memory 同时展示 Agent Home 自维护档案、版本备份、classifier 调用/跳过与耗时、规则成熟度、锁/哈希冲突和最近更新时间，专业网格、关系缓存和运行诊断默认收进高级区域。
-- 通过“AI 执行与模型来源”配置默认 executor，并配置和测试官方 Codex、本地 API 或外部 API 主模型；常用模式只展示策略、服务、模型和地址，高级字段折叠保留。API key 只写入本机 `config.env`，Web 状态只返回是否已设置和掩码。
+- 通过「设置 → 执行器与模型」管理启用列表和默认执行器，逐项查看模型设置。Codex 可设置并检查官方、本地 API 或外部 API 来源；DeepSeek Harness 密钥只在本机原生窗口输入，本机面板区分保存、可读性和运行报告。
 
 控制面板采用 `Control API + React/Vite + 可选 WinForms/WebView2 壳`：
 
@@ -2005,7 +2049,7 @@ HostBridge 命令协议：
 - 会话：`history.listSessions`、`history.getSessionDetail`、`history.recallBotMessage`、`history.openConversationViewer`
 - 记忆：`memory.status`、`memory.search`、`memory.openSource`、`memory.reminders`、`memory.checkReminders`、`memory.testReminder`、`memory.restoreArchive`、`memory.optimizeStatus`、`memory.optimizePreview`、`memory.optimizeApply`、`memory.optimizeUndo`、`memory.optimizeDiscard`、`memory.optimizeSchedule`
 - 设置与路径：`settings.read`、`settings.save`、`settings.listReplyPresets`、`settings.applyReplyPreset`、`settings.summarizeReplyStyle`、`path.pickFolder`、`path.pickFile`、`path.openAny`
-- 面板共享设置快照的 `runtimeBackend` 投影 `config.env` 的 `CTI_RUNTIME`，值为 `claude`、`codex` 或 `auto`。只有设置页显式提交此字段才写该项，旧客户端和默认执行器操作保留原值；语音设置 Host 只读显示。运行引擎在启动时选择，模型来源只在 Codex 链生效，`auto` 保持 Claude 可用时优先。面板使用已保存的 Codex 引擎与模型链判断是否需要在重启前准备本地 API，重启提示不把配置当成实际调用回执。
+- 共享设置快照的 `runtimeBackend` 对应 `CTI_RUNTIME`。旧客户端缺字段时保留原值；旧 `auto` 仍优先 Claude。未固定机器人在本机显式编辑列表或默认值时，设置页按默认执行器同步提交兼容引擎（Claude CLI 用 `claude`，其余用 `codex`），不是把其他执行器的任务交给 Codex。固定机器人的默认值由主面板维护。模型和语音单独保存不切换引擎。是否准备本地 API 还须核验已启用 Codex 及其模型来源。
 - 历史消息解析会优先提取 Feishu `text / post / interactive` 内容；`interactive` 原始卡片 JSON 会被转换为通用展示字段，卡片消息不再统一显示成 `[卡片消息]` 占位。对旧索引里遗留的卡片占位，控制面板会按 `messageId` 从 `data/audit.json` 回填可见摘要，并忽略 audit 里同样只有客户端升级提示的无效摘要。远端同步若发现 `body.content` 只有兼容占位，会保留整条 Feishu message item 作为 `RawContent`，让后续详情解析继续寻找嵌套卡片正文、summary、`image_key/file_key` 和附件资源，尽量不要求用户手动全量重同步。
 - 历史消息解析会保留飞书 `image / file` 资源键和文件名，也会从 `interactive` 卡片 JSON 里递归提取内嵌 `image_key/file_key` 作为附件资源；旧索引缺少资源元数据时，详情页会触发一次会话级 full sync 尝试补齐。资源下载失败或权限不足时，前端显示明确的附件占位和状态，不伪装成已加载图片。
 
@@ -2265,7 +2309,8 @@ flowchart LR
 - `CTI_LOCAL_AI_PDF_INPUT`：默认 `false`。只对手动选定的兼容 API 入口启用本轮 PDF；不经 Files API、外链或自动切换。设置面板更换服务、地址或模型时需要重新选择。
 - `CTI_LOCAL_AI_STREAM`：默认 `false`。用于正式 `local_api` 兼容推理；面板测试按当前开关选择普通或流式文本探测。工具探测和模型目录仍用普通 JSON。
 - `CTI_CODEX_ROUTING_MODE`：`manual` 或 `auto_failover`，决定手动来源还是自动切换链。
-- `CTI_DEFAULT_EXECUTOR_ID`：全局默认 executor id。为空时按显式 hint、兼容 session 默认和自动选择；非空时优先于历史会话默认值，低于本轮 `@codex` / `@mavis` 等显式 hint。
+- `CTI_DEFAULT_EXECUTOR_ID`：当前机器人默认执行器。设置 `CTI_ENABLED_EXECUTOR_IDS` 后必须属于该列表，本轮可信指令和会话偏好依次优先于默认；未设置列表时保留旧版兼容顺序。
+- `CTI_DSH_MODEL`：DeepSeek Harness 使用的模型，空值沿用 Flash；只接受 `deepseek-flash` 或 `deepseek-v4-pro`。模型授权在本机原生窗口单独设置。
 - `CTI_CODEX_MODEL_SOURCE`：`official`、`local_api` 或 `external_api`，手动模式下决定 Codex CLI 模型来源。
 - `CTI_CODEX_API_FALLBACK_CHAIN`：自动切换模式下的来源顺序，默认 `local_api,external_api`；只有显式包含 `official` 才允许调用官方 Codex。
 - `CTI_LIGHT_CHAT_FAST_PATH_ENABLED`、`CTI_LIGHT_CHAT_FAST_PATH_TIMEOUT_MS`、`CTI_LIGHT_CHAT_HISTORY_LIMIT`、`CTI_LIGHT_CHAT_MAX_INPUT_CHARS`：控制 Feishu 轻聊天 fast path，默认启用、独立预算 2000ms、最多保留 2 条短历史、输入上限 280 字符；禁用后普通 provider 路由仍按原策略执行。`CTI_PROVIDER_CIRCUIT_COOLDOWN_MS` 控制本地 provider 熔断冷却，默认 60000ms；`CTI_CODEX_FAILOVER_CANDIDATE_TIMEOUT_MS` 控制 Codex 自动来源候选首个有效事件期限，默认 2000ms；`CTI_MEMORY_INTENT_TIMEOUT_MS` 控制记忆意图分类预算，默认及最低有效值为 30000ms、最大 60000ms。`CTI_CODEX_RESET_STATE=true` 只用于诊断确认 Codex 状态库不兼容后的单次重置，默认保留健康状态库。`CTI_CODEX_BLOCKED_SKILLS` 以逗号或分号追加 bridge Codex Home 禁用 skill，`github-memory-protocol` 始终默认禁用。`CTI_FEISHU_LIGHT_CONTEXT_LIMIT` / `bridge_feishu_light_context_limit` 控制 Feishu 群聊轻量上下文补捞数量，默认 6 条、最大 12 条，只用于被 @ 或回复触发的短接话上下文。
@@ -2277,7 +2322,7 @@ flowchart LR
 - `CTI_MEMORY_OPTIMIZER_ENABLED` / `CTI_MEMORY_OPTIMIZER_INTERVAL_DAYS` / `CTI_MEMORY_OPTIMIZER_MODEL_SOURCE`：控制记忆定期整理草稿，默认关闭、7 天、`codex_primary`。
 - `CTI_OLLAMA_*` 保留兼容；未设置 `CTI_LOCAL_AI_*` 时继续作为默认值来源。
 
-旧 `CTI_LOCAL_LLM_SERVER_EXE`、`CTI_LOCAL_LLM_MODEL_PATH`、`CTI_LOCAL_LLM_SERVER_ARGS`、`llama-server.exe` 和 GGUF 路径配置已废弃。`CTI_LOCAL_LLM_*` 中的路由键暂时保留为兼容项；用户可见配置统一通过面板“AI 执行与模型来源”写入默认 executor、官方 Codex、本地 API、外部 API或自动切换链。
+旧 `CTI_LOCAL_LLM_SERVER_EXE`、`CTI_LOCAL_LLM_MODEL_PATH`、`CTI_LOCAL_LLM_SERVER_ARGS`、`llama-server.exe` 和 GGUF 路径配置已废弃。`CTI_LOCAL_LLM_*` 中的路由键暂时保留为兼容项；用户可见配置统一通过面板「执行器与模型」管理启用列表和各执行器的模型设置。
 
 Ignis 会话映射：
 

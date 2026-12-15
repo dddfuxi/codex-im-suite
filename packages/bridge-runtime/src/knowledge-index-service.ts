@@ -1,5 +1,7 @@
+import { createHash, type Hash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeUtf8TextAtomic } from './atomic-text-file.js';
 
 import {
   buildKnowledgeIndexFromMarkdown,
@@ -24,6 +26,8 @@ import {
   writeMemoryGraphIndex,
 } from './memory-graph.js';
 import { writeMemoryMasterIndex } from './agent-home.js';
+import { AgentHomeDocumentError, decodeMemoryMarkdown } from './agent-home-document.js';
+import { readBoundedRegularFile, verifyUnredirectedPath } from './verified-file.js';
 
 export interface KnowledgeIndexStatus {
   schema: 'codex-im-suite/knowledge-index-status/v1';
@@ -58,89 +62,133 @@ export interface KnowledgeIndexWatcher {
 
 const STATUS_SCHEMA: KnowledgeIndexStatus['schema'] = 'codex-im-suite/knowledge-index-status/v1';
 const MAX_MARKDOWN_FILES = 2000;
+const MAX_SOURCE_BYTES = 16 * 1024 * 1024;
+const unsafeSource = () => new Error('invalid_memory_source_file');
 const WATCHER_HEARTBEAT_MS = Math.max(5_000, Number.parseInt(process.env.CTI_MEMORY_WATCHER_HEARTBEAT_MS || '30000', 10) || 30_000);
 const WATCHER_STATUS_FRESH_MS = Math.max(WATCHER_HEARTBEAT_MS * 3, Number.parseInt(process.env.CTI_MEMORY_WATCHER_STATUS_FRESH_MS || '120000', 10) || 120_000);
 
+const MEMORY_ROOTS = [MEMORY_V3_RELATIVE_DIR, MEMORY_V2_RELATIVE_DIR];
+const MEMORY_PARTITIONS = ['users', 'groups', 'long-term'];
+const ARCHIVE_ROOT = path.join('archive', 'memory-items');
+const WATCHED_ROOTS = [...MEMORY_ROOTS.flatMap((dir) => MEMORY_PARTITIONS.map((partition) => path.join(dir, partition))), ARCHIVE_ROOT];
+const ARCHIVE_FILE = /^[a-f0-9]{64}\.json$/iu;
+const BACKUP_FILE = /\.(?:bak|backup|tmp|orig)\.md$/iu;
+
 function shouldSkipDirectory(name: string): boolean {
-  return name === '.git'
-    || name === '.cti-index'
-    || name === 'node_modules'
-    || name === 'archive'
-    || name === '.obsidian';
+  return name.startsWith('.') || /^(?:node_modules|archive|backups?|cache)$/iu.test(name);
+}
+
+// A recursive watch also sees our own index/guide/status writes. Only source
+// partitions and their ancestors can change the indexed data. A nameless event
+// requests a comparison, never an unconditional rebuild or status write.
+function mayChangeSources(event: string, filename: string | Buffer | null): boolean {
+  if (!filename?.length) return true;
+  const name = path.normalize(String(filename).replace(/\\/gu, '/')).toLowerCase();
+  for (const base of WATCHED_ROOTS) {
+    if (base === name || base.startsWith(name + path.sep)) return true;
+    if (!name.startsWith(base + path.sep)) continue;
+    const parts = name.slice(base.length + 1).split(path.sep);
+    const leaf = parts.pop()!;
+    if (parts.some(shouldSkipDirectory) || shouldSkipDirectory(leaf) || BACKUP_FILE.test(leaf)) return false;
+    // A rename may be removal of a whole directory, so stat cannot classify it.
+    return event === 'rename' || (base === ARCHIVE_ROOT ? ARCHIVE_FILE.test(leaf) : leaf.endsWith('.md'));
+  }
+  return false;
 }
 
 function collectMarkdownFiles(root: string, limit = MAX_MARKDOWN_FILES): string[] {
   const files: string[] = [];
   const visit = (dir: string) => {
-    if (files.length >= limit) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (!shouldSkipDirectory(entry.name)) visit(fullPath);
-      } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+      } else if (entry.isFile() && /\.md$/i.test(entry.name) && !entry.name.startsWith('.') && !BACKUP_FILE.test(entry.name)) {
+        if (files.length >= limit) throw new Error('memory_source_limit_exceeded');
         files.push(fullPath);
       }
-      if (files.length >= limit) return;
     }
   };
   // 新可见布局优先，旧 v2 在迁移期继续只读索引。
-  for (const sourceRoot of [
-    path.join(root, MEMORY_V3_RELATIVE_DIR),
-    path.join(root, MEMORY_V2_RELATIVE_DIR),
-  ]) {
-    if (!fs.existsSync(sourceRoot)) continue;
-    visit(sourceRoot);
-    if (files.length >= limit) break;
+  for (const dir of MEMORY_ROOTS) {
+    const sourceRoot = path.join(root, dir);
+    verifyUnredirectedPath(sourceRoot, true, unsafeSource);
+    const stat = fs.lstatSync(sourceRoot, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('invalid_memory_source_root');
+    for (const entry of fs.readdirSync(sourceRoot, { withFileTypes: true })) {
+      if (entry.isDirectory() && MEMORY_PARTITIONS.includes(entry.name)) visit(path.join(sourceRoot, entry.name));
+    }
   }
   return files;
 }
 
-function readMarkdownSource(filePath: string): KnowledgeSourceFile | null {
+class InvalidMemoryEncoding extends Error {}
+
+function readMarkdownSource(filePath: string): KnowledgeSourceFile {
+  const bytes = readBoundedRegularFile(filePath, MAX_SOURCE_BYTES, unsafeSource);
+  const updatedAt = fs.lstatSync(filePath).mtime.toISOString();
   try {
-    const stat = fs.statSync(filePath);
     return {
       path: filePath,
-      content: fs.readFileSync(filePath, 'utf-8'),
-      updatedAt: stat.mtime.toISOString(),
+      content: decodeMemoryMarkdown(bytes),
+      updatedAt,
     };
   } catch {
-    return null;
+    throw new InvalidMemoryEncoding('记忆源文件编码异常，已暂停更新索引。请检查 UTF-8、空字符或替换字符。');
   }
 }
 
 function collectIndexableMemorySources(root: string): KnowledgeSourceFile[] {
   return collectMarkdownFiles(root)
     .map(readMarkdownSource)
-    .filter((file): file is KnowledgeSourceFile => !!file)
     .filter((file) => isIndexableMemoryV2SourceFile(root, file));
 }
 
-function countMemoryItemArchives(root: string): number {
-  const archiveDir = path.join(root, 'archive', 'memory-items');
-  if (!fs.existsSync(archiveDir)) return 0;
-  let count = 0;
+function scanArchives(root: string, digest: Hash) {
+  const archiveDir = path.join(root, ARCHIVE_ROOT);
+  verifyUnredirectedPath(archiveDir, true, unsafeSource);
+  const archivedBySource = new Map<string, number>();
+  let archivedCount = 0;
   const visit = (directory: string): void => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       const fullPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) visit(fullPath);
-      else if (entry.isFile() && entry.name.toLowerCase().endsWith('.json')) {
+      if (entry.isDirectory() && !shouldSkipDirectory(entry.name)) visit(fullPath);
+      else if (entry.isFile() && ARCHIVE_FILE.test(entry.name)) {
+        const bytes = readBoundedRegularFile(fullPath, MAX_SOURCE_BYTES, unsafeSource);
+        digest.update(fullPath).update('\0').update(createHash('sha256').update(bytes).digest());
         try {
-          const archive = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as { schema?: string; archiveId?: string };
-          if (archive.schema === 'codex-im-suite/memory-item-archive/v1' && /^[a-f0-9]{64}$/u.test(archive.archiveId || '')) count += 1;
+          const archive = JSON.parse(decodeMemoryMarkdown(bytes)) as {
+            schema?: string; archiveId?: string; sourceRelativePath?: string;
+          };
+          if (archive.schema !== 'codex-im-suite/memory-item-archive/v1' || archive.archiveId !== entry.name.slice(0, -5)) continue;
+          archivedCount++;
+          const key = archive.sourceRelativePath;
+          if (typeof key === 'string' && key) archivedBySource.set(key, (archivedBySource.get(key) || 0) + 1);
         } catch {
           // 损坏归档不进入计数，后续由归档中心隔离并展示诊断。
         }
       }
     }
   };
-  visit(archiveDir);
-  return count;
+  if (fs.existsSync(archiveDir)) visit(archiveDir);
+  return { archivedCount, archivedBySource };
+}
+
+function scanSources(root: string) {
+  const sources = collectIndexableMemorySources(root);
+  const digest = createHash('sha256');
+  for (const source of sources) {
+    digest.update(source.path).update('\0').update(source.updatedAt || '').update('\0').update(source.content).update('\0');
+  }
+  return { sources, ...scanArchives(root, digest), fingerprint: digest.digest('hex') };
+}
+
+function indexError(error: unknown): string {
+  if (error instanceof InvalidMemoryEncoding || error instanceof AgentHomeDocumentError) return error.message;
+  if (error instanceof Error && error.message === 'memory_source_limit_exceeded') return '记忆源文件数量超出上限，已暂停更新索引。';
+  if (error instanceof Error && error.message === 'invalid_memory_source_file') return '记忆源路径异常、文件非独立或超过 16 MiB，已暂停更新索引。';
+  return '记忆索引更新失败，请检查源文件、目录访问和磁盘状态。';
 }
 
 function makeStatus(
@@ -195,16 +243,15 @@ function isFreshWatcherStatus(status: KnowledgeIndexStatus | null): boolean {
 
 function writeKnowledgeStatus(memoryRoot: string, status: KnowledgeIndexStatus): void {
   const statusPath = getKnowledgeStatusPath(memoryRoot);
-  fs.mkdirSync(path.dirname(statusPath), { recursive: true });
-  const tmp = `${statusPath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({
+  writeUtf8TextAtomic(statusPath, JSON.stringify({
     ...status,
     statusUpdatedAt: new Date().toISOString(),
-  }, null, 2), 'utf-8');
-  fs.renameSync(tmp, statusPath);
+  }, null, 2));
 }
 
-export function rebuildKnowledgeIndex(memoryRoot: string): KnowledgeIndexStatus {
+type ProjectionWriter = (filePath: string, before: string | null, after: string) => void;
+
+export function rebuildKnowledgeIndex(memoryRoot: string, writeProjection?: ProjectionWriter): KnowledgeIndexStatus {
   const root = path.resolve(memoryRoot);
   if (!fs.existsSync(root)) {
     return makeStatus(root, {
@@ -213,15 +260,25 @@ export function rebuildKnowledgeIndex(memoryRoot: string): KnowledgeIndexStatus 
     });
   }
 
-  const sources = collectIndexableMemorySources(root);
+  const status = publishKnowledgeIndex(root, scanSources(root), writeProjection);
+  writeKnowledgeStatus(root, status);
+  return status;
+}
+
+function publishKnowledgeIndex(
+  root: string,
+  { sources, archivedCount, archivedBySource }: ReturnType<typeof scanSources>,
+  writeProjection?: ProjectionWriter,
+): KnowledgeIndexStatus {
   const index = buildKnowledgeIndexFromMarkdown({
     memoryRoot: root,
     files: sources,
   });
-  index.stats.archivedCount = countMemoryItemArchives(root);
-  writeKnowledgeIndex(root, index);
-  writeMemoryMasterIndex(root, index);
+  index.stats.archivedCount = archivedCount;
   const graph = buildMemoryGraphFromKnowledgeIndex(index);
+  // Validate and refresh the human projection before replacing a healthy index.
+  writeMemoryMasterIndex(root, { ...index, readableSources: sources, archivedBySource }, writeProjection);
+  writeKnowledgeIndex(root, index);
   writeMemoryGraphIndex(root, graph);
   const status = makeStatus(root, {
     exists: true,
@@ -237,26 +294,28 @@ export function rebuildKnowledgeIndex(memoryRoot: string): KnowledgeIndexStatus 
     generatedAt: index.generatedAt,
     lastIndexedAt: new Date().toISOString(),
   });
-  writeKnowledgeStatus(root, status);
   return status;
 }
 
 export function readKnowledgeIndexStatus(memoryRoot: string): KnowledgeIndexStatus {
   const root = path.resolve(memoryRoot);
-  const markdownFileCount = fs.existsSync(root) ? collectIndexableMemorySources(root).length : 0;
   const persisted = readPersistedStatus(root);
-  if (persisted) {
-    return makeStatus(root, {
-      ...persisted,
-      exists: fs.existsSync(getKnowledgeIndexPath(root)),
-      markdownFileCount,
-      watching: isFreshWatcherStatus(persisted),
-    });
-  }
-  return makeStatus(root, {
-    exists: fs.existsSync(getKnowledgeIndexPath(root)),
-    markdownFileCount,
+  const status = makeStatus(root, {
+    lastIndexedAt: persisted?.lastIndexedAt,
+    lastEventAt: persisted?.lastEventAt,
+    lastError: persisted?.lastError,
+    watcherStartedAt: persisted?.watcherStartedAt,
+    watcherPid: persisted?.watcherPid,
+    statusUpdatedAt: persisted?.statusUpdatedAt,
+    watching: isFreshWatcherStatus(persisted),
   });
+  try {
+    status.markdownFileCount = collectIndexableMemorySources(root).length;
+  } catch (error) {
+    status.markdownFileCount = persisted?.markdownFileCount ?? 0;
+    status.lastError = indexError(error);
+  }
+  return status;
 }
 
 export function searchKnowledge(
@@ -274,7 +333,12 @@ export function searchKnowledge(
 
 export function startKnowledgeIndexWatcher(memoryRoot: string): KnowledgeIndexWatcher {
   const root = path.resolve(memoryRoot);
-  let status = rebuildKnowledgeIndex(root);
+  const previous = readPersistedStatus(root);
+  let status = makeStatus(root, {
+    markdownFileCount: previous?.markdownFileCount ?? 0,
+    lastIndexedAt: previous?.lastIndexedAt,
+  });
+  let fingerprint: string | undefined;
   let timer: NodeJS.Timeout | null = null;
   let heartbeat: NodeJS.Timeout | null = null;
   let watcher: fs.FSWatcher | null = null;
@@ -292,45 +356,56 @@ export function startKnowledgeIndexWatcher(memoryRoot: string): KnowledgeIndexWa
       if (fs.existsSync(root)) {
         writeKnowledgeStatus(root, status);
       }
-    } catch (error) {
-      status.lastError = error instanceof Error ? error.message : String(error);
+    } catch {
+      status.lastError = '记忆索引状态无法保存，请检查目录访问和磁盘状态。';
     }
   };
 
-  const scheduleRebuild = () => {
-    if (timer) clearTimeout(timer);
-    persistStatus({
-      watching: !!watcher,
-      lastEventAt: new Date().toISOString(),
-    });
-    timer = setTimeout(() => {
-      try {
-        status = rebuildKnowledgeIndex(root);
-        persistStatus({
-          watching: !!watcher,
-          lastError: undefined,
-        });
-      } catch (error) {
-        status = makeStatus(root, {
-          watching: !!watcher,
-          lastError: error instanceof Error ? error.message : String(error),
-        });
-        persistStatus();
-      }
-    }, 750);
+  const refresh = (force: boolean) => {
+    let scanned = false;
+    try {
+      if (!fs.existsSync(root)) throw new Error('memory_root_missing');
+      const scan = scanSources(root);
+      if (!force && scan.fingerprint === fingerprint) return;
+      scanned = true;
+      fingerprint = scan.fingerprint;
+      status = publishKnowledgeIndex(root, scan);
+    } catch (error) {
+      if (!scanned) fingerprint = undefined;
+      const lastError = indexError(error);
+      // Keep the last successful counts and timestamp. Even when a source is
+      // corrupt, a nameless notification from status.json must not echo forever.
+      if (!force && lastError === status.lastError) return;
+      status.lastError = lastError;
+    }
+    persistStatus({ watching: !!watcher, lastEventAt: force ? undefined : new Date().toISOString() });
   };
 
+  const stop = (lastError?: string) => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (heartbeat) clearInterval(heartbeat);
+    heartbeat = null;
+    watcher?.close();
+    watcher = null;
+    persistStatus({ watching: false, lastError: lastError ?? status.lastError });
+  };
+
+  refresh(true);
   try {
     if (fs.existsSync(root)) {
-      watcher = fs.watch(root, { recursive: true }, (_event, filename) => {
-        const name = String(filename || '');
-        if (!name || /\.md$/i.test(name)) scheduleRebuild();
+      watcher = fs.watch(root, { recursive: true }, (event, filename) => {
+        if (!watcher || !mayChangeSources(event, filename)) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = null;
+          refresh(false);
+        }, 750);
       });
-      status.watching = true;
+      watcher.on('error', () => stop('记忆索引监听已中断，请检查记忆目录后重启 Bridge。'));
     }
-  } catch (error) {
-    status.lastError = error instanceof Error ? error.message : String(error);
-    status.watching = false;
+  } catch {
+    status.lastError = '记忆索引监听无法启动，请检查记忆目录后重启 Bridge。';
   }
   persistStatus({ watching: !!watcher });
 
@@ -342,22 +417,12 @@ export function startKnowledgeIndexWatcher(memoryRoot: string): KnowledgeIndexWa
   }
 
   return {
-    close: () => {
-      if (timer) clearTimeout(timer);
-      timer = null;
-      if (heartbeat) clearInterval(heartbeat);
-      heartbeat = null;
-      watcher?.close();
-      watcher = null;
-      persistStatus({ watching: false });
-    },
+    close: () => stop(),
     status: () => ({ ...status }),
     rebuild: async () => {
-      status = rebuildKnowledgeIndex(root);
-      persistStatus({
-        watching: !!watcher,
-        lastError: undefined,
-      });
+      if (timer) clearTimeout(timer);
+      timer = null;
+      refresh(true);
       return { ...status };
     },
   };

@@ -19,6 +19,11 @@ import {
 } from '../../lib/bridge/agent-architecture.js';
 
 describe('agent architecture registry', () => {
+  it('keeps the per-turn executor override out of model instructions', () => {
+    const policy = compileAgentArchitectureRegistry().policyById['capability_router.harness_selection'];
+    assert.match(policy.responsibility, /fresh private Owner.*derived requests.*Never switch executors/);
+    assert.deepEqual(policy.promptLines, []);
+  });
   it('keeps group and member restrictions outside model control', () => {
     const policy = compileAgentArchitectureRegistry().policyById['policy_registry.feishu_group_ceiling'];
     assert.match(policy.responsibility, /group and member denials.*Never grant access.*original sender/u);

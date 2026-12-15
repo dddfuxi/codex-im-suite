@@ -97,38 +97,52 @@ internal sealed partial class MainForm
 
     private void AskForBotAccount(BotFleet.Profile bot)
     {
-        using var dialog = new Form { Text = "配置接入 · " + bot.Name, Font = Font, AutoScaleMode = AutoScaleMode.Dpi,
+        using var dialog = BuildAccountDialog(_fleet, bot, Font);
+        dialog.ShowDialog(this);
+    }
+
+    internal static Form BuildAccountDialog(BotFleet fleet, BotFleet.Profile bot, Font font, HttpMessageHandler? handler = null)
+    {
+        var dialog = new Form { Text = "配置接入 · " + bot.Name, Font = font, AutoScaleMode = AutoScaleMode.Dpi,
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
-            ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(560, 355) };
+            ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent, ClientSize = new Size(560, 355),
+            AutoScroll = true };
+        dialog.SuspendLayout();
         var y = 18;
         void Hint(string text)
         {
-            dialog.Controls.Add(new Label { Left = 20, Top = y, Width = 520, Height = 26, Text = text });
-            y += 30;
+            var hint = new Label { Left = 20, Top = y, Width = 520, Font = font, Text = text, UseMnemonic = false };
+            var height = hint.GetPreferredSize(new Size(510, 0)).Height + 5;
+            hint.Height = height;
+            dialog.Controls.Add(hint);
+            y += height + 6;
         }
         TextBox Field(string label, string initial = "", bool password = false)
         {
-            dialog.Controls.Add(new Label { Left = 20, Top = y + 4, Width = 124, Text = label });
-            var box = new TextBox { Left = 145, Top = y, Width = 395, Text = initial, UseSystemPasswordChar = password, MaxLength = 256 };
+            dialog.Controls.Add(new Label { Left = 20, Top = y + 3, Width = 124, Height = font.Height + 6, Text = label });
+            var box = new TextBox { Left = 145, Top = y, Width = 395, Text = initial, UseSystemPasswordChar = password,
+                AccessibleName = label, MaxLength = 256 };
             dialog.Controls.Add(box);
-            y += 39;
+            y += Math.Max(39, box.PreferredHeight + 10);
             return box;
         }
-        Hint("填写此机器人的飞书自建应用。密钥仅保存到该机器人的本机配置。");
+        Hint("填写飞书自建应用凭据，密钥仅在本机保存。");
         var app = Field("App ID", bot.Get("CTI_FEISHU_APP_ID"));
         app.ReadOnly = app.TextLength > 0;
         var secret = Field("App Secret", password: true);
-        if (bot.Get("CTI_FEISHU_APP_SECRET").Length > 0) secret.PlaceholderText = "已保存，留空保持";
-        TextBox? owner = null, mavis = null;
+        if (app.ReadOnly && bot.Get("CTI_FEISHU_APP_SECRET").Length > 0) secret.PlaceholderText = "已保存，留空保持";
+        var ok = new Button { Width = 132, Height = 36, Text = "保存" };
+        FeishuOwnerPicker? owner = null;
+        TextBox? mavis = null;
         ComboBox? deepSeekModel = null;
         TextBox? deepSeekKey = null;
         CheckBox? clearDeepSeek = null;
         if (bot.Get("CTI_FEISHU_OWNER_USERS").Length == 0)
         {
-            owner = Field("Owner Open ID");
-            owner.PlaceholderText = "本人在此应用下的 ou_…";
+            owner = new FeishuOwnerPicker(dialog, fleet, bot, app, secret, ok, y, handler);
+            y = owner.Bottom;
         }
-        else Hint("已设置 Owner。成员与角色请在对应机器人的「权限」中管理。");
+        else Hint("已设置管理员。请在这台机器人的「权限」页管理成员和角色。");
         if (bot.Harness == "deepseek")
         {
             dialog.Controls.Add(new Label { Left = 20, Top = y + 4, Width = 124, Text = "DeepSeek 模型" });
@@ -161,7 +175,7 @@ internal sealed partial class MainForm
             Hint("使用 DeepSeek 官方 API，按用量计费。密钥由当前 Windows 用户加密保存。");
             Hint("会将本轮问题和任务所需的上下文发送到 api.deepseek.com。");
         }
-        else if (bot.Harness == "minimax")
+        else if (bot.UsesMiniMax)
         {
             mavis = Field("MiniMax Code", BotFleet.SuggestMiniMax(bot.Get("CTI_MAVIS_CLI_PATH")));
             mavis.PlaceholderText = "未发现 MCode CLI 0.8.x，可先保存飞书接入";
@@ -185,27 +199,37 @@ internal sealed partial class MainForm
             y += 30;
             Hint("MCode 0.8.x 用于纯文字问答。兼容的 Mavis 用于 Owner 可写项目开发。");
         }
-        Hint("请在飞书开放平台启用机器人与长连接。保存后，到对应面板启动服务。");
-        var ok = new Button { Text = "保存", DialogResult = DialogResult.OK, Left = 445, Top = y + 8, Width = 95, Height = 34 };
-        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Left = 340, Top = y + 8, Width = 95, Height = 34 };
-        dialog.Controls.AddRange([ok, cancel]);
+        if (bot.Harness == "deepseek-harness")
+            Hint("DeepSeek Harness 的模型在「设置」中配置。");
+        Hint("在飞书启用机器人和长连接后，到「服务」页启动。");
+        ok.Location = new Point(408, y + 8);
+        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Left = 302, Top = y + 8, Width = 95, Height = 36 };
+        dialog.Controls.AddRange([cancel, ok]);
         dialog.AcceptButton = ok;
         dialog.CancelButton = cancel;
         dialog.ClientSize = new Size(560, y + 60);
-        while (dialog.ShowDialog(this) == DialogResult.OK)
+        dialog.ResumeLayout();
+        ok.Click += async (_, _) =>
         {
+            if (owner != null && owner.NeedsLookup)
+            {
+                await owner.LookupAsync();
+                return;
+            }
             try
             {
                 if (deepSeekModel?.SelectedIndex == -1) throw new InvalidOperationException("请选择 DeepSeek 模型。");
                 var model = deepSeekModel?.SelectedIndex switch { 0 => DeepSeek.Flash, 1 => DeepSeek.Pro, _ => "" };
-                _fleet.Configure(bot.Id, bot.Revision, new(app.Text, secret.Text, owner?.Text ?? "", mavis?.Text ?? "",
-                    model, deepSeekKey?.Text ?? "", clearDeepSeek?.Checked == true));
-                return;
+                fleet.Configure(bot.Id, bot.Revision, new(app.Text, secret.Text, owner?.OpenId ?? "", mavis?.Text ?? "",
+                    model, deepSeekKey?.Text ?? "", clearDeepSeek?.Checked == true), owner?.Candidate);
+                dialog.DialogResult = DialogResult.OK;
             }
             catch (InvalidOperationException ex)
             {
                 MessageBox.Show(dialog, ex.Message, "接入未保存", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-        }
+            catch { MessageBox.Show(dialog, "请核对本机的配置与权限，刷新后重试。", "接入未保存", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        };
+        return dialog;
     }
 }

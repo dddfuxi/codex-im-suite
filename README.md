@@ -1,20 +1,43 @@
 # codex-im-suite
 
-## 3.5 在一台电脑上使用多个飞书机器人
+## 3.6.1 查看记忆文档
 
-本机中控打开 **机器人管理 → 添加机器人**，填写名称，选择 **Codex、DeepSeek、MiniMax Code 或 Claude**。原来的 Bridge 显示为「主机器人」，无需迁移。最多管理 16 个，含主机器人。
+在本机面板打开 **专业 → 记忆索引 → 记忆文档**。点 **预览** 就能直接读中文原文；需要在默认编辑器查看时点 **外部打开**。如果预览正常而编辑器显示乱码，请用 UTF-8 重新打开，先别保存乱码。遇到文件损坏、路径异常或文件过大，面板会标出具体文件，其他正常文档仍可阅读。
 
-**使用 DeepSeek**：新机器人选 DeepSeek；已有机器人先在对应面板停止 Bridge，再回到主面板点「编辑」切换，沿用原飞书应用。点「配置接入」，选择 Flash（默认）或 V4 Pro，填入本人的 [DeepSeek API Key](https://platform.deepseek.com/api_keys)，保存后启动对应 Bridge。可以先保存飞书接入，稍后再补密钥；已有密钥留空保持，勾选清除可移除。不要把密钥发到聊天中。
+- **机器人行为**：身份、规则和工具说明。它们影响回复方式，不能替代权限设置。
+- **阅读入口**：《记忆总索引》按来源列出记忆数量，《记忆库说明》解释目录和生命周期。两份都不会整篇发给模型。新生成的用户印象等文档把机器状态放在正文末尾；旧文档中的 `cti-memory-state` 是程序读取的编码数据，请保留。
+- **自维护记录**：展开查看最近实际维护时间和分类统计。分类失败和跳过不代表写入；没有统计时显示未知。
 
-DeepSeek 通过[官方 API](https://api-docs.deepseek.com/zh-cn/)按量计费，不使用 DeepSeek Harness 桌面版登录。请求会把本轮问题及任务所需上下文发往官方服务。支持问答和当前机器人权限内的工具任务，暂不接收输入附件；「仅本地」模式不会访问官方 API。配置成功不代表已验证余额或推理。首次可在飞书私聊发「请只回复：DeepSeek 已收到」，到运行历程核对实际后端与模型。若主机器人已切换至 DeepSeek，回退到 3.4 前先将其改回旧版支持的后端。
+## 3.6 给一个机器人启用多个执行器
 
-1. 在新机器人旁点 **配置接入**。在本机弹窗填写另一套飞书自建应用的 App ID、App Secret 和本人在该应用下的 Open ID。密钥留空可保留已保存的值。不要把密钥发到聊天中。每个机器人需要不同的应用；绑定后如要换应用，请新建机器人。
+**执行器负责做事，模型是它使用的服务。** 例如，一个机器人可以让日常会话用 Codex，另一个会话用 DeepSeek Harness，两边同时处理任务。每条请求只交给一个执行器。官方模型、本地 API、外部 API 是模型设置，不出现在「默认执行后端」里。
+
+1. 在对应机器人的本机面板打开 **设置 → 执行器与模型**，勾选所需的 Codex、DeepSeek Harness、MiniMax Code 或 Claude CLI，并保留一个默认执行器。默认已绑定时，先停止该机器人的 Bridge，再到主面板 **机器人管理 → 编辑** 更换默认；仍可单独增减其他执行器。
+2. 点各行的 **模型设置**。Codex 可选官方、本地 API、外部 API 或自动切换；MiniMax Code 和 Claude CLI 跟随各自的客户端。配置完成后点 **保存并重启 Bridge**。勾选只表示允许使用，安装、登录和模型授权仍需就绪。
+3. 在 **会话 → 会话详情 → 会话执行器** 为有本地绑定的会话选择执行器，点 **仅保存此会话**。改回「跟随机器人」即可清除单独设置。启用列表未变时，下次请求即可使用。已停用的会话绑定须重新选择，不会自动转发给其他执行器。
+4. 只想临时切换一次，当前 Owner 可在飞书私聊的新消息开头写 `@dsh 解释这段代码`，也可用 `@codex`、`@minimax`、`@claude`，指令与任务之间留空格。优先级是**本轮指令 → 会话设置 → 机器人默认**。群聊和普通成员不能临时改派。到「运行历程」核对实际执行器、模型和工具结果。
+
+**使用 DeepSeek Harness**：先安装带命令行入口的 Windows 桌面版并绑定飞书应用。在 **设置 → 执行器与模型 → DeepSeek Harness → 模型设置** 选择 Flash（默认）或 V4 Pro。首次点 **配置模型接入**，在本机窗口填写一次 [DeepSeek 模型密钥](https://platform.deepseek.com/api_keys)。同一 Windows 用户、机器人和飞书应用以后自动复用，无需再填或发给机器人。更换或清除时才需打开 **管理本机凭证**。
+
+看到 **未加载凭证 · 待重启**，先核对面板中尚未保存的修改，再点 **保存并重启 Bridge**。只想应用已保存的配置，可在该机器人的「服务」页单独重启 Bridge。**本机凭证可读取** 只说明本机解密和格式检查通过，云端调用以实际任务为准。飞书显示已连接也不等于已收到群消息。
+
+套件调用桌面版自带的无窗口命令行，独立使用该机器人的模型授权，不借用桌面登录、历史或工具。模型会收到本轮问题和所需上下文，按官方服务用量计费。项目操作由套件按本轮权限执行；暂不接收输入附件。「仅本地」模式、缺少安装或无法核验授权时会说明原因，不会自动改用其他执行器。
+
+**从 3.5 升级**：未改动启用列表的旧配置沿用原路由。原来直接调用 DeepSeek API 的机器人可继续使用原配置；若要改用 Harness，先停止 Bridge，在主面板编辑并切换到受支持的执行器，再按上面的步骤单独授权。旧密钥、会话历史和原有绑定文件保留，不把旧密钥或旧的执行器偏好自动转入新配置。
+
+### 在一台电脑上使用多个飞书机器人
+
+本机中控打开 **机器人管理 → 添加机器人**，填写名称，选择默认执行器。原来的 Bridge 显示为「主机器人」，无需迁移。最多管理 16 个，含主机器人。
+
+1. 在新机器人旁点 **配置接入**。在本机弹窗填写该飞书自建应用的 **App ID** 和 **App Secret**，点 **自动识别**。核对飞书应用所有者的姓名和 Open ID，确认是要授予最高管理权限的人，再点 **确认并保存**。查询本身不会授予权限。每个机器人使用不同的应用，绑定后不能改绑；同一应用已保存的密钥可留空保留。不要把密钥发到聊天中。
 2. 在飞书开放平台启用机器人、所需权限和长连接，配置消息事件及卡片回调并发布。选择 MiniMax Code 时，面板会查找 [官方 MCode CLI](https://github.com/MiniMax-AI/minimax-code/blob/main/README_ZH.md) 0.8.x 的 `mcode.cmd`，也可手动选择官方包的 `cli.js` 或兼容的 Mavis。仅安装桌面应用或 mcode-tools 不能代替命令行入口。可以先保存飞书接入，稍后本人安装、登录再补选。
 3. 点 **打开面板 → 服务 → 启动 Bridge**。回到主面板看飞书连接状态。配置保存、进程运行和飞书连接是三件事。每台机器人在自己的窗口管理权限、项目、会话和计划；关掉窗口不等于停止服务。新机器人只登记一个新建的空白可写工作区，不自动接入主机器人的项目。
 
-运行中可以改名。更换执行后端前先停止对应 Bridge，再到主面板编辑并重新启动。新机器人以及主动换过后端的主机器人遵守所选后端；未切换的主机器人沿用原有路由。MCode CLI 0.8.x 使用轻量模式处理纯文字问答，不开放工具。旧版 Mavis 用于 Owner 在单个可写工作区的开发任务。请求不受支持或执行器离线时会说明原因，不会自动改发给 Codex。多个机器人可以使用同一种后端；第三方客户端自身的登录账号可能共用。
+**识别不到或显示的不是你？** 飞书应用所有者不一定是当前登录人。提示缺权限时请核对[获取应用信息](https://open.feishu.cn/document/server-docs/application-v6/application/get)的「管理应用自身资源」权限；也可以点 **手动指定 → 如何获取？**，在[飞书 API 调试台](https://open.feishu.cn/document/faq/trouble-shooting/how-to-obtain-openid)选中本应用，复制本人的 Open ID。同一个人在不同应用里的 ID 不同。已有管理员请在该机器人的「权限」页管理。
 
-套件更新或回退前，先停止其他机器人并关闭各面板窗口。回退到旧版会保留各自数据，旧版没有多机器人入口。
+运行中可以改名。MCode CLI 0.8.x 使用轻量模式处理纯文字问答，不开放工具。旧版 Mavis 用于 Owner 在单个可写工作区的开发任务。多个机器人可以使用同一种执行器；第三方客户端自身的登录账号可能共用。
+
+套件更新或回退前，先停止其他机器人并关闭各面板窗口。若已启用新执行器，回退前请先选用目标版本支持的默认执行器，并核对旧版的路由与权限；旧版不识别多选列表及新的会话偏好。
 
 ## 3.2 飞书本人中控
 
@@ -186,13 +209,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-git-session-archive.p
 - Workflow / Executor 平台落地：运行时开始记录请求阶段、执行器路由和会话默认 executor，面板可查看 workflow run、executor 状态和单次请求运行历程。
 - 多节点控制面打底：新增共享契约包和控制面板“节点”页，当前先暴露本机 node 与 fake remote node 的 heartbeat、能力清单和可管理状态，为后续多 runtime 管理预留协议边界。
 - Ollama 本地后端落地：旧 `llama.cpp` / GGUF / `127.0.0.1:8080` 默认链路废弃，统一使用 `CTI_OLLAMA_*` 配置，默认 `http://127.0.0.1:11434` 和 `qwen2.5-coder:7b`。
-- 自定义兼容模型：在控制面板设置中把「Bridge 运行引擎」设为「Codex」，把「Codex 模型策略」设为「本地 API」，服务选择「自定义」、OpenAI-compatible 或 vLLM，然后填写地址、模型和密钥。图片附件、UTF-8 文本附件、PDF 和流式回复可以分别勾选，保存并重启 Bridge 后生效。Claude 模式不使用这些 Codex 设置；自动模式在 Claude 可用时优先用 Claude。更改服务、地址或模型后需重新勾选附件；附件会发往配置的端点。也可直接在 `CTI_HOME/config.env` 设置 `CTI_RUNTIME=codex` 并配置 Chat Completions。默认只发送聊天文本；确认端点支持图片后可用 `CTI_LOCAL_AI_IMAGE_INPUT=true` 开启当前回合的 PNG、JPEG、WebP，最多 4 张、单张 5 MiB。模型还要执行文件、MCP 或产物任务时，独立核验实际执行结果。真实外部服务仍需用你的端点验收。
+- 自定义兼容模型：在「设置 → 执行器与模型」启用 Codex，点该行的「模型设置」，把「Codex 模型策略」设为「本地 API」，服务选择「自定义」、OpenAI-compatible 或 vLLM，然后填写地址、模型和密钥。图片附件、UTF-8 文本附件、PDF 和流式回复可以分别勾选，保存并重启 Bridge 后生效。其他执行器不使用这些 Codex 设置。更改服务、地址或模型后需重新勾选附件；附件会发往配置的端点。默认只发送聊天文本；确认端点支持图片后可用 `CTI_LOCAL_AI_IMAGE_INPUT=true` 开启当前回合的 PNG、JPEG、WebP，最多 4 张、单张 5 MiB。模型还要执行文件、MCP 或产物任务时，独立核验实际执行结果。真实外部服务仍需用你的端点验收。
 - 需要分析已收到的 UTF-8 文本附件时，可单独设置 `CTI_LOCAL_AI_TEXT_FILE_INPUT=true`。支持明确声明为纯文本、Markdown、CSV、TSV、JSON 的附件，最多 4 个，单个 32 KiB、合计 64 KiB；只把正文发给所选兼容 API，不发送附件原名和本地路径。飞书返回的 JSON 还须明确标记为文件附件；只返回通用二进制类型的文本文件不会按扩展名推断。
 - PDF 仅在手动选择兼容 API 且启用「允许发送 PDF 附件」（`CTI_LOCAL_AI_PDF_INPUT=true`）时可用。端点与模型都需支持所选协议的 PDF 文件输入；最多 2 份，单份 5 MiB、PDF 合计 8 MiB，图片加 PDF 合计 12 MiB。仅发送本轮收到的 PDF 字节，使用临时名称。Office、音频、视频或未识别格式暂不能走这条输入路径。
 - 兼容 API 流式响应默认关闭。在同一配置文件设置 `CTI_LOCAL_AI_STREAM=true` 后，下次启动 Bridge 时生效。Chat Completions SSE 必须先返回 `finish_reason: stop`，再发送 `[DONE]`；Responses SSE 必须返回同一响应的 `response.completed`。Responses 的 `commentary` 不进入回复或工具规划；网关可返回一条旧式无阶段消息，或明确的唯一 `final_answer`。工具规划只采用完整结果；普通回答可以先显示有限预览。网关若忽略流式参数，仍可读取同一次请求返回的完整 JSON。
 - 面板的「测试本机隔离」使用面板找到的 Runtime 启动真实 Windows AppContainer，检查临时副本可写、只读挂载拒绝写入、源文件未改和副本回收。自检不访问模型、飞书或真实项目。它与「测试模型工具格式」分开，也不代表正在运行的 Bridge 或任意 MCP 已通过验收。
 - 隔离检查、查看隔离变更和运行历程的重试或补交按当前面板窗口选 Runtime：安装版使用自身安装目录，便携版使用自身包目录，开发版使用所在工作树或显式指定的开发根。缺少对应 CLI 时在当前窗口提示构建或更新，不借用其他版本。
-- 已保存 Codex 引擎和手动选择的兼容本地 API 后，可点击「联调已保存的 API 与隔离」。它向该端点发送最多两条测试消息：模型先请求读取临时文件；正式工具执行器使用已保存的工具运行时清单从临时隔离副本读取并确认回收；模型再复述随机测试值。测试不发送项目路径、聊天、附件或真实文件，也不检查飞书投递。
+- 已启用 Codex 并保存手动选择的兼容本地 API 后，可点击「联调已保存的 API 与隔离」。它向该端点发送最多两条测试消息：模型先请求读取临时文件；正式工具执行器使用已保存的工具运行时清单从临时隔离副本读取并确认回收；模型再复述随机测试值。测试不发送项目路径、聊天、附件或真实文件，也不检查飞书投递。
 - 手动选择兼容 API 后，关闭流式或附件选项也会使用同一个模型。服务拒绝请求时会报告失败；只有选择自动切换并配置备用来源，才可能换用其他模型来源。
 - 兼容 API 即使返回 HTTP 200，明确因长度截断、内容过滤、拒答或原生工具调用结束的文本也不会作为成功回复、附件分析凭据或本地工具计划。
 - 兼容 API 回复中的同名 JSON 字段会导致协议失败。升级到使用新校验规则的版本后，旧的模型工具测试结果会显示为未测试；在面板重新运行「测试模型工具格式」即可验证当前端点。
@@ -231,7 +254,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-git-session-archive.p
 - 面板的 Bridge 启停使用当前面板对应版本的 Runtime。要独立试用便携包，请使用独立状态目录；已有进程占用同一个状态目录时，先用它所属版本的入口正常停止。
 - Workflow 契约适配：`workflow-runs.json` 继续作为本地事实来源，runtime 额外提供共享 `WorkflowRunContract` 映射，统一 checkpoint、trace event、recovery 和 delivery 字段。
 - 控制面板共享协议：`PanelState`、`RuntimeUnit`、Control Command/Result、面板消费的完整 Workflow Run、群聊限制和项目注册表快照统一由 `packages/contracts` 提供；React 只从浏览器安全的 `@codex-im-suite/contracts/control-api|workflow|project-registry|group-permissions` 子路径导入。`control-api.schema.json`、`project-registry.schema.json` 与 `group-permissions.schema.json` 是 C# 薄 DTO 的跨语言字段约束，.NET 测试会逐字段检查 schema 对齐；控制面板只读展示项目注册表，不维护第二份项目事实。
-- AI 执行来源收口：设置页支持选择默认 executor 来源，执行器页可一键设为默认或恢复自动；Codex 内部仍支持官方 Codex、本地 API、外部 API 和自动切换链作为模型来源。Feishu 最终卡片底部会分开展示“来源”（executor/provider）与“模型 / token”，便于确认本轮到底由 Codex、Claude CLI 还是外部 agent 执行。
+- **服务 → 执行器** 查看上次运行报告和最近选择，点「执行器与模型设置」进入配置。请分别核对执行器、实际模型、用量和投递；模型请求成功不代表项目操作已完成。
 - Codex 模型设置真实生效：官方 Codex 的模型可以留空（跟随 Codex 默认）或填写显式模型，普通任务推理强度支持 `minimal / low / medium / high / xhigh`。“保存并重启 Bridge”后后续任务使用新配置；会话页 Workflow 展示本轮已提交给 Codex 的模型、推理强度、受限覆盖和 thread 切换原因。classifier / response-only 固定使用 `low`，并明确标注，不会冒充全局设置失效。
 - 打包链路补齐：portable / installer / live skill 同步都按 suite 目录生成，控制面板 Web 前端和 `wwwroot` 资源会一并进入发布产物。
 - 模型用量记录保持 Provider 无关：`packages/contracts` 提供 `cti-model-usage/v1` 协议，Runtime 的 `UsageMeter` 以原子方式保存 Token、缓存 Token、延迟、费率和费用字段；Provider 未提供费用时才使用本地价格表，未知费率保持未知。该账本目前只作为通用基础设施，不启用 Jev 或改变现有路由。
@@ -445,13 +468,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-control-api.ps1 -HostNa
 
 设置页「本地 AI 整理」只把主动填写的风格要求发送给已保存的本地模型 API。返回的草稿可以编辑，点「保存整理结果」后才写入配置。
 
-默认是 `自动 executor 选择 + Codex CLI agent 模型来源链`：
+执行器和模型分层配置：
 
-- 运行时已加入第一阶段 workflow / executor 平台：请求会记录 `received -> authorized -> contextualized -> routed -> executing -> delivered/failed`，执行器目录当前包含 `codex`、`claude-cli` 和实验性的 `codex-oss-ollama`；本地 API 与外部 API 都通过 `codex` 的模型来源接入，不再作为独立本地 agent 或兜底执行器。
-- 外部 Agent Executor：`mavis-agent` 是 opt-in external executor，通过本地 `mavis` CLI 派发和续接任务；默认关闭，使用 `CTI_MAVIS_ENABLED=true` 与 `CTI_MAVIS_CLI_PATH=<path>` 启用。用户可用 `@mavis` / `@minimax` / `@minimax-code` 显式选择，也可在控制面板设置默认 executor。当前模块边界、路由和失败收口统一维护在 `docs/PROJECT-ARCHITECTURE.md`，阶段性变更统一记录在 `docs/DEVELOPMENT-LOG.md`。
-- 用户可用 `@codex`、`@claude`、`@local`、`@本地`、`@ollama` 显式选择执行器；`@local` / `@本地` 表示本轮 Codex 使用 `local_api` 模型来源。控制面板“执行器”页可查看最近 workflow run、executor 状态，并通过按钮设置或清除全局默认 executor；“节点”页可查看本机 node 与 fake remote node 的能力清单。
-- 普通对话、复杂判断、Unity/Blender/MCP 多步任务默认走 Codex。
-- 设置页的“AI 执行与模型来源”可选默认 executor；默认 executor 写入 `CTI_DEFAULT_EXECUTOR_ID`，优先级低于显式 `@hint`、高于历史会话默认值。Codex 模型来源仍可选官方 Codex、本地 API、外部 API或自动切换链；手动模式由 `CTI_CODEX_MODEL_SOURCE` 控制，本地 API 使用 `CTI_LOCAL_AI_*`，外部 API 使用 `CTI_CODEX_BASE_URL`、`CTI_CODEX_API_KEY`、`CTI_CODEX_MODEL`、`CTI_CODEX_PASS_MODEL`。
+- 本机「设置 → 执行器与模型」维护当前机器人的启用列表 `CTI_ENABLED_EXECUTOR_IDS` 和默认值 `CTI_DEFAULT_EXECUTOR_ID`。多选使用 `codex`、`deepseek-harness`、`mavis-agent`、`claude-cli`。未设置列表时保留旧版行为。多个执行器之间不做自动切换。
+- Codex 的模型来源由 `CTI_CODEX_MODEL_SOURCE` 控制，本地 API 使用 `CTI_LOCAL_AI_*`，外部 API 使用 `CTI_CODEX_BASE_URL`、`CTI_CODEX_API_KEY`、`CTI_CODEX_MODEL`、`CTI_CODEX_PASS_MODEL`。以下选项只作用于 Codex。
 - 本地 API 通过同一 provider registry 接入：`ollama / lmstudio` 使用 Codex OSS CLI，`vllm / openai-compatible / custom` 使用 Chat Completions 或显式配置的 Responses，复用 Runtime JSON 工具循环及产物交付。旧本地兜底键不会把手动选择改成官方 Codex。外部 Codex SDK 来源使用独立配置。
 - 本地 API 的目录/文件读取、明确工具类任务和产物类任务支持 JSON 工具协议：runtime 会先对可安全推断的只读目标、用户原文明示命令、`config/action-manifests.d` 注册的 MCP / Unity MCP 动作或 `shell_artifact` 产物工具生成确定性工具计划；旧 `config/local-agent-tools.d` 只作为兼容 overlay 读取。模糊请求会把可用 MCP 工具 schema 与工具目录注入给本地模型，让模型自己输出 `tool_request`，并在真实 `tool_result` 后继续规划下一步，最多执行多步工具循环。随后统一按 `requiredToolFamilies` 校验允许工具目录和路径 / cwd / MCP manifest / 产物路径，执行 `list_dir/read_file/search_files/shell/shell_artifact/mcp_call/unity_mcp_execute_code`；MCP、Unity MCP 和 artifact 任务不能绕到普通 shell 假完成。处理期间 bridge-core 会按回复表面选择 Feishu CardKit streaming card：工具链展示当前一步用户可见处理动作，轻量聊天和表情包优先使用轻量 reply surface / prompt profile，必要时只短暂显示“正在回复…”。这些等待态内容只用于卡片，不写入最终回复或会话历史。工具完成后，同一张 streaming card 会关闭流式模式并替换为结果正文优先、底部附状态 / 来源 / 工具轨迹 / 耗时 / 当前模型 / 输入输出 token 的结果卡；最终回复会读取设置页保存的回复风格 `CTI_REPLY_STYLE_HINT`，按该语气生成结果优先的 Markdown/`cti-final`，不再强制固定“处理思路 / 执行结果”模板，也不暴露隐藏推理链、协议 JSON 或原始 MCP 返回。工具结果里出现真实存在的本地图片或文件路径时，会自动封装为 `cti-final.images/files` 交给 Feishu 附件链路发送，而不是只回复路径文本。Workflow 会显示 `JSON 工具协议已满足`、工具计数、具体工具名、shell exitCode 和耗时。
 - 自动切换由 `CTI_CODEX_ROUTING_MODE=auto_failover` 和 `CTI_CODEX_API_FALLBACK_CHAIN` 控制，默认推荐 `local_api,external_api`；官方 Codex 只有显式加入自动链或手动选择官方时才会被调用，避免意外消耗付费流量。

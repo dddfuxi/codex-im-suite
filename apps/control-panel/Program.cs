@@ -99,7 +99,6 @@ internal sealed partial class MainForm : Form
     private readonly string _mcpServiceStatePath;
     private readonly string _localLlmStatusPath;
     private readonly string _executorStatusPath;
-    private readonly string _executorSessionDefaultsPath;
     private readonly string _workflowStatusPath;
     private readonly string _finalEnvelopeStatusPath;
     private readonly string _bridgeRuntimeAuditPath;
@@ -203,7 +202,6 @@ internal sealed partial class MainForm : Form
         _mcpServiceStatePath = Path.Combine(_ctiHome, "runtime", "mcp-services.json");
         _localLlmStatusPath = Path.Combine(_ctiHome, "runtime", "local-llm-status.json");
         _executorStatusPath = Path.Combine(_ctiHome, "runtime", "executor-status.json");
-        _executorSessionDefaultsPath = Path.Combine(_ctiHome, "runtime", "executor-session-defaults.json");
         _workflowStatusPath = Path.Combine(_ctiHome, "runtime", "workflow-runs.json");
         _finalEnvelopeStatusPath = Path.Combine(_ctiHome, "runtime", "final-envelope-status.json");
         _bridgeRuntimeAuditPath = Path.Combine(_ctiHome, "runtime", "bridge-runtime-audit.json");
@@ -553,7 +551,8 @@ internal sealed partial class MainForm : Form
     {
         if (ActiveReplyCommandPolicy.GetRequiredRole(command) is { } activeRole) return activeRole;
         if (command is "workflow.retryRun") return "operator";
-        if (command is "workflow.desktopLink" or "workflow.desktopOpen") return "owner";
+        if (command is "workflow.desktopLink" or "workflow.desktopOpen" or DshModelAccess.Command or "executor.setSessionDefault"
+            or AgentHomeDocuments.Preview or AgentHomeDocuments.Open) return "owner";
         var scheduledTaskRole = ScheduledTaskCommandPolicy.GetRequiredRole(command);
         if (!string.IsNullOrWhiteSpace(scheduledTaskRole)) return scheduledTaskRole;
         var skillRole = SkillControlCommandPolicy.GetRequiredRole(command);
@@ -618,6 +617,9 @@ internal sealed partial class MainForm : Form
     internal static string ControlApiAuditPayloadSummary(string command, JsonElement payload)
     {
         if (command.StartsWith("botFleet.", StringComparison.OrdinalIgnoreCase)
+            || command is AgentHomeDocuments.Preview or AgentHomeDocuments.Open
+            || command.Equals(DshModelAccess.Command, StringComparison.OrdinalIgnoreCase)
+            || command.Equals("executor.setSessionDefault", StringComparison.OrdinalIgnoreCase)
             || IsModelApiSettingsCommand(command) || payload.ValueKind == JsonValueKind.Undefined
             || command.StartsWith("permissions.groups.", StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, LocalIsolationCheckGateway.Command, StringComparison.OrdinalIgnoreCase)
@@ -836,6 +838,7 @@ internal sealed partial class MainForm : Form
 
     private static bool IsQuietWebCommand(string? command)
         => command?.StartsWith("botFleet.", StringComparison.Ordinal) == true
+           || command is AgentHomeDocuments.Preview or AgentHomeDocuments.Open
            || string.Equals(command, "history.getSessionDetail", StringComparison.OrdinalIgnoreCase)
            || command is "state.refresh" or "workflow.desktopLink" or "workflow.desktopOpen" or "workflow.listRuns" or "runtime.listUnits" or "settings.listReplyPresets"
            || string.Equals(command, "permissions.groups.get", StringComparison.Ordinal)
@@ -853,7 +856,7 @@ internal sealed partial class MainForm : Form
         {
             case "state.refresh":
                 await RefreshAllAsync();
-                return await BuildWebStateAsync();
+                return await BuildWebStateAsync(localWebView);
             case "nodes.list":
                 {
                     var suite = ReadSuiteVersionInfo();
@@ -961,22 +964,27 @@ internal sealed partial class MainForm : Form
             case "settings.read":
                 return GetSettingsSnapshot();
             case "settings.save":
-                return SaveSettingsFromPayload(payload);
+                return SaveSettingsFromPayload(payload, localWebView);
             case "settings.saveAndRestartBridge":
-                var settingsForRestart = SaveSettingsFromPayload(payload);
-                await EnsureLocalApiReadyForSettingsAsync(settingsForRestart);
+                var settingsForRestart = SaveSettingsFromPayload(payload, localWebView);
+                if (ShouldPrepareLocalApi(settingsForRestart, UnwrapSettingsPayload(payload)))
+                    await EnsureLocalApiReadyForSettingsAsync(settingsForRestart);
                 await RestartBridgeAsync();
                 var appliedSettings = GetSettingsSnapshot();
                 return new
                 {
                     settings = appliedSettings,
-                    applySummary = appliedSettings.DefaultExecutorId == "deepseek"
-                        ? $"Bridge 已重启，当前机器人绑定 {DeepSeek.Label(_fleet.Read(_fleet.CurrentId)) ?? "DeepSeek"} 官方 API。实际调用请查看运行历程。"
-                        : CodexModelSettingsSupport.BuildLoadedSummary(
-                        appliedSettings.CodexModelSource,
-                        appliedSettings.CodexModelSource == "local_api" ? appliedSettings.LocalAiModel : appliedSettings.CodexModel,
-                        appliedSettings.CodexReasoningEffort,
-                        appliedSettings.RuntimeBackend)
+                    applySummary = appliedSettings.DefaultExecutorId switch
+                    {
+                        "deepseek" => "Bridge 已重启，沿用 Codex 旧模型来源 DeepSeek API。实际调用请查看运行历程。",
+                        "deepseek-harness" => "Bridge 已重启，默认执行器为 DeepSeek Harness。模型授权及实际调用请查看运行历程。",
+                        "mavis-agent" => "Bridge 已重启，默认执行器为 MiniMax Code。实际调用请查看运行历程。",
+                        _ => CodexModelSettingsSupport.BuildLoadedSummary(
+                            appliedSettings.CodexModelSource,
+                            appliedSettings.CodexModelSource == "local_api" ? appliedSettings.LocalAiModel : appliedSettings.CodexModel,
+                            appliedSettings.CodexReasoningEffort,
+                            appliedSettings.RuntimeBackend)
+                    }
                 };
             case "history.syncAll":
                 await SyncAllFeishuHistoryAsync();
@@ -996,6 +1004,9 @@ internal sealed partial class MainForm : Form
                 return await DeleteSessionAsync(payload);
             case "memory.status":
                 return BuildKnowledgeIndexStatus();
+            case AgentHomeDocuments.Preview:
+            case AgentHomeDocuments.Open:
+                return AgentHomeDocuments.Execute(command, payload, localWebView, _fleet, GetDefaultMemoryRepoPath(), _memoryRepo.Text.Trim(), OpenPath);
             case "memory.search":
                 return SearchKnowledgeIndex(payload);
             case "memory.feishuStickers":
@@ -1266,11 +1277,12 @@ internal sealed partial class MainForm : Form
             case "scheduledTasks.status":
                 return await RunScheduledTaskCliAsync("status", payload, requestCancellation);
             case "executor.list":
-                return ReadExecutorStatusPayload();
             case "executor.check":
-                return ReadExecutorStatusPayload();
+                return ReadExecutorStatusPayload(localWebView);
+            case DshModelAccess.Command:
+                return await ConfigureDshModelAsync(payload, localWebView);
             case "executor.setSessionDefault":
-                return SetExecutorSessionDefault(payload);
+                return ExecutorSessionDefaults.Change(_fleet, payload, localWebView);
             default:
                 throw new InvalidOperationException($"未知或未授权命令：{command}");
         }
@@ -1299,11 +1311,11 @@ internal sealed partial class MainForm : Form
         if (!_webReady || _webView.CoreWebView2 is null) return;
         var pushCount = Interlocked.Increment(ref _webStatePushCount);
         AppendWebDiagnostics($"push state count={pushCount}");
-        var state = await BuildWebStateAsync();
+        var state = await BuildWebStateAsync(localWebView: true);
         PostWebMessage(new { type = "state", data = state });
     }
 
-    private async Task<ControlPanelStateContract> BuildWebStateAsync()
+    private async Task<ControlPanelStateContract> BuildWebStateAsync(bool localWebView = false)
     {
         var branch = !string.IsNullOrWhiteSpace(_suiteRoot) ? await RunGitTextAsync("branch --show-current") : "unknown";
         var commit = !string.IsNullOrWhiteSpace(_suiteRoot) ? await RunGitTextAsync("rev-parse --short HEAD") : "unknown";
@@ -1384,7 +1396,7 @@ internal sealed partial class MainForm : Form
             Memory: BuildKnowledgeIndexStatus(),
             MemorySkillAssets: memorySkillAssets,
             MemoryReminders: BuildTodoReminderSnapshot(),
-            Executors: ReadExecutorStatusPayload(),
+            Executors: ReadExecutorStatusPayload(localWebView),
             Permissions: PermissionView(LoadPermissionSnapshot(syncFromConfig: true)),
             Paths: new
             {
@@ -1978,7 +1990,10 @@ internal sealed partial class MainForm : Form
             ReadPayloadBool(payload, "localAiStream", current.LocalAiStream),
             runtimeBackend,
             toolStepLimit,
-            bridgeProcessingTimeoutMs);
+            bridgeProcessingTimeoutMs,
+            ReadPayloadString(payload, "enabledExecutorIds", current.EnabledExecutorIds),
+            ReadPayloadString(payload, "dshModel", current.DshModel),
+            current.DshApiKeySet);
     }
 
     private async Task<WebSessionDetail> GetSessionDetailAsync(JsonElement payload)
@@ -2584,52 +2599,33 @@ internal sealed partial class MainForm : Form
         return null;
     }
 
-    private object ReadExecutorStatusPayload()
+    private object ReadExecutorStatusPayload(bool localWebView)
     {
-        var root = ReadJsonObjectFile(_executorStatusPath);
-        var defaults = ReadJsonObjectFile(_executorSessionDefaultsPath) ?? new JsonObject();
-        if (root is null)
+        var defaults = ExecutorSessionDefaults.ReadForDisplay(_fleet);
+        try
         {
-            return new
+            if (BotFleet.Bytes(_executorStatusPath, 4 * 1024 * 1024) is { } bytes &&
+                JsonNode.Parse(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF')) is JsonObject root)
             {
-                protocol = "executor-runtime/v1",
-                updatedAt = "",
-                defaultExecutorId = NormalizeExecutorId(GetConfig("CTI_DEFAULT_EXECUTOR_ID", "")),
-                executors = Array.Empty<object>(),
-                sessionDefaults = defaults,
-                lastSelection = (object?)null,
-            };
+                root["defaultExecutorId"] ??= NormalizeExecutorId(GetConfig("CTI_DEFAULT_EXECUTOR_ID", ""));
+                root["sessionDefaults"] = defaults;
+                DshModelAccess.ProjectStatus(root, localWebView ? _fleet : null);
+                return root;
+            }
         }
-        root["defaultExecutorId"] ??= NormalizeExecutorId(GetConfig("CTI_DEFAULT_EXECUTOR_ID", ""));
-        root["sessionDefaults"] = defaults.DeepClone();
-        return root;
-    }
-
-    private object SetExecutorSessionDefault(JsonElement payload)
-    {
-        var sessionId = ReadPayloadString(payload, "sessionId", "");
-        var executorId = ReadPayloadString(payload, "executorId", "");
-        if (executorId.Trim().Equals("deepseek", StringComparison.OrdinalIgnoreCase)
-            || (executorId.Trim().Length > 0 && _fleet.Read(_fleet.CurrentId).Pinned))
-            throw new InvalidOperationException("固定后端请在主面板的「机器人管理」中切换。");
-        if (string.IsNullOrWhiteSpace(sessionId))
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException or ArgumentException)
         {
-            throw new InvalidOperationException("sessionId 不能为空");
+            // A malformed or ambiguous report must not block access to Settings.
         }
-        var defaults = ReadJsonObjectFile(_executorSessionDefaultsPath) ?? new JsonObject();
-        if (string.IsNullOrWhiteSpace(executorId))
+        return new
         {
-            defaults.Remove(sessionId);
-        }
-        else
-        {
-            defaults[sessionId] = executorId;
-        }
-        Directory.CreateDirectory(Path.GetDirectoryName(_executorSessionDefaultsPath)!);
-        var tmp = _executorSessionDefaultsPath + ".tmp";
-        File.WriteAllText(tmp, defaults.ToJsonString(WebJsonOptions), Encoding.UTF8);
-        File.Move(tmp, _executorSessionDefaultsPath, overwrite: true);
-        return new { ok = true, sessionId, executorId, sessionDefaults = defaults };
+            protocol = "executor-runtime/v1",
+            updatedAt = "",
+            defaultExecutorId = NormalizeExecutorId(GetConfig("CTI_DEFAULT_EXECUTOR_ID", "")),
+            executors = Array.Empty<object>(),
+            sessionDefaults = defaults,
+            lastSelection = (object?)null,
+        };
     }
 
     private static JsonObject? ReadJsonObjectFile(string path)
@@ -3038,6 +3034,8 @@ internal sealed partial class MainForm : Form
                 }
                 if (rootElement.TryGetProperty("items", out var itemsElement) && itemsElement.ValueKind == JsonValueKind.Array)
                 {
+                    // Match the filtered, visible item count. The index header already includes conflicts.
+                    conflictCount = 0;
                     var sourcePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var item in itemsElement.EnumerateArray())
                     {
@@ -3147,17 +3145,7 @@ internal sealed partial class MainForm : Form
             skippedDirectories = new[] { ".git", ".cti-index", "archive", "node_modules", ".obsidian" },
             kindCounts,
             recentReviewWarnings,
-            layout = new
-            {
-                layoutVersion = layout.LayoutVersion,
-                migrationState = layout.MigrationState,
-                v3SourceCount = layout.V3SourceCount,
-                legacySourceCount = layout.LegacySourceCount,
-                agentHome = layout.AgentHome.Select(item => new { name = item.Name, path = item.Path, exists = item.Exists }).ToArray(),
-                unclassifiedRootDocuments = layout.UnclassifiedRootDocuments
-                    .Select(item => new { name = item.Name, path = item.Path })
-                    .ToArray(),
-            },
+            layout,
             generatedAt,
             lastIndexedAt,
             lastEventAt,
@@ -6932,7 +6920,10 @@ exit $LASTEXITCODE
         IsEnabledConfig("CTI_LOCAL_AI_STREAM"),
         _configuredRuntimeBackend,
         ReadModelApiToolStepLimit(GetConfig("CTI_LOCAL_AI_TOOL_STEP_LIMIT", "4")),
-        ReadBridgeProcessingTimeoutMs(GetConfig("CTI_BRIDGE_PROCESSING_TIMEOUT_MS", ""))
+        ReadBridgeProcessingTimeoutMs(GetConfig("CTI_BRIDGE_PROCESSING_TIMEOUT_MS", "")),
+        UnquoteModelSetting(GetConfig(ExecutorSettings.EnabledKey, "")),
+        UnquoteModelSetting(GetConfig(ExecutorSettings.ModelKey, "")),
+        UnquoteModelSetting(GetConfig(DshModelAccess.ProtectedKey, "")).Length > 0
     );
 
     private static int? ReadBridgeProcessingTimeoutMs(string value) =>
@@ -6965,39 +6956,43 @@ exit $LASTEXITCODE
         form.ShowDialog(this);
     }
 
-    private SettingsSnapshot SaveSettingsFromPayload(JsonElement payload)
+    private SettingsSnapshot SaveSettingsFromPayload(JsonElement payload, bool local)
     {
-        var settings = ReadSettingsPayload(payload);
         var values = UnwrapSettingsPayload(payload);
-        SaveSettings(settings, TryGetRuntimeBackend(values, out _),
-            values.ValueKind == JsonValueKind.Object && values.TryGetProperty("bridgeProcessingTimeoutMs", out _),
-            values.ValueKind == JsonValueKind.Object && values.TryGetProperty("defaultExecutorId", out _));
+        if (values.ValueKind == JsonValueKind.Object && !values.EnumerateObject().Any())
+        {
+            LoadConfig();
+            return GetSettingsSnapshot();
+        }
+        var settings = ReadSettingsPayload(payload);
+        SaveSettings(settings, values, local);
         return GetSettingsSnapshot();
     }
 
-    private void SaveSettingsFromDialog(SettingsSnapshot settings) => SaveSettings(settings, writeRuntimeBackend: false);
+    private void SaveSettingsFromDialog(SettingsSnapshot settings) => SaveSettings(settings, default, true);
 
-    private void SaveSettings(SettingsSnapshot settings, bool writeRuntimeBackend, bool writeBridgeTimeout = false, bool writeExecutor = false)
+    private void SaveSettings(SettingsSnapshot settings, JsonElement values, bool local)
     {
         var memoryRepo = ResolveEffectiveMemoryRepoPath(settings.MemoryRepo.Trim(), settings.DefaultWorkDir.Trim());
         var configFile = _fleet.Read(_fleet.CurrentId);
         var lines = configFile.Lines;
-        if (writeExecutor && NormalizeExecutorId(settings.DefaultExecutorId) == "deepseek" && configFile.Harness != "deepseek")
-            throw new InvalidOperationException("请在主面板的「机器人管理」中选择 DeepSeek 并配置接入。");
+        ExecutorSettings.Apply(configFile, settings, values, local);
+        if (values.ValueKind == JsonValueKind.Object && values.EnumerateObject().Any() &&
+            values.EnumerateObject().All(p => p.Name is "enabledExecutorIds" or "dshModel" or "defaultExecutorId" or "runtimeBackend"))
+        {
+            _fleet.SaveCurrent(configFile);
+            LoadConfig();
+            return;
+        }
         if (configFile.Pinned)
         {
-            if ((writeRuntimeBackend && settings.RuntimeBackend != ReadModelSetting(lines, "CTI_RUNTIME")) ||
-                (writeExecutor && settings.DefaultExecutorId != ReadModelSetting(lines, "CTI_DEFAULT_EXECUTOR_ID")))
-                throw new InvalidOperationException("请在主面板的「机器人」中切换执行后端。");
             _fleet.ValidateWorkspace(settings.DefaultWorkDir.Trim(), memoryRepo);
             if (_fleet.IsChild)
                 foreach (var root in settings.AllowedRoots.Split([',', ';', '|'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                     _fleet.ValidateWorkspace(root, memoryRepo);
         }
         ValidateModelKeyBindingsForSave(lines, settings);
-        if (writeRuntimeBackend)
-            SetUniqueEnv(lines, "CTI_RUNTIME", settings.RuntimeBackend);
-        if (writeBridgeTimeout)
+        if (values.ValueKind == JsonValueKind.Object && values.TryGetProperty("bridgeProcessingTimeoutMs", out _))
         {
             const string envName = "CTI_BRIDGE_PROCESSING_TIMEOUT_MS";
             if (settings.BridgeProcessingTimeoutMs is int timeout)
@@ -7009,7 +7004,6 @@ exit $LASTEXITCODE
         SetOrAppendEnv(lines, "CTI_MEMORY_REPO_DIR", memoryRepo);
         // 保留配置文件中的旧值供诊断，不再由控制面板写入或删除。
         SetOrAppendEnv(lines, "CTI_REPLY_STYLE_HINT", settings.ReplyStyleHint.Trim());
-        if (writeExecutor) SetUniqueEnv(lines, "CTI_DEFAULT_EXECUTOR_ID", NormalizeExecutorId(settings.DefaultExecutorId));
         SetUniqueEnv(lines, "CTI_LOCAL_AI_KIND", NormalizeLocalAiKind(settings.LocalAiKind));
         SetUniqueEnv(lines, "CTI_LOCAL_AI_BASE_URL", settings.LocalAiBaseUrl.Trim());
         if (!string.IsNullOrWhiteSpace(settings.OllamaModelsDir))
@@ -7048,9 +7042,20 @@ exit $LASTEXITCODE
         LoadConfig();
     }
 
-    private static bool SettingsRouteIncludesLocalApi(SettingsSnapshot settings)
+    internal static bool ShouldPrepareLocalApi(SettingsSnapshot settings, JsonElement changes)
     {
-        if (settings.RuntimeBackend != "codex") return false;
+        if (changes.ValueKind == JsonValueKind.Object && changes.EnumerateObject().All(p => p.Name == "dshModel"))
+            return false;
+        if (settings.EnabledExecutorIds.Length > 0)
+        {
+            if (!settings.EnabledExecutorIds.Split(',').Contains("codex")) return false;
+            // Changing a different executor's model must not start Ollama or probe a saved Codex endpoint.
+            if (changes.ValueKind != JsonValueKind.Object || !changes.EnumerateObject().Any(p =>
+                p.Name.StartsWith("codex", StringComparison.Ordinal) || p.Name.StartsWith("localAi", StringComparison.Ordinal) ||
+                p.Name == "ollamaModelsDir" || p.Name == "defaultExecutorId" && settings.DefaultExecutorId == "codex"))
+                return false;
+        }
+        else if (settings.RuntimeBackend != "codex" || settings.DefaultExecutorId is "deepseek" or "deepseek-harness" or "mavis-agent") return false;
         if (NormalizeCodexRoutingMode(settings.CodexRoutingMode) != "auto_failover")
             return NormalizeCodexModelSource(settings.CodexModelSource) == "local_api";
         return NormalizeCodexApiFallbackChain(settings.CodexApiFallbackChain)
@@ -7060,9 +7065,6 @@ exit $LASTEXITCODE
 
     private async Task EnsureLocalApiReadyForSettingsAsync(SettingsSnapshot settings)
     {
-        if (_fleet.Read(_fleet.CurrentId).Harness == "deepseek") return;
-        if (!SettingsRouteIncludesLocalApi(settings)) return;
-
         var kind = NormalizeLocalAiKind(settings.LocalAiKind);
         if (kind == "ollama")
         {
@@ -7530,16 +7532,21 @@ exit $LASTEXITCODE
 
     private async Task CheckCodexAsync(bool updateOnly = false)
     {
-        if (_fleet.IsChild || GetConfig("CTI_BOT_PINNED_HARNESS", "") == "true")
+        if (_fleet.IsChild || GetConfig("CTI_BOT_PINNED_HARNESS", "") == "true" || GetConfig(ExecutorSettings.EnabledKey, "").Length > 0)
         {
             var bot = _fleet.Read(_fleet.CurrentId);
             if (bot.Harness == "deepseek")
             {
                 var selected = DeepSeek.Label(bot) ?? "DeepSeek";
-                _codexStatus.Text = $"{selected} · 官方 API\n" + (DeepSeek.Blocker(bot) ?? "已配置，模型可用性以实际任务回执为准。");
+                _codexStatus.Text = $"Codex · 旧模型来源 {selected}\n" + (DeepSeek.Blocker(bot) ?? "已配置，模型可用性以实际任务回执为准。");
                 return;
             }
-            if (bot.Harness is "minimax" or "claude")
+            if (bot.Harness == "deepseek-harness" && !bot.Get(ExecutorSettings.EnabledKey).Split(',').Contains("codex"))
+            {
+                _codexStatus.Text = "默认执行器：DeepSeek Harness\n" + (DshModelAccess.Blocker(bot) ?? "已检测到本机 CLI，模型可用性以实际任务回执为准。");
+                return;
+            }
+            if ((bot.Harness is "minimax" or "claude") && !bot.Get(ExecutorSettings.EnabledKey).Split(',').Contains("codex"))
             {
                 var label = bot.Harness == "minimax" ? "MiniMax Code" : "Claude";
                 _codexStatus.Text = $"当前机器人绑定 {label}，未使用 Codex。\n执行后端状态以实际任务回执为准。";
@@ -7570,9 +7577,11 @@ exit $LASTEXITCODE
 
     private async Task CheckLocalLlmAsync(bool updateOnly = false)
     {
-        if (GetConfig("CTI_DEFAULT_EXECUTOR_ID", "") == "deepseek" && _fleet.Read(_fleet.CurrentId).Harness == "deepseek")
+        var enabledExecutors = GetConfig(ExecutorSettings.EnabledKey, "");
+        if (enabledExecutors.Length > 0 ? !enabledExecutors.Split(',').Contains("codex")
+            : GetConfig("CTI_DEFAULT_EXECUTOR_ID", "") is "deepseek" or "deepseek-harness")
         {
-            _localLlmStatus.Text = "未使用本地模型 · 当前机器人绑定 DeepSeek 官方 API";
+            _localLlmStatus.Text = "当前机器人未启用 Codex 本地模型。";
             return;
         }
         var kind = NormalizeLocalAiKind(GetConfig("CTI_LOCAL_AI_KIND", "ollama"));
@@ -11942,7 +11951,10 @@ internal sealed record SettingsSnapshot(
     bool LocalAiStream = false,
     string RuntimeBackend = "claude",
     int LocalAiToolStepLimit = 4,
-    int? BridgeProcessingTimeoutMs = null);
+    int? BridgeProcessingTimeoutMs = null,
+    string EnabledExecutorIds = "",
+    string DshModel = "",
+    bool DshApiKeySet = false);
 
 internal sealed record HistorySearchQuery(
     string Chat,

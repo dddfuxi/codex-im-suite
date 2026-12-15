@@ -11,6 +11,14 @@ public sealed class BotFleetTests : IDisposable
     private BotFleet Fleet => new(Primary, Path.Combine(_dir, "workspace"));
     private static readonly BotFleet.Account Account = new("cli_instance1", "test-secret-123", "ou_instance1", "");
     private string Add(string harness = "codex", string name = "开发一号") => Fleet.Create(name, harness);
+    private string LegacyDeepSeek(string name = "开发一号")
+    {
+        var bot = Fleet.Read(Add("codex", name));
+        bot.Set("CTI_DEFAULT_EXECUTOR_ID", "deepseek");
+        bot.Set(DeepSeek.ModelKey, DeepSeek.Flash);
+        new BotFleet(bot.Home).SaveCurrent(bot);
+        return bot.Id;
+    }
     private string Configure(string id, BotFleet.Account? account = null)
     {
         Fleet.Configure(id, Fleet.Read(id).Revision, account ?? Account);
@@ -199,8 +207,9 @@ public sealed class BotFleetTests : IDisposable
     public void DeepSeekIsExplicitPerBotAndCredentialsNeverReachTheWebOrLauncher()
     {
         const string key = "sk-test_only_secret_123456";
-        var first = Add("deepseek");
-        var second = Add("deepseek", "助理");
+        Assert.Throws<InvalidOperationException>(() => Add("deepseek"));
+        var first = LegacyDeepSeek();
+        var second = LegacyDeepSeek("助理");
         var child = new BotFleet(Fleet.Home(first));
         Configure(first);
         var pending = Assert.Single(child.List().Bots);
@@ -233,20 +242,23 @@ public sealed class BotFleetTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => DeepSeek.AssertReady(other));
         bot.Set("CTI_FEISHU_APP_ID", "cli_instance2");
         Assert.Throws<InvalidOperationException>(() => DeepSeek.AssertReady(bot));
-        Fleet.Edit(first, pro.Revision, pro.Name, "codex");
-        Assert.Equal("codex", Fleet.Read(first).Harness);
-        Assert.Throws<InvalidOperationException>(() => Configure(first, Account with { DeepSeekKey = key }));
-        Fleet.Edit(first, Fleet.Read(first).Revision, pro.Name, "deepseek");
-        child.AssertStart();
         Configure(first, Account with { ClearDeepSeekKey = true });
         Assert.Empty(Fleet.Read(first).Get(DeepSeek.ProtectedKey));
         Assert.Throws<InvalidOperationException>(() => child.AssertStart());
+        Configure(first, Account with { DeepSeekKey = key });
+        var legacy = Fleet.Read(first);
+        Fleet.Edit(first, legacy.Revision, pro.Name, "codex");
+        Assert.Equal("codex", Fleet.Read(first).Harness);
+        Assert.Equal(legacy.Get(DeepSeek.ProtectedKey), Fleet.Read(first).Get(DeepSeek.ProtectedKey));
+        Assert.Throws<InvalidOperationException>(() => Configure(first, Account with { DeepSeekKey = key }));
+        Assert.Throws<InvalidOperationException>(() => Fleet.Edit(first, Fleet.Read(first).Revision, pro.Name, "deepseek"));
+        child.AssertStart();
     }
 
     [Fact]
     public void DeepSeekRejectsUnknownModelsInvalidSecretsAndLocalOnly()
     {
-        var id = Add("deepseek");
+        var id = LegacyDeepSeek();
         var before = Fleet.Read(id);
         Assert.Throws<InvalidOperationException>(() => Configure(id, Account with { DeepSeekModel = "other-model" }));
         Assert.Throws<InvalidOperationException>(() => Configure(id, Account with { DeepSeekKey = "sk-test_invalid\nCTI_HOME=other" }));

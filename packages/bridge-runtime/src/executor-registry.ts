@@ -3,7 +3,10 @@ import path from 'node:path';
 
 import type { StreamChatParams } from 'claude-to-im/host';
 
-import { normalizeExecutorId, type Config } from './config.js';
+import { CTI_HOME, normalizeExecutorId, type Config } from './config.js';
+import { assertUnredirectedPath, readBoundedIsolationFile } from './artifacts/isolation-lease.js';
+import { parseStrictJsonRecord } from './strict-json-record.js';
+import { deepSeekHarnessAvailable } from './deepseek-harness.js';
 import { readLocalModelCapabilityProfile } from './local-model-capability.js';
 import { resolveClaudeCliPath, preflightCheck } from './llm-provider.js';
 import { readLocalLlmStatus } from './local-llm-status.js';
@@ -28,10 +31,12 @@ const EXECUTOR_HINTS: Array<{ pattern: RegExp; id: string }> = [
 ];
 
 function isCodexEnabled(config: Config): boolean {
+  if (config.enabledExecutorIds) return config.enabledExecutorIds.includes('codex');
   return config.runtime === 'codex' || config.runtime === 'auto';
 }
 
 function isClaudeEnabled(config: Config): boolean {
+  if (config.enabledExecutorIds) return config.enabledExecutorIds.includes('claude-cli');
   if (config.runtime === 'codex') return false;
   const cliPath = resolveClaudeCliPath();
   return !!cliPath && preflightCheck(cliPath).ok;
@@ -75,7 +80,7 @@ export function buildExecutorManifests(config: Config): ExecutorManifest[] {
         ? `Codex CLI (auto failover: ${(config.codexApiFallbackChain || ['local_api', 'external_api']).join(' -> ')})`
         : 'Codex CLI / SDK';
 
-  return [
+  const manifests: ExecutorManifest[] = [
     {
       id: 'codex',
       displayName: codexDisplayName,
@@ -139,7 +144,7 @@ export function buildExecutorManifests(config: Config): ExecutorManifest[] {
         ? ['chat', 'repo_query', 'file_read', 'image_input']
         : ['chat', 'code', 'repo_query', 'file_read', 'file_write', 'mcp_ops', 'image_input', 'artifact_delivery'],
       riskLevel: isMcodePath(config.mavisCliPath) || config.mavisReadOnly ? 'read_only' : 'workspace_write',
-      enabled: isMavisEnabled(config),
+      enabled: config.enabledExecutorIds?.includes('mavis-agent') ?? isMavisEnabled(config),
       priority: config.mavisEnabled ? 50 : 0,
       description: isMcodePath(config.mavisCliPath) ? 'MCode 无工具单轮纯文字问答。' : 'Mavis / MiniMax Code 独立 executor；通过 mavis CLI 派发任务、轮询结果。',
       healthCheck: isMcodePath(config.mavisCliPath) ? { kind: 'none' } : { kind: 'command', target: `${config.mavisCliPath || 'mavis'} status` },
@@ -158,6 +163,21 @@ export function buildExecutorManifests(config: Config): ExecutorManifest[] {
       },
     },
   ];
+  const ids = config.enabledExecutorIds ?? (config.pinnedHarness && config.defaultExecutorId === 'deepseek-harness'
+    ? ['deepseek-harness'] : undefined);
+  if (!ids) return manifests;
+  if (ids.includes('deepseek-harness')) {
+    const installed = deepSeekHarnessAvailable();
+    const configured = !!config.dshApiKeyDpapi;
+    manifests.push({
+      id: 'deepseek-harness', displayName: 'DeepSeek Harness', kind: 'cli',
+      capabilities: ['chat', 'code', 'repo_query', 'file_read', 'file_write', 'mcp_ops', 'artifact_delivery'],
+      riskLevel: 'workspace_write', enabled: true, priority: 50, healthCheck: { kind: 'none' },
+      description: !installed ? '未找到本机 DeepSeek Harness。' : !configured ? '请在设置中配置模型授权。' : 'DSH headless · 工具按当前工作区权限执行。',
+      configSchema: { model: config.dshModel ?? 'deepseek-flash', installed, configured, protocol: 'dsh_headless' },
+    });
+  }
+  return manifests.filter(item => ids.includes(item.id));
 }
 
 export function inferRequestedExecutorId(prompt: string): string | undefined {
@@ -261,16 +281,19 @@ export function selectExecutor(
 ): ExecutorSelection {
   const manifests = buildExecutorManifests(config).filter((manifest) => manifest.enabled);
   const required = inferCapabilities(request.params, request.taskKind);
-  const explicitId = config.pinnedHarness ? getConfiguredDefaultExecutorId(config)
+  const explicitId = config.enabledExecutorIds
+    ? request.requestedExecutorId ?? sessionDefaultId ?? getConfiguredDefaultExecutorId(config)
+    : config.pinnedHarness ? getConfiguredDefaultExecutorId(config)
     : request.requestedExecutorId || inferRequestedExecutorId(request.prompt) || sessionDefaultId;
   const preferredId = request.preferredExecutorId;
   const explicit = explicitId ? manifests.find((manifest) => manifest.id === explicitId) : undefined;
+  if (config.enabledExecutorIds && !explicit) throw new Error('未执行：所选执行器已停用，请重新选择。');
   if (explicit) {
     return {
       executor: explicit,
       explicit: true,
       reason: `显式选择执行器：${explicit.id}`,
-      fallbackExecutorIds: manifests.filter((manifest) => manifest.id !== explicit.id).map((manifest) => manifest.id),
+      fallbackExecutorIds: config.enabledExecutorIds ? [] : manifests.filter((manifest) => manifest.id !== explicit.id).map((manifest) => manifest.id),
     };
   }
 
@@ -291,12 +314,27 @@ export function selectExecutor(
 }
 
 export function resolveSessionExecutorDefaultsPath(config?: Config): string {
+  if (config?.enabledExecutorIds) return path.join(CTI_HOME, 'runtime', 'executor-session-defaults-v2.json');
   const home = process.env.CTI_HOME || path.join(process.env.USERPROFILE || process.cwd(), '.claude-to-im');
   return path.join(home, 'runtime', 'executor-session-defaults.json');
 }
 
 export function readSessionExecutorDefaults(config?: Config): Record<string, string> {
   const filePath = resolveSessionExecutorDefaultsPath(config);
+  if (config?.enabledExecutorIds) {
+    const defaults: Record<string, string> = Object.create(null);
+    try {
+      assertUnredirectedPath(filePath, true);
+      if (!fs.lstatSync(filePath, { throwIfNoEntry: false })) return defaults;
+      const entries = parseStrictJsonRecord(readBoundedIsolationFile(filePath, 1024 * 1024));
+      for (const [session, id] of Object.entries(entries)) {
+        if (!session.trim() || session.length > 256 || /[\x00-\x1f\x7f]/u.test(session)
+            || typeof id !== 'string' || !['codex', 'claude-cli', 'mavis-agent', 'deepseek-harness'].includes(id)) throw new Error();
+        defaults[session] = id;
+      }
+      return defaults;
+    } catch { throw new Error('未执行：无法核验当前机器人的会话执行器设置。'); }
+  }
   try {
     if (!fs.existsSync(filePath)) return {};
     return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Record<string, string>;
@@ -306,6 +344,7 @@ export function readSessionExecutorDefaults(config?: Config): Record<string, str
 }
 
 export function writeSessionExecutorDefault(sessionId: string, executorId: string, config?: Config): void {
+  if (config?.enabledExecutorIds) throw new Error('请使用本机面板设置会话执行器。');
   const filePath = resolveSessionExecutorDefaultsPath(config);
   const current = readSessionExecutorDefaults(config);
   if (executorId) {

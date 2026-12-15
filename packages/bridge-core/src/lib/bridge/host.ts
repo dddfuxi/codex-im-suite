@@ -108,7 +108,9 @@ export type RuntimeIsolationFailureDetail = { reason: keyof typeof runtimeIsolat
   | { reason: 'command_nonzero'; exitCode: number };
 export type RuntimeIsolationFailure = { kind: 'runtime_isolation'; phase: 'execution'; workspaceReviewEntries?: number }
   & RuntimeIsolationFailureDetail;
-export type ProviderTerminalFailure = CompatibleApiFailure | CodexSdkFailure | CodexOssFailure | RuntimeToolTurnDeadline
+export type DshFailure = { kind: 'dsh_headless'; phase: CompatibleApiFailure['phase']; workspaceReviewEntries?: number;
+  reason: 'process_failed' | 'timeout' | 'cleanup_failed' };
+export type ProviderTerminalFailure = CompatibleApiFailure | CodexSdkFailure | CodexOssFailure | RuntimeToolTurnDeadline | DshFailure
   | RuntimeToolPlanFailure | RuntimeMcpFailure | RuntimeIsolationFailure;
 
 export function isCodexSdkFailure(value: unknown): value is CodexSdkFailure {
@@ -148,7 +150,10 @@ export function isProviderTerminalFailure(value: unknown): value is ProviderTerm
   const mcp = value as Partial<RuntimeMcpFailure> | undefined;
   const isolation = value as Partial<RuntimeIsolationFailure> | undefined;
   const deadline = value as Partial<RuntimeToolTurnDeadline> | undefined;
+  const dsh = value as Partial<DshFailure> | undefined;
   return isCompatibleApiFailure(value) || isCodexSdkFailure(value) || isCodexOssFailure(value)
+    || (dsh?.kind === 'dsh_headless' && (dsh.phase === 'planning' || dsh.phase === 'finalizing' || dsh.phase === 'answering')
+      && hasValidWorkspaceReviewCount(dsh) && (dsh.reason === 'process_failed' || dsh.reason === 'timeout' || dsh.reason === 'cleanup_failed'))
     || ((deadline?.kind === 'compatible_api_turn' || deadline?.kind === 'manifest_turn') && deadline.reason === 'deadline'
       && (deadline.phase === 'planning' || deadline.phase === 'execution' || deadline.phase === 'finalizing')
       && typeof deadline.timeoutMs === 'number' && Number.isSafeInteger(deadline.timeoutMs)
@@ -169,6 +174,11 @@ export function isProviderTerminalFailure(value: unknown): value is ProviderTerm
 }
 
 export function describeProviderTerminalFailure(failure: ProviderTerminalFailure): string {
+  if (failure.kind === 'dsh_headless') {
+    const reason = failure.reason === 'timeout' ? '执行超时' : failure.reason === 'cleanup_failed' ? '临时环境清理未确认'
+      : '没有返回完整结果，请检查本机安装和设置中的模型授权';
+    return ('DeepSeek Harness ' + reason + '。' + describeWorkspaceReviewAvailability(failure.workspaceReviewEntries)).trim();
+  }
   if (failure.kind === 'runtime_tool_plan') return failure.reason === 'planning_timeout'
     ? '工具规划超时，未派发工具' : '模型没有返回符合本轮要求的工具计划，未派发工具';
   if (failure.kind === 'runtime_mcp') {
@@ -1249,6 +1259,10 @@ export interface StreamChatParams {
 }
 
 export interface LLMProvider {
+  /** Trusted in-process ingress only. Never infer routing authority from prepared prompts. */
+  withInboundTurn?(context: {
+    channelType: string; chatId: string; userId?: string; messageId: string; text: string; privateOwner: boolean;
+  }, run: () => Promise<void>): Promise<void>;
   /**
    * Start a streaming chat with the LLM.
    * Returns a ReadableStream of SSE-formatted strings.

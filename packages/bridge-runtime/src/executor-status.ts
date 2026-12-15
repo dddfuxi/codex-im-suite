@@ -61,8 +61,9 @@ export function readExecutorStatus(config: Config): ExecutorRuntimeStatus {
     return {
       ...fallback,
       ...parsed,
-      executors: parsed.executors || fallback.executors,
-      sessionDefaults: parsed.sessionDefaults || fallback.sessionDefaults,
+      executors: config.enabledExecutorIds ? fallback.executors : parsed.executors || fallback.executors,
+      sessionDefaults: config.enabledExecutorIds ? fallback.sessionDefaults : parsed.sessionDefaults || fallback.sessionDefaults,
+      defaultExecutorId: fallback.defaultExecutorId,
     };
   } catch {
     return fallback;

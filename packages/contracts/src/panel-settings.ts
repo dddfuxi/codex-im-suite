@@ -36,6 +36,10 @@ export interface PanelSettingsStateContract {
   additionalDirs: string;
   replyStyleHint: string;
   defaultExecutorId: string;
+  /** CSV of independently enabled executors. Empty preserves the pre-3.6 router. */
+  enabledExecutorIds: string;
+  dshModel: string;
+  dshApiKeySet: boolean;
   runtimeBackend: RuntimeBackend;
   localAiKind: string;
   localAiBaseUrl: string;

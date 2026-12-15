@@ -4,6 +4,16 @@ internal sealed record BridgePanelStatusSnapshot(string Text, string ChangeKey, 
 
 internal static class BridgePanelStatus
 {
+    internal static bool IsCurrent(BridgeRuntimeStatus? status, BridgeRuntimeAuditRecord? audit,
+        bool processAlive, DateTimeOffset observedAt) =>
+        status?.Running == true && status.Pid > 0 && processAlive && audit is not null
+            && audit.Pid == status.Pid
+            && (string.IsNullOrWhiteSpace(status.RunId)
+                || string.Equals(status.RunId, audit.RunId, StringComparison.Ordinal))
+            && DateTimeOffset.TryParse(audit.LastHeartbeatAt, out var heartbeat)
+            && heartbeat <= observedAt.AddSeconds(5)
+            && heartbeat >= observedAt.AddSeconds(-30);
+
     public static BridgePanelStatusSnapshot Create(
         BridgeRuntimeStatus? status,
         BridgeRuntimeAuditRecord? audit,
@@ -19,13 +29,7 @@ internal static class BridgePanelStatus
             lines.Add($"Channels: {channels}");
         }
 
-        var auditCurrent = running && audit is not null
-            && audit.Pid == status!.Pid
-            && (string.IsNullOrWhiteSpace(status.RunId)
-                || string.Equals(status.RunId, audit.RunId, StringComparison.Ordinal))
-            && DateTimeOffset.TryParse(audit.LastHeartbeatAt, out var heartbeat)
-            && heartbeat <= observedAt.AddSeconds(5)
-            && heartbeat >= observedAt.AddSeconds(-30);
+        var auditCurrent = IsCurrent(status, audit, processAlive, observedAt);
         if (audit is not null)
         {
             var suffix = auditCurrent ? "" : "（历史记录）";

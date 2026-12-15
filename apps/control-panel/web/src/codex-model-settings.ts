@@ -65,7 +65,7 @@ export function describeCodexWorkflowExecution(
   execution: Partial<WorkflowExecutionSummaryContract> | undefined,
   fallbackExecutorId?: string,
 ): CodexWorkflowExecutionDescription {
-  if ((execution?.executorId || fallbackExecutorId) === 'deepseek') {
+  if (['deepseek', 'deepseek-harness', 'mavis-agent', 'claude-cli'].includes(execution?.executorId || fallbackExecutorId || '')) {
     return {
       model: execution?.submittedModel || execution?.model || '未知',
       reasoning: execution?.submittedReasoningEffort || execution?.requestedReasoningEffort || '未知',

@@ -3,22 +3,28 @@ import type { PanelSettingsStateContract } from '@codex-im-suite/contracts/panel
 
 export const harnessLabels = {
   codex: 'Codex',
-  deepseek: 'DeepSeek',
+  'deepseek-harness': 'DeepSeek Harness',
+  deepseek: '旧版模型配置',
   minimax: 'MiniMax Code',
   claude: 'Claude',
   custom: '自定义配置',
 } satisfies Record<BotFleetItem['harness'], string>;
 export const miniMaxSetup = 'MCode CLI 0.8.x 支持纯文字问答；兼容的 Mavis 仅支持 Owner 在单个可写工作区的开发任务。不会自动改发 Codex。';
-export const deepSeekSetup = '使用 DeepSeek 官方 API。在本机主面板的「机器人管理 → 配置接入」中选择 Flash 或 Pro，填写本人的 API Key。';
+export const deepSeekSetup = '使用本机 DeepSeek Harness。在对应机器人的「设置 → 执行器与模型」中配置模型接入。不会使用桌面应用的登录信息。';
+export const legacyDeepSeekSetup = '此机器人沿用旧版 DeepSeek API 模型配置。要使用 DeepSeek Harness，请先停止 Bridge，再在主面板「机器人管理 → 编辑」中切换。旧密钥不会自动迁移。';
 
 // Existing installations and historical snapshots use this stable executor id for both CLI generations.
 export function executorLabel(id: string, displayName?: string) {
-  if (id === 'deepseek') return harnessLabels.deepseek;
+  if (id === 'deepseek') return 'DeepSeek API（旧版）';
+  if (id === 'deepseek-harness') return harnessLabels[id];
+  if (id === 'codex') return harnessLabels.codex;
+  if (id === 'claude-cli') return 'Claude CLI';
   return id === 'mavis-agent' ? harnessLabels.minimax : displayName || id;
 }
 
 export function executorHint(id: string, description?: string) {
-  if (id === 'deepseek') return deepSeekSetup;
+  if (id === 'deepseek') return legacyDeepSeekSetup;
+  if (id === 'deepseek-harness') return description || deepSeekSetup;
   return id === 'mavis-agent' ? miniMaxSetup : description || '暂无说明。';
 }
 
@@ -81,7 +87,7 @@ export function canOpenBot(bot: BotFleetItem) {
 }
 
 export function harnessReadOnly(desktop: boolean, snapshot: BotFleetSnapshot | undefined, stale: boolean) {
-  return desktop && (stale || !snapshot?.canManage || snapshot.bots.find(bot => bot.id === snapshot.currentId)?.pinned !== false);
+  return !desktop || stale || !snapshot?.canManage || snapshot.bots.find(bot => bot.id === snapshot.currentId)?.pinned !== false;
 }
 
 export function botEditError(fleet: BotFleetSnapshot, initial: BotFleetItem | undefined, rawName: string, harness: BotFleetItem['harness']) {
@@ -93,6 +99,7 @@ export function botEditError(fleet: BotFleetSnapshot, initial: BotFleetItem | un
   if (!validName(name) || /\p{Cc}/u.test(rawName)) return '名称需为 1 至 32 个字符，不能包含 #、=、尖括号、引号或控制字符。';
   if (fleet.bots.some(b => b.id !== initial?.id && b.name.trim().normalize().toLowerCase() === name.toLowerCase())) return '该名称已被使用，请换一个。';
   if (!Object.hasOwn(harnessLabels, harness) || (harness === 'custom' && current?.harness !== 'custom')) return '请选择可用的默认执行后端。';
+  if (harness === 'deepseek' && current?.harness !== 'deepseek') return 'DeepSeek API 是模型来源，请选择 DeepSeek Harness 执行器。';
   if (current?.running && current.harness !== harness) return '请先在对应面板的「服务」页停止 Bridge，再切换后端。';
   return '';
 }
@@ -102,7 +109,7 @@ export function buildBotEdit(fleet: BotFleetSnapshot, initial: BotFleetItem | un
   if (error) throw new Error(error);
   const name = rawName.trim().normalize();
   if (initial) return { command: 'botFleet.edit', payload: { id: initial.id, revision: initial.revision, name, harness } };
-  if (harness === 'custom') throw new Error('新机器人需要指定默认执行后端。');
+  if (harness === 'custom' || harness === 'deepseek') throw new Error('新机器人需要指定默认执行后端。');
   return { command: 'botFleet.create', payload: { name, harness } };
 }
 

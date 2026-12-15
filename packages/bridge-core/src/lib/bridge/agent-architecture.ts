@@ -320,6 +320,14 @@ export const AGENT_POLICY_REGISTRY: readonly AgentPolicyDefinition[] = [
     tags: ['routing', 'evidence'],
   },
   {
+    id: 'capability_router.harness_selection',
+    layerId: 'capability_router',
+    title: 'Turn-scoped executor selection',
+    responsibility: 'Only a fresh private Owner message may override the local session and bot defaults. Pin the executor for this turn including derived requests. Never switch executors on failure.',
+    promptLines: [],
+    tags: ['routing', 'evidence'],
+  },
+  {
     id: 'capability_router.provider_attempt',
     layerId: 'capability_router',
     title: 'Provider selection and replay boundary',

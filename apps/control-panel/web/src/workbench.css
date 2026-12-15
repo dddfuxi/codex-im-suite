@@ -116,6 +116,7 @@
 .work-trace { margin:0; padding:0; list-style:none }
 .work-trace li { padding-block:7px; display:grid; grid-template-columns:100px minmax(0,1fr); gap:8px }
 .work-trace time,.work-id { font-size:12px }
+.suite-session-stack { flex:none }
 .suite-sessions { grid-template-columns:minmax(255px,32%) minmax(0,1fr) }
 .sync-diagnostics summary { color:var(--text-soft); cursor:pointer; padding:4px 0 10px; }
 .sync-diagnostics .command-band { margin-bottom:10px }

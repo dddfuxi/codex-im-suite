@@ -46,11 +46,15 @@ internal static class DeepSeek
         if (input.DeepSeekKey.Length == 0) return;
         if (!Regex.IsMatch(input.DeepSeekKey, @"\Ask-[A-Za-z0-9_-]{12,240}\z"))
             throw new InvalidOperationException("请填写以 sk- 开头的 DeepSeek 官方 API Key，不能包含空格或换行。");
-        var bytes = Encoding.UTF8.GetBytes(input.DeepSeekKey);
+        bot.Set(ProtectedKey, Protect(input.DeepSeekKey, Entropy(bot)));
+    }
+
+    internal static string Protect(string key, byte[] entropy)
+    {
+        var bytes = Encoding.UTF8.GetBytes(key);
         try
         {
-            var cipher = ProtectedData.Protect(bytes, Entropy(bot), DataProtectionScope.CurrentUser);
-            bot.Set(ProtectedKey, Convert.ToBase64String(cipher));
+            return Convert.ToBase64String(ProtectedData.Protect(bytes, entropy, DataProtectionScope.CurrentUser));
         }
         catch (CryptographicException) { throw new InvalidOperationException("Windows 无法加密密钥，未保存。"); }
         finally { CryptographicOperations.ZeroMemory(bytes); }

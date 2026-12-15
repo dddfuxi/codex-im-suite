@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeUtf8TextAtomic } from './atomic-text-file.js';
 
 import type { KnowledgeIndex, KnowledgeItem } from './knowledge-indexer.js';
 
@@ -300,8 +301,5 @@ export function readMemoryGraphIndex(memoryRoot: string): MemoryGraphIndex | nul
 
 export function writeMemoryGraphIndex(memoryRoot: string, graph: MemoryGraphIndex): void {
   const graphPath = getMemoryGraphIndexPath(memoryRoot);
-  fs.mkdirSync(path.dirname(graphPath), { recursive: true });
-  const tmp = `${graphPath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(graph, null, 2), 'utf-8');
-  fs.renameSync(tmp, graphPath);
+  writeUtf8TextAtomic(graphPath, JSON.stringify(graph, null, 2));
 }

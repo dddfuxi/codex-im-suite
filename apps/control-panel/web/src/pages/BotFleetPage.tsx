@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Bot, Plus, X } from 'lucide-react';
 import type { BotFleetItem, BotFleetSnapshot } from '@codex-im-suite/contracts/control-api';
-import { botEditError, botStatus, buildBotEdit, canOpenBot, deepSeekSetup, harnessLabels, maxBots, miniMaxSetup } from '../bot-fleet-view-model.js';
+import { botEditError, botStatus, buildBotEdit, canOpenBot, deepSeekSetup, legacyDeepSeekSetup, harnessLabels, maxBots, miniMaxSetup } from '../bot-fleet-view-model.js';
 import type { useBotFleet } from '../use-bot-fleet.js';
 import './bot-fleet.css';
 
@@ -36,14 +36,17 @@ function BotEditor({ fleet, snapshot, initial, close }: {
         placeholder="例如：研发助手" onChange={event => setName(event.target.value)}/></label>
       <label>默认执行后端<select value={harness} disabled={active?.running}
         onChange={event => setHarness(event.target.value as BotFleetItem['harness'])}>
-        {Object.entries(harnessLabels).filter(([key]) => key !== 'custom' || initial?.harness === key).map(([key, label]) =>
+        {Object.entries(harnessLabels).filter(([key]) => !['custom', 'deepseek'].includes(key) || initial?.harness === key).map(([key, label]) =>
           <option key={key} value={key}>{label}</option>)}
       </select></label>
       <p>{active?.running ? '运行中仅可改名。切换后端前，请先在该机器人的服务页停止 Bridge。'
-        : harness === 'deepseek' ? deepSeekSetup
+        : harness === 'deepseek-harness' ? deepSeekSetup
+        : harness === 'deepseek' ? legacyDeepSeekSetup
         : harness === 'minimax' ? '在「配置接入」中填写飞书应用信息。可先保存，启动前再选择命令行入口。'
         : !initial ? '添加后，在「配置接入」中填写独立的飞书应用信息。' : '保存后，请在对应面板的服务页启动 Bridge。'}</p>
       {harness === 'minimax' && <p>{miniMaxSetup}</p>}
+      {initial?.harness === 'deepseek' && harness !== initial.harness &&
+        <p>保存后将停止使用旧版 DeepSeek API。原密钥保留在本机，不会转给新执行器。</p>}
       {initial && !initial.pinned && harness !== initial.harness &&
         <p>更换后将绑定所选后端，今后只能在「机器人管理」中切换。只改名会保留原来的路由设置。</p>}
       {(fleet.error || (name && validation)) && <p className="bot-error" role="alert">{fleet.error || validation}</p>}
@@ -87,7 +90,7 @@ export function BotFleetPage({ fleet, services, settings }: { fleet: Fleet; serv
             {bot.detail && <p>{bot.detail}</p>}
           </div>
           <div><small>默认执行后端</small>{harnessLabels[bot.harness]}
-            {canOpenBot(bot) && <p>{bot.harness === 'deepseek' ? bot.configured ? '官方 API' : '官方 API · 待接入'
+            {canOpenBot(bot) && <p>{bot.harness === 'deepseek' ? 'DeepSeek API · 旧版'
               : bot.pinned ? '已绑定' : '沿用原路由'}</p>}</div>
           <div><small>Bridge</small><span className="bot-indicator" data-ok={bot.running}>{status.bridge}</span></div>
           <div><small>飞书</small><span className="bot-indicator" data-ok={bot.connected}>{status.feishu}</span></div>
@@ -100,13 +103,15 @@ export function BotFleetPage({ fleet, services, settings }: { fleet: Fleet; serv
                 title={bot.running ? '请先在对应面板停止 Bridge' : '在本机窗口配置接入'}
                 onClick={() => void change({ command: 'botFleet.configure', payload: { id: bot.id, revision: bot.revision } })}>配置接入</button>
               <button className="row-action" disabled={disabled} onClick={() => setEditor({ initial: bot })}>编辑</button>
-            </> : <button className="row-action" onClick={settings}>模型设置</button>}
+            </> : <button className="row-action" onClick={settings}>执行器与模型</button>}
           </div>
         </article>;
       })}
     </div>
-    {canManage && <p>每个机器人使用独立的飞书应用、会话和权限。在对应面板的「服务」页启停 Bridge，停止后可配置接入或更换后端。</p>}
-    {bots.some(b => b.harness === 'deepseek') && <p>{deepSeekSetup}</p>}
+    {canManage && <p>首次接入只需填写飞书 App ID 和 App Secret，点「自动识别」核对应用所有者，也可以手动指定管理员。每个机器人使用独立的飞书应用、会话和权限。请在对应面板的「服务」页停止 Bridge 后再配置接入或更换后端。</p>}
+    {canManage && <p>同一机器人可在多个会话中并发使用不同执行器。<button className="row-action" onClick={settings}>设置当前机器人的执行器与模型</button></p>}
+    {bots.some(b => b.harness === 'deepseek') && <p>{legacyDeepSeekSetup}</p>}
+    {bots.some(b => b.harness === 'deepseek-harness') && <p>{deepSeekSetup}</p>}
     {bots.some(b => b.harness === 'minimax') && <p>MiniMax Code：{miniMaxSetup}</p>}
     {editor && <BotEditor fleet={fleet} snapshot={snapshot} initial={editor.initial} close={close}/>}
   </section>;

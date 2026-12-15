@@ -23,7 +23,7 @@ internal sealed class FeishuPermissionDirectory
         @"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>@/\\:=\uFFFD]|(?:ou|oc|on|om|cli|sk|ghp)[_-][\w-]+|[a-z0-9_-]{24,}|(?:\d[\s-]*){6}|(?:token|secret|bearer|密码|密钥|验证码)|\A(?:未知|匿名|用户|飞书用户|unknown|null|-)\z",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private static string Clean(string? value)
+    internal static string Clean(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Length > 64) return "";
         var text = value.Normalize(System.Text.NormalizationForm.FormKC).Trim();

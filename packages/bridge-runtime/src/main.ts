@@ -151,7 +151,9 @@ import type { ExecutorSelection } from './executor-types.js';
 import { createMavisClient } from './mavis-cli-client.js';
 import { MavisExecutorProvider, MavisSafetyError } from './mavis-executor-provider.js';
 import { isMcodePath, runMcodeText } from './mcode-executor.js';
-import { DEEPSEEK_SECRET, deepSeekRejection, deepSeekToolSettings, openDeepSeek } from './deepseek.js';
+import { DEEPSEEK_SECRET, DSH_SECRET, deepSeekRejection, deepSeekToolSettings, openDeepSeek, openDsh } from './deepseek.js';
+import { deepSeekHarnessAvailable } from './deepseek-harness.js';
+import { bindRetryExecutor, createHarnessRouter, guardLegacyHarness, harnessConfig } from './harness-router.js';
 import { currentOwnerSnapshot } from './artifacts/workspace-change-approval.js';
 import { startKnowledgeIndexWatcher } from './knowledge-index-service.js';
 import { startMemoryOptimizerService, type MemoryOptimizerService } from './memory-optimizer.js';
@@ -1019,7 +1021,7 @@ class HubLlmProvider implements LLMProvider {
     persistSessionDefault = true,
   ): ResolvedDispatch | null {
     if (!this.executorRegistry) return null;
-    const sessionDefaults = readSessionExecutorDefaults(this.config);
+    const sessionDefaults = this.config.enabledExecutorIds ? {} : readSessionExecutorDefaults(this.config);
     // v3.5 P2: mavisDefaultExecutor — lazily persist 'mavis-agent' as the
     // session default on first turn when CTI_MAVIS_DEFAULT_EXECUTOR=true
     // AND mavis is enabled AND no sticky default exists yet. Explicit
@@ -1144,7 +1146,7 @@ class HubLlmProvider implements LLMProvider {
     appendWorkflowEvent(workflowRun.id, 'contextualized', 'workflow.contextualized', '会话、记忆和工作区上下文已准备');
     // v3.3 P1 必修：@hint 优先于 sessionDefault（hintedExecutorId ?? sessionDefaultId ?? undefined）
     // v3.4 残留 P2：与 §4.3.2 main.ts 实施片段一致（line 891 之前漏的第二个片段）
-    const sessionDefaults = readSessionExecutorDefaults(this.config);
+    const sessionDefaults = this.config.enabledExecutorIds ? {} : readSessionExecutorDefaults(this.config);
     const sessionDefaultId = sessionDefaults[params.sessionId];
     const requestedExecutorId = resolveRequestedExecutorId(this.config, params.prompt, sessionDefaultId);
     // v3.1: caller 构造完整 ExecutorRequest；registry 不再自己拼装。
@@ -1162,7 +1164,7 @@ class HubLlmProvider implements LLMProvider {
     const selection = this.executorRegistry
       ? this.executorRegistry.resolveForRequest(this.config, executorRequest, this.fallbackProvider).selection
       : selectExecutor(this.config, executorRequest, sessionDefaultId);
-    writeExecutorStatus(this.config, { sessionId: params.sessionId, selection });
+    if (!this.config.enabledExecutorIds) writeExecutorStatus(this.config, { sessionId: params.sessionId, selection });
     setWorkflowExecutor(workflowRun.id, selection.executor.id, selection.reason);
     appendWorkflowEvent(workflowRun.id, 'executing', 'executor.executing', `执行器开始处理：${selection.executor.displayName}`, {
       executorId: selection.executor.id,
@@ -1939,6 +1941,7 @@ class ObservedLLMProvider implements LLMProvider {
     private readonly primaryExecutorId: string,
     private readonly executorRegistry?: ExecutorProviderRegistry,
     private readonly turnStorage?: RuntimeTurnStorage,
+    private readonly catalogConfig: Config = config,
   ) {}
 
   streamChat(params: Parameters<LLMProvider['streamChat']>[0]): ReturnType<LLMProvider['streamChat']> {
@@ -1961,7 +1964,7 @@ class ObservedLLMProvider implements LLMProvider {
         appendWorkflowEvent(workflowRun.id, 'contextualized', 'workflow.contextualized', '会话和工作区上下文已准备');
         // v3.3 P1 必修：@hint 优先于 sessionDefault
         // v3.4 残留 P2：与 §4.3.2 main.ts 实施片段一致
-        const sessionDefaults = readSessionExecutorDefaults(this.config);
+        const sessionDefaults = this.config.enabledExecutorIds ? {} : readSessionExecutorDefaults(this.config);
         const sessionDefaultId = sessionDefaults[params.sessionId];
         const requestedExecutorId = resolveRequestedExecutorId(this.config, params.prompt, sessionDefaultId);
         const executorRequest: Parameters<typeof selectExecutor>[1] = {
@@ -1976,7 +1979,7 @@ class ObservedLLMProvider implements LLMProvider {
         const selection = this.executorRegistry
           ? this.executorRegistry.resolveForRequest(this.config, executorRequest, this.provider).selection
           : selectExecutor(this.config, executorRequest, sessionDefaultId);
-        writeExecutorStatus(this.config, { sessionId: params.sessionId, selection });
+        writeExecutorStatus(this.catalogConfig, { sessionId: params.sessionId, selection });
         setWorkflowExecutor(workflowRun.id, selection.executor.id, selection.reason);
         const configuredModelSource = this.config.codexModelSource || (
           this.config.codexBaseUrl || this.config.codexModel || this.config.codexApiKey
@@ -1986,7 +1989,9 @@ class ObservedLLMProvider implements LLMProvider {
         appendWorkflowEvent(workflowRun.id, 'executing', 'executor.executing', `执行器开始处理：${selection.executor.displayName}`, {
           executorId: selection.executor.id,
           fallbackExecutorIds: selection.fallbackExecutorIds,
-          ...(selection.executor.id === 'deepseek' ? { provider: 'deepseek', model: selection.executor.configSchema?.model } : {
+          ...(selection.executor.id === 'deepseek' || selection.executor.id === 'deepseek-harness'
+            ? { provider: selection.executor.id, model: selection.executor.configSchema?.model }
+            : this.config.enabledExecutorIds && selection.executor.id !== 'codex' ? { provider: selection.executor.id } : {
             codexModelSource: configuredModelSource,
             localAiModel: this.config.localAiModel || this.config.ollamaModel || this.config.localLlmModel,
             localAiBaseUrl: publicModelApiOrigin(this.config.localAiBaseUrl || this.config.ollamaBaseUrl || this.config.localLlmBaseUrl),
@@ -2085,7 +2090,25 @@ async function resolveExecutionProvider(
   pendingPerms: PendingPermissions,
   store: BridgeStore,
   turnStorage: RuntimeTurnStorage,
+  ownerConfig: Config = config,
 ): Promise<LLMProvider> {
+  if (config.defaultExecutorId === 'deepseek-harness') {
+    if (getLocalRouterMode(config) === 'local_only') return { streamChat: () => providerRejection('未执行：仅本地模式不允许 DeepSeek Harness。') };
+    if (!deepSeekHarnessAvailable()) return { streamChat: () => providerRejection('未执行：未找到本机 DeepSeek Harness，请安装桌面版并重启 Bridge。') };
+    let grant: Awaited<ReturnType<typeof openDsh>>;
+    try { grant = await openDsh(config); }
+    catch (error) {
+      const reason = error instanceof Error ? error.message : '未执行：请检查 DeepSeek Harness 模型授权。';
+      return { streamChat: () => providerRejection(reason) };
+    }
+    const { CodexLocalCliProvider } = await import('./codex-local-cli-provider.js');
+    const provider = new CodexLocalCliProvider(deepSeekToolSettings(config, grant), undefined, grant);
+    return { streamChat(params) {
+      const reason = deepSeekRejection(params, config);
+      return reason ? providerRejection(reason) : provider.streamChat({ ...params,
+        model: grant.model, provider: undefined, sdkSessionId: undefined, forceFreshThread: true });
+    } };
+  }
   // A pinned official model has no Codex chain, CLI, local fallback or session override.
   if (config.defaultExecutorId === 'deepseek') {
     if (getLocalRouterMode(config) === 'local_only') {
@@ -2159,7 +2182,7 @@ async function resolveExecutionProvider(
         provider: createCodexProvider(source),
       })), { candidateTimeoutMs: config.codexFailoverCandidateTimeoutMs })
       : createCodexProvider(config.codexModelSource || 'official');
-    return withOwnerModelSelection(config, wrapCodexMainProvider(primaryProvider));
+    return withOwnerModelSelection(ownerConfig, wrapCodexMainProvider(primaryProvider));
   };
   if (runtime === 'codex') return createCodexChain();
 
@@ -2183,6 +2206,7 @@ async function resolveExecutionProvider(
 
   const cliPath = resolveClaudeCliPath();
   if (!cliPath) {
+    if (config.enabledExecutorIds) return { streamChat: () => providerRejection('未执行：未安装 Claude Code CLI。') };
     console.error(
       '[claude-to-im] FATAL: Cannot find the `claude` CLI executable.\n' +
       '  Tried: CTI_CLAUDE_CODE_EXECUTABLE env, /usr/local/bin/claude, /opt/homebrew/bin/claude, ~/.npm-global/bin/claude, ~/.local/bin/claude\n' +
@@ -2196,6 +2220,7 @@ async function resolveExecutionProvider(
   if (check.ok) {
     console.log(`[claude-to-im] CLI preflight OK: ${cliPath} (${check.version})`);
   } else {
+    if (config.enabledExecutorIds) return { streamChat: () => providerRejection('未执行：Claude Code CLI 预检未通过。') };
     console.error(
       `[claude-to-im] FATAL: Claude CLI preflight check failed.\n` +
       `  Path: ${cliPath}\n` +
@@ -2217,12 +2242,25 @@ async function resolveProvider(
   store: BridgeStore,
   turnStorage: RuntimeTurnStorage,
 ): Promise<LLMProvider> {
+  if (config.enabledExecutorIds || config.defaultExecutorId === 'deepseek-harness') {
+    const providers = new Map<string, LLMProvider>();
+    for (const id of config.enabledExecutorIds ?? ['deepseek-harness']) {
+      const scoped = harnessConfig(config, id);
+      try {
+        const provider = await resolveExecutionProvider(scoped, pendingPerms, store, turnStorage, config);
+        const observed = new ObservedLLMProvider(scoped, store, provider, id, undefined, turnStorage, config);
+        providers.set(id, { streamChat: params => observeModelTurn(params,
+          () => params.onDeliveryLifecycle ? observed.streamChat(params) : provider.streamChat(params)) });
+      } catch { console.warn('[bridge-runtime] executor_unavailable:', id); }
+    }
+    return createHarnessRouter(config, store, providers, providerRejection);
+  }
   const provider = await resolveExecutionProvider(config, pendingPerms, store, turnStorage);
   const primaryExecutorId = config.pinnedHarness && config.defaultExecutorId === 'deepseek' ? 'deepseek'
     : provider instanceof HubLlmProvider ? provider.primaryExecutorId : 'codex';
   const observed = new ObservedLLMProvider(config, store, provider, primaryExecutorId, undefined, turnStorage);
-  return { streamChat: params => observeModelTurn(params,
-    () => params.onDeliveryLifecycle ? observed.streamChat(params) : provider.streamChat(params)) };
+  return guardLegacyHarness({ streamChat: params => observeModelTurn(params,
+    () => params.onDeliveryLifecycle ? observed.streamChat(params) : provider.streamChat(params)) }, providerRejection);
 }
 
 interface StatusInfo {
@@ -2381,7 +2419,7 @@ function startWorkflowRetryService(
         return;
       }
       if (!getGroupAccess(retryAddress).tools) throw new Error('群聊权限已变更，未重新执行。');
-      const params: StreamChatParams = { ...prepared.params, abortController: controller };
+      const params: StreamChatParams = bindRetryExecutor({ ...prepared.params, abortController: controller }, claimed.executorId);
       let artifactObserver: ReturnType<typeof createWorkflowRetryArtifactObserver> | undefined;
       if (options.turnStorage && params.executionRequirement?.kind === 'artifact_required') {
         const turnId = `retry-${crypto.randomUUID()}`;
@@ -2459,7 +2497,7 @@ function startWorkflowRetryService(
 
 async function main(): Promise<void> {
   // config.env 是跨平台运行配置事实源；先覆盖父进程继承的旧值，再创建 Provider。
-  hydrateProcessEnvironmentFromConfigFile(undefined, root => new Set([...shippedMcpCredentialNames(root), DEEPSEEK_SECRET]), true);
+  hydrateProcessEnvironmentFromConfigFile(undefined, root => new Set([...shippedMcpCredentialNames(root), DEEPSEEK_SECRET, DSH_SECRET]), true);
   const config = loadConfig();
   const turnStorage = createRuntimeTurnStorage(config);
   const isolationRecoveryAbort = new AbortController();

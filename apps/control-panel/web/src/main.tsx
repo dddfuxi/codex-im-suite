@@ -1,11 +1,14 @@
 import React, { memo, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { WorkspaceReviewPanel } from './components/WorkspaceReviewPanel.js';
+import { AgentHomePanel } from './components/AgentHomePanel.js';
 import { FeishuPersonId } from './components/FeishuPersonId.js';
 import { feishuPersonName, permissionConfirmation, permissionWriteName, type PermissionIdentity } from './permission-identity.js';
 import { canDraftWorkspaceHandoff, canRetryWorkflow, workflowRetryLabel, workflowDeliverySummary, retryFromPanel, workflowStatusLabel } from './workflow-control-view-model.js';
 import {
   CONTROL_PANEL_STATE_SCHEMA,
+  type AgentHomeEntry,
+  type SelfMaintenanceLayoutSnapshot,
   type ControlPanelStateContract,
   type WebLiveSyncStatus as LiveSyncState,
   type LocalIsolationCheckResult,
@@ -96,11 +99,9 @@ import type { PromptSnapshotPanelState } from './prompt-view-model.js';
 import type { SkillGovernancePanelState } from './skill-view-model.js';
 import type { ScheduledTaskPanelState } from './scheduled-task-view-model.js';
 import {
-  buildAgentHomeEntries,
   buildMemoryLayoutSummary,
   buildMemoryLifecycleView,
   buildMemoryQueryRefreshKey,
-  buildSelfMaintenanceMetrics,
   buildWorkspacePathSections,
   memoryItemActions,
   runPanelRefresh,
@@ -123,7 +124,9 @@ import { WorkbenchPage } from './pages/WorkbenchPage.js';
 import { taskUsage } from '@codex-im-suite/contracts/workflow';
 import { useHostBridge, isControlPanelWebViewHost } from './use-host-bridge.js';
 import { useBotFleet } from './use-bot-fleet.js';
-import { botPreferenceChanges, deepSeekSetup, executorHint, executorLabel, harnessReadOnly, modelSettingsView } from './bot-fleet-view-model.js';
+import { botPreferenceChanges, legacyDeepSeekSetup, executorHint, executorLabel, harnessReadOnly, modelSettingsView } from './bot-fleet-view-model.js';
+import { codexChanges, dshCredentialStatus, executorChoices, executorSelection, routeChanges, savedSessionExecutor, type ExecutorId } from './executor-settings.js';
+import { ExecutorPicker, ExternalModelSettings, SessionExecutor } from './components/ExecutorSettings.js';
 import './styles.css';
 import './workbench.css';
 
@@ -406,6 +409,7 @@ type ExecutorItem = {
   enabled: boolean;
   priority: number;
   description: string;
+  configSchema?: Record<string, unknown>;
 };
 
 type ExecutorStatus = {
@@ -413,7 +417,7 @@ type ExecutorStatus = {
   updatedAt: string;
   defaultExecutorId?: string;
   executors: ExecutorItem[];
-  sessionDefaults: Record<string, string>;
+  sessionDefaults: Record<string, string> | null;
   lastSelection?: {
     sessionId: string;
     executorId: string;
@@ -465,26 +469,9 @@ type KnowledgeIndexStatus = {
     migrationState: 'mixed' | 'v3_only' | 'legacy_only' | 'empty' | string;
     v3SourceCount: number;
     legacySourceCount: number;
-    agentHome: Array<{ name: string; path: string; exists: boolean }>;
+    agentHome: AgentHomeEntry[];
     unclassifiedRootDocuments?: Array<{ name: string; path: string }>;
-    selfMaintenance?: {
-      dailyReflectionCount: number;
-      workProfileCount: number;
-      correctionDocumentCount: number;
-      versionBackupCount: number;
-      classifierCalls?: number;
-      classifierSkips?: number;
-      classifierApplied?: number;
-      classifierRejected?: number;
-      averageDurationMs?: number;
-      lockConflicts?: number;
-      hashConflicts?: number;
-      trialRuleCount?: number;
-      confirmedRuleCount?: number;
-      regressedRuleCount?: number;
-      lastUpdatedAt?: string;
-      statusPath?: string;
-    };
+    selfMaintenance?: SelfMaintenanceLayoutSnapshot;
   };
 };
 
@@ -981,6 +968,9 @@ const fallbackState: PanelState = {
     additionalDirs: '',
     replyStyleHint: '',
     defaultExecutorId: '',
+    enabledExecutorIds: '',
+    dshModel: '',
+    dshApiKeySet: false,
     runtimeBackend: 'claude',
     localAiKind: 'ollama',
     localAiBaseUrl: 'http://127.0.0.1:11434',
@@ -1722,7 +1712,7 @@ function workflowModelLabel(run: WorkflowRun) {
 function workflowModelSourceLabel(run: WorkflowRun) {
   const executorName = run.execution?.executorName || run.executorId;
   const executorId = run.execution?.executorId || run.executorId;
-  if (executorId === 'deepseek') return executorLabel(executorId);
+  if (executorId === 'deepseek' || executorId === 'deepseek-harness') return executorLabel(executorId);
   if (executorName && executorId && executorName !== executorId) return `${executorName} (${executorId})`;
   return executorName || executorId || run.execution?.provider || run.execution?.modelSource || '未知';
 }
@@ -2357,7 +2347,7 @@ function App() {
         )}
         {page === 'services' && (
           <ServiceWorkspacePage
-            harnessLocked={harnessLocked}
+            openSettings={() => setPage('settings')}
             activeTab={serviceTab}
             setActiveTab={setServiceTab}
             state={state}
@@ -2456,7 +2446,8 @@ function App() {
             setSessionPersonRole={setSessionPersonRole}
           />
         )}
-        {page === 'memory' && <MemoryPage state={state} run={run} pending={pending} refreshRevision={pageRefreshRevision} />}
+        {page === 'memory' && <MemoryPage key={JSON.stringify([fleet.snapshot?.currentId, state.paths.memoryRepo])}
+          state={state} run={run} pending={pending} refreshRevision={pageRefreshRevision} />}
         {page === 'settings' && (
           <SettingsPage
             harnessLocked={harnessLocked}
@@ -2823,7 +2814,7 @@ function SystemBlueprint({ nodes }: { nodes: SystemBlueprintNode[] }) {
 }
 
 function ServiceWorkspacePage({
-  harnessLocked,
+  openSettings,
   activeTab,
   setActiveTab,
   state,
@@ -2834,7 +2825,7 @@ function ServiceWorkspacePage({
   invokeAction,
   pending,
 }: {
-  harnessLocked: boolean;
+  openSettings: () => void;
   activeTab: ServiceTabId;
   setActiveTab: (value: ServiceTabId) => void;
   state: PanelState;
@@ -2869,7 +2860,7 @@ function ServiceWorkspacePage({
         />
       )}
       {activeTab === 'nodes' && <NodesPage state={state} run={run} pending={pending} />}
-      {activeTab === 'executors' && <ExecutorsPage harnessLocked={harnessLocked} state={state} run={run} pending={pending} />}
+      {activeTab === 'executors' && <ExecutorsPage openSettings={openSettings} state={state} run={run} pending={pending} />}
     </section>
   );
 }
@@ -3016,7 +3007,7 @@ function NodesPage({ state, run, pending }: PageProps) {
   );
 }
 
-function ExecutorsPage({ state, run, pending, harnessLocked }: PageProps & { harnessLocked: boolean }) {
+function ExecutorsPage({ state, run, pending, openSettings }: PageProps & { openSettings: () => void }) {
   const executors = state.executors?.executors ?? [];
   const runs = state.workflow?.runs ?? [];
   const lastSelection = state.executors?.lastSelection;
@@ -3025,14 +3016,6 @@ function ExecutorsPage({ state, run, pending, harnessLocked }: PageProps & { har
   const selectedExecutor = executors.find((executor) => executor.id === selectedExecutorId) ?? executors[0];
   const defaultExecutorId = (state.settings.defaultExecutorId ?? state.executors?.defaultExecutorId ?? '').trim();
   const defaultExecutor = executors.find((executor) => executor.id === defaultExecutorId);
-
-  const saveDefaultExecutor = async (executorId: string) => {
-    const result = await run('settings.saveAndRestartBridge', {
-      settings: { defaultExecutorId: executorId },
-    });
-    await run('state.refresh');
-    return result;
-  };
 
   useEffect(() => {
     if (executors.length === 0) {
@@ -3048,11 +3031,10 @@ function ExecutorsPage({ state, run, pending, harnessLocked }: PageProps & { har
   return (
     <section className="content-stack executor-page">
       <section className="panel">
-        <SectionHeader title="执行器目录" />
-        <p className="detail-copy">执行器是请求路由候选，不是可启动或停止的服务。</p>
-        {harnessLocked && <p className="detail-copy">请在本机主面板的「机器人管理」中更换默认执行后端。</p>}
+        <SectionHeader title="执行器目录" action={<MiniButton label="执行器与模型设置" icon={<Bot size={14}/>} onClick={openSettings}/>} />
+        <p className="detail-copy">以下为最近一次运行报告，配置变更需重启 Bridge 后生效。</p>
         <div className="summary-grid">
-          <SummaryFact label="可用执行器" value={`${executors.filter((item) => item.enabled).length}/${executors.length}`} compact />
+          <SummaryFact label="报告已启用" value={executors.length ? `${executors.filter((item) => item.enabled).length}/${executors.length}` : '未收到报告'} compact />
           <SummaryFact label="已保存默认执行器" value={executorLabel(defaultExecutorId, defaultExecutor?.displayName) || '自动'} compact />
           <SummaryFact label="最近选择" value={executorLabel(lastSelection?.executorId || '-')} compact />
           <SummaryFact label="Workflow" value={`${runs.length}`} compact />
@@ -3090,22 +3072,6 @@ function ExecutorsPage({ state, run, pending, harnessLocked }: PageProps & { har
                 <StatusPill status={selectedExecutor.enabled ? 'ok' : 'idle'} label={selectedExecutor.enabled ? '启用' : '停用'} />
               </div>
               <p className="detail-copy">{executorHint(selectedExecutor.id, selectedExecutor.description)}</p>
-              <div className="command-band dense executor-source-actions">
-                <MiniButton
-                  label={selectedExecutor.id === defaultExecutorId ? '当前默认' : '设为默认'}
-                  icon={<CheckCircle2 size={14} />}
-                  onClick={() => void saveDefaultExecutor(selectedExecutor.id)}
-                  pending={pending['settings.saveAndRestartBridge']}
-                  disabled={harnessLocked || selectedExecutor.id === 'deepseek' || !selectedExecutor.enabled || selectedExecutor.id === defaultExecutorId}
-                />
-                <MiniButton
-                  label="恢复自动"
-                  icon={<X size={14} />}
-                  onClick={() => void saveDefaultExecutor('')}
-                  pending={pending['settings.saveAndRestartBridge']}
-                  disabled={harnessLocked || !defaultExecutorId}
-                />
-              </div>
               <dl className="kv">
                 <dt>ID</dt><dd>{selectedExecutor.id}</dd>
                 <dt>类型</dt><dd>{selectedExecutor.kind || '-'}</dd>
@@ -3921,7 +3887,7 @@ function SessionsPage({
   setSessionPersonRole: (user: FeishuPerson, role: PermissionRole) => void | Promise<void>;
 }) {
   return (
-    <section className="content-stack">
+    <section className="content-stack suite-session-stack">
       <details className="sync-diagnostics"><summary>同步与诊断 · {state.history.sessions.length} 个近期会话</summary>
       <div className="command-band">
         <CommandButton label="同步全部历史" command="history.syncAll" icon={<RefreshCw size={16} />} run={run} pending={pending} />
@@ -3975,6 +3941,9 @@ function SessionsPage({
         </section>
         <SessionDetailPane
           detail={detail}
+          executorSettings={state.settings}
+          sessionDefault={savedSessionExecutor(state.executors?.sessionDefaults, detail?.sessionId ?? '')}
+          currentDetail={!!detail && !detailError && !detailLoading && selectedSessionKey === `${detail.chatId}::${detail.sessionId}`}
           projectRegistry={state.projectRegistry}
           run={run}
           pending={pending}
@@ -4167,6 +4136,9 @@ function WorkflowRunCard({
 
 const SessionDetailPane = memo(function SessionDetailPane({
   detail,
+  executorSettings,
+  sessionDefault,
+  currentDetail,
   projectRegistry,
   run,
   pending,
@@ -4179,6 +4151,9 @@ const SessionDetailPane = memo(function SessionDetailPane({
   refreshDetail,
 }: {
   detail: SessionDetail | null;
+  executorSettings: SettingsState;
+  sessionDefault: string | null;
+  currentDetail: boolean;
   projectRegistry: ProjectRegistrySnapshotContract;
   run: PageProps['run'];
   pending: Record<string, boolean>;
@@ -4236,6 +4211,8 @@ const SessionDetailPane = memo(function SessionDetailPane({
             <div className="detail-meta">{getSessionDisplayTitle(detail)} · {getSessionTypeLabel(detail)} · {detail.lastUpdatedAt || '-'}</div>
           </div>
           <p className="detail-copy">{detail.summary || '暂无摘要'}</p>
+          {currentDetail && detail.hasLocalBinding && <SessionExecutor key={detail.sessionId} settings={executorSettings}
+            sessionId={detail.sessionId} saved={sessionDefault} local={isControlPanelWebViewHost()} run={run} pending={pending}/>}
           {detail.people && detail.people.length > 0 && (
             <section className="people-block">
               <div className="subsection-title">
@@ -4985,11 +4962,7 @@ function MemoryPage({
   );
   const memoryRelationGroups = useMemo(() => buildMemoryRelationGroups(selectedMemory, reminders), [selectedMemory, reminders]);
   const memoryLayout = status.layout;
-  const agentHomeEntries = memoryLayout?.agentHome?.length
-    ? memoryLayout.agentHome
-    : buildAgentHomeEntries(status.memoryRoot || state.paths.memoryRepo).map((item) => ({ ...item, exists: false }));
   const memoryLayoutSummary = buildMemoryLayoutSummary(memoryLayout);
-  const selfMaintenanceMetrics = buildSelfMaintenanceMetrics(memoryLayout?.selfMaintenance);
   const itemColumns = useMemo<Array<ColumnDef<KnowledgeSearchItem>>>(() => [
     {
       accessorKey: 'kind',
@@ -5076,32 +5049,18 @@ function MemoryPage({
   return (
     <section className="content-stack">
       <section className="panel">
-        <SectionHeader title="Agent Home 与记忆布局" />
-        <p className="panel-intro">身份、规则、工具、说明和总索引集中放在记忆库根目录；总索引只引用真实分区文件，不作为第二事实源。</p>
+        <SectionHeader title="记忆文档" action={<MiniButton label="刷新" icon={<RefreshCw size={14} />}
+          onClick={() => void refreshStatus().catch(() => setError('读取记忆状态失败，请稍后重试。'))} pending={pending['memory.status']} />} />
+        <AgentHomePanel key={status.memoryRoot || state.paths.memoryRepo} root={status.memoryRoot || state.paths.memoryRepo}
+          desktop={isControlPanelWebViewHost()} entries={memoryLayout?.agentHome}
+          maintenance={memoryLayout?.selfMaintenance} run={run} pending={pending} />
+        <div className="agent-doc-heading"><h3>记忆分区</h3><span>总索引只引用实际来源，不保存另一份事实。</span></div>
         <div className="summary-grid wide">
           <Metric label="布局" value={memoryLayout?.layoutVersion || 'none'} compact />
           <Metric label="v3 来源" value={String(memoryLayout?.v3SourceCount ?? 0)} compact />
           <Metric label="待迁移 v2" value={String(memoryLayout?.legacySourceCount ?? 0)} compact />
           <Metric label="迁移状态" value={memoryLayoutSummary.migrationLabel} compact />
           <Metric label="未归类根文档" value={String(memoryLayoutSummary.unclassifiedCount)} compact />
-        </div>
-        <p className="panel-intro">身份、规则和工具文档每轮重新读取；只有确认是 Agent 自身错误且引用真实证据时才自动改写。所有核心改写都会保留版本、纠错记录和审计，可从受控历史回滚。</p>
-        <div className="summary-grid wide">
-          {selfMaintenanceMetrics.map((item) => (
-            <Metric key={item.label} label={item.label} value={item.value} compact />
-          ))}
-          <Metric label="最近自维护" value={memoryLayout?.selfMaintenance?.lastUpdatedAt || '尚无'} compact />
-        </div>
-        <div className="runtime-list compact-list">
-          {agentHomeEntries.map((item) => (
-            <article key={item.name} className="runtime-row">
-              <div><strong>{item.name}</strong><code>{item.path}</code></div>
-              <div className="row-actions">
-                <StatusPill status={item.exists ? 'ok' : 'warning'} label={item.exists ? '已创建' : '缺失'} />
-                <MiniButton label="打开" icon={<ExternalLink size={14} />} onClick={() => void run('path.openAny', { path: item.path })} disabled={!item.exists} />
-              </div>
-            </article>
-          ))}
         </div>
         {memoryLayoutSummary.unclassifiedRootDocuments.length > 0 && (
           <div className="runtime-list compact-list">
@@ -5900,8 +5859,7 @@ function SettingsPage({
   const [section, changeSection] = useState<'ai' | 'style' | 'safety' | 'path' | 'memory'>('ai');
   const [savedStatus, setSavedStatus] = useState('');
   const [settingsDirty, setSettingsDirty] = useState(false);
-  const [runtimeBackendDirty, setRuntimeBackendDirty] = useState(false);
-  const [defaultExecutorDirty, setDefaultExecutorDirty] = useState(false);
+  const [viewExecutor, setViewExecutor] = useState<ExecutorId>();
   const changedPreferences = useRef(new Set<string>());
   const [bridgeTimeoutDraft, setBridgeTimeoutDraft] = useState<string | null>(null);
   const [localIsolationCheck, setLocalIsolationCheck] = useState('');
@@ -5925,6 +5883,7 @@ function SettingsPage({
   }, [settingsDirty]);
   useEffect(() => {
     if (!settingsDirtyRef.current) setSettings(state.settings);
+    else setSettings(draft => ({ ...draft, dshApiKeySet: state.settings.dshApiKeySet }));
     setCatalogSavedSettings(state.settings);
   }, [state.settings]);
   useEffect(() => reloadPresets(), []);
@@ -5948,7 +5907,29 @@ function SettingsPage({
   const usesConfigurableCodexModel = aiStrategy === 'official'
     || aiStrategy === 'external_api'
     || (aiStrategy === 'auto_failover' && (fallbackChain.includes('official') || fallbackChain.includes('external_api')));
-  const executorOptions = state.executors?.executors ?? [];
+  const local = isControlPanelWebViewHost();
+  const selection = executorSelection(settings);
+  const activeExecutor = viewExecutor ?? selection.preferred;
+  const dshStatus = dshCredentialStatus(settings, state.executors, state.services.find(item => item.id === 'bridge')?.status);
+  const codexVisible = modelView.kind === 'standard' && activeExecutor === 'codex';
+  const executorBusy = pending['settings.save'] || pending['settings.saveAndRestartBridge'] || pending['executor.configureDshModel'];
+  const changeExecutors = (next: Pick<SettingsState, 'enabledExecutorIds' | 'defaultExecutorId'>) => {
+    changedPreferences.current.add('enabledExecutorIds');
+    setSettingsDirty(true);
+    setSettings(current => ({ ...current, ...next }));
+  };
+  const configureDsh = async () => {
+    if (!local || executorBusy || modelView.kind !== 'standard') return;
+    try {
+      const result = await run('executor.configureDshModel', {}) as SettingsState;
+      if (typeof result?.dshApiKeySet !== 'boolean') throw new Error('未收到模型接入状态，请刷新核对。');
+      setSettings(current => ({ ...current, dshApiKeySet: result.dshApiKeySet }));
+      setSavedStatus(result.dshApiKeySet ? '本机已保存此机器人的凭证' : '尚未保存本机凭证');
+      await run('state.refresh');
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : '请在本机核对接入状态。');
+    }
+  };
   const pathSections = buildWorkspacePathSections(settings);
   const catalogSource: ModelCatalogSource = aiStrategy === 'auto_failover'
     ? fallbackChain.includes(fallbackCatalogSource) ? fallbackCatalogSource : fallbackChain[0] || 'official'
@@ -5976,10 +5957,10 @@ function SettingsPage({
 
   useEffect(() => {
     try { window.localStorage.setItem('cti-model-catalog-auto-load', String(automaticModelDiscovery)); } catch { /* A blocked preference store does not prevent discovery. */ }
-    if (!automaticModelDiscovery || modelView.kind !== 'standard' || section !== 'ai') return;
+    if (!automaticModelDiscovery || !codexVisible || section !== 'ai' || !selection.enabled.includes('codex')) return;
     const timer = window.setTimeout(() => void loadModelCatalog(false), 300);
     return () => window.clearTimeout(timer);
-  }, [automaticModelDiscovery, catalogRequestKey, modelView.kind, section]);
+  }, [automaticModelDiscovery, catalogRequestKey, codexVisible, section, settings.enabledExecutorIds]);
   useEffect(() => () => { catalogRequestId.current += 1; }, []);
 
   const setFallbackChain = (chain: CodexSource[]) => {
@@ -6003,6 +5984,7 @@ function SettingsPage({
 
   const applyLocalAiKind = (kind: string) => {
     const preset = LOCAL_AI_PRESETS[kind] || LOCAL_AI_PRESETS.custom;
+    for (const key of ['localAiKind', 'localAiBaseUrl', 'localAiTimeoutMs']) changedPreferences.current.add(key);
     setSettingsDirty(true);
     setSettings((current) => ({
       ...current,
@@ -6014,6 +5996,8 @@ function SettingsPage({
   };
 
   const applyAiStrategy = (strategy: AiStrategy) => {
+    changedPreferences.current.add('codexRoutingMode');
+    changedPreferences.current.add(strategy === 'auto_failover' ? 'codexApiFallbackChain' : 'codexModelSource');
     setSettingsDirty(true);
     setSettings((current) => {
       const next = applyCodexSourceStrategy(current, strategy);
@@ -6027,13 +6011,16 @@ function SettingsPage({
   };
 
   const applyPreset = async (name: string) => {
+    if (settingsDirty) {
+      const preset = presets.find(item => item.name === name);
+      if (preset) update('replyStyleHint', preset.value);
+      return;
+    }
     const result = (await run('settings.applyReplyPreset', { name })) as { value: string; settings?: SettingsState };
     if (result.settings) {
       setSettings(result.settings);
       changedPreferences.current.clear();
       setSettingsDirty(false);
-      setRuntimeBackendDirty(false);
-      setDefaultExecutorDirty(false);
       return;
     }
     update('replyStyleHint', result.value);
@@ -6107,8 +6094,17 @@ function SettingsPage({
     }
   };
 
+  const checkCodexApi = () => {
+    const { codexApiKeyAction, codexBaseUrl, codexModel, codexReasoningEffort, codexPassModel,
+      codexModelSource, localAiBaseUrl, localAiModel } = settings;
+    return run('settings.testCodexApi', { settings: {
+      codexApiKeyAction, codexBaseUrl, codexModel, codexReasoningEffort, codexPassModel, codexModelSource,
+      codexApiKeyValue: codexApiKeyAction === 'set' ? settings.codexApiKeyValue : '',
+      localAiBaseUrl, localAiModel,
+    } });
+  };
   const testCodexApi = async () => {
-    const result = await run('settings.testCodexApi', { settings });
+    const result = await checkCodexApi();
     window.alert(formatCommandResult(result));
   };
 
@@ -6121,7 +6117,7 @@ function SettingsPage({
       }
     }
     if (aiStrategy === 'external_api' || aiStrategy === 'official' || (aiStrategy === 'auto_failover' && (fallbackChain.includes('external_api') || fallbackChain.includes('official')))) {
-      const codexResult = await run('settings.testCodexApi', { settings });
+      const codexResult = await checkCodexApi();
       results.push(`Codex API 配置检查：${formatCommandResult(codexResult)}`);
     }
     window.alert(results.join('\n\n'));
@@ -6129,7 +6125,10 @@ function SettingsPage({
 
   const saveSettings = async (restartBridge: boolean) => {
     try {
-      const { runtimeBackend, defaultExecutorId, bridgeProcessingTimeoutMs: _bridgeTimeout, ...otherSettings } = settings;
+      const touched = changedPreferences.current;
+      const route = routeChanges(settings, touched, local && modelView.kind === 'standard', harnessLocked, state.settings.defaultExecutorId);
+      const codex = codexChanges(settings, touched);
+      if (modelView.kind !== 'standard' && Object.keys(codex).length) throw new Error('当前机器人配置已变化，请重新核对模型设置。');
       let bridgeProcessingTimeoutMs: number | null = null;
       const seconds = bridgeTimeoutDraft?.trim();
       if (seconds) {
@@ -6141,9 +6140,9 @@ function SettingsPage({
       }
       const result = await run(restartBridge ? 'settings.saveAndRestartBridge' : 'settings.save', {
         settings: {
-          ...(modelView.kind === 'standard' ? otherSettings : botPreferenceChanges(settings, changedPreferences.current)),
-          ...(runtimeBackendDirty && !harnessLocked ? { runtimeBackend } : {}),
-          ...(defaultExecutorDirty && !harnessLocked ? { defaultExecutorId } : {}),
+          ...botPreferenceChanges(settings, touched),
+          ...codex,
+          ...route,
           ...(bridgeTimeoutDraft !== null ? { bridgeProcessingTimeoutMs } : {}),
         },
       });
@@ -6152,8 +6151,6 @@ function SettingsPage({
       setSettings(savedSettings);
       changedPreferences.current.clear();
       setSettingsDirty(false);
-      setRuntimeBackendDirty(false);
-      setDefaultExecutorDirty(false);
       setBridgeTimeoutDraft(null);
       setCatalogSavedSettings(savedSettings);
       setCatalogSaveRevision((revision) => revision + 1);
@@ -6171,7 +6168,7 @@ function SettingsPage({
   return (
     <section className="settings-layout">
       <div className="panel-span-2 setting-status">
-        <SectionTabs items={[['ai','模型'],['style','回复'],['safety','安全'],['path','路径'],['memory','记忆']] as const} active={section} select={changeSection}/>
+        <SectionTabs items={[['ai','执行器与模型'],['style','回复'],['safety','安全'],['path','路径'],['memory','记忆']] as const} active={section} select={changeSection}/>
         <span role="status">{settingsDirty ? '有未保存的更改' : savedStatus || '当前保存的配置'}</span>
       </div>
       {section === 'path' && <section className="panel panel-span-2">
@@ -6246,7 +6243,7 @@ function SettingsPage({
         </div>
       </section>}
       {section === 'ai' && modelView.kind === 'deepseek' && <section className="panel panel-span-2">
-        <SectionHeader title="默认执行后端 · DeepSeek" action={openFleet &&
+        <SectionHeader title="旧版 DeepSeek 模型配置" action={openFleet &&
           <MiniButton label="机器人管理" icon={<Bot size={14} />} onClick={openFleet} disabled={settingsDirty}
             title={settingsDirty ? '请先保存其他设置' : '在机器人管理中配置接入'} />} />
         <div className="ai-strategy-shell">
@@ -6254,51 +6251,29 @@ function SettingsPage({
             <strong>官方 API · {modelView.status}</strong>
             {modelView.detail && <span>{modelView.detail}</span>}
           </div>
-          <p className="field-hint">{deepSeekSetup}密钥使用当前 Windows 账户加密保存。</p>
+          <p className="field-hint">{legacyDeepSeekSetup}密钥使用当前 Windows 账户加密保存。</p>
         </div>
       </section>}
       {section === 'ai' && (modelView.kind === 'pending' || modelView.kind === 'unavailable') &&
         <p className="panel-span-2" role="status">{modelView.kind === 'pending' ? '正在核对当前执行后端…' : '当前执行后端无法核实，请点击右上角刷新。'}</p>}
       {section === 'ai' && modelView.kind === 'standard' && <section className="panel panel-span-2">
         <SectionHeader
-          title="AI 执行与模型来源"
-          action={<MiniButton label="保存并重启 Bridge" icon={<RotateCw size={14} />} onClick={() => void saveAndRestartBridge()} pending={pending['settings.saveAndRestartBridge']} />}
+          title="执行器与模型"
+          action={<div className="executor-actions">
+            <MiniButton label="保存" icon={<CheckCircle2 size={14} />} onClick={() => void saveSettings(false)}
+              pending={pending['settings.save']} disabled={!settingsDirty || executorBusy}/>
+            <MiniButton label="保存并重启 Bridge" icon={<RotateCw size={14} />} onClick={() => void saveAndRestartBridge()}
+              pending={pending['settings.saveAndRestartBridge']} disabled={executorBusy}/>
+          </div>}
         />
-        <div className="ai-strategy-shell">
-          <label className="stack-field">
-            <span>默认执行器</span>
-            <select disabled={harnessLocked} value={settings.defaultExecutorId || ''} onChange={(event) => {
-              setDefaultExecutorDirty(true);
-              update('defaultExecutorId', event.target.value);
-            }}>
-              <option value="">自动选择</option>
-              {settings.defaultExecutorId && !executorOptions.some(item => item.id === settings.defaultExecutorId) &&
-                <option disabled value={settings.defaultExecutorId}>{executorLabel(settings.defaultExecutorId)}（未报告状态）</option>}
-              {executorOptions.map((executor) => (
-                <option key={executor.id} value={executor.id} disabled={!executor.enabled || executor.id === 'deepseek'}>
-                  {executorLabel(executor.id, executor.displayName)}{executor.id === 'deepseek' ? '（请在机器人管理中配置）' : executor.enabled ? '' : '（停用）'}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="stack-field">
-            <span>Bridge 运行引擎</span>
-            <select disabled={harnessLocked} value={settings.runtimeBackend ?? ''} onChange={(event) => {
-              setRuntimeBackendDirty(true);
-              update('runtimeBackend', event.target.value as SettingsState['runtimeBackend']);
-            }}>
-              {!settings.runtimeBackend && <option value="" disabled>当前面板后端未提供此设置</option>}
-              <option value="codex">Codex</option>
-              <option value="claude">Claude</option>
-              <option value="auto">自动（优先 Claude）</option>
-            </select>
-          </label>
-          {harnessLocked && <p className="field-hint">请在本机主面板的「机器人管理」中编辑默认执行后端。</p>}
-          {settings.defaultExecutorId === 'mavis-agent' ? (
-            <p className="field-hint">默认使用 MiniMax Code。下方模型设置只影响 Codex，实际执行器请看运行历程。</p>
-          ) : settings.runtimeBackend !== 'codex' && (
-            <p className="field-hint">要让默认回合使用下方的模型，请选择 Codex，保存并重启 Bridge。Claude 可用时，自动模式仍优先使用 Claude。</p>
-          )}
+        <ExecutorPicker settings={settings} locked={harnessLocked} local={local} selected={activeExecutor}
+          pick={setViewExecutor} change={changeExecutors} reports={state.executors?.executors ?? []} dshStatus={dshStatus}/>
+        <SectionHeader title={executorChoices.find(item => item.id === activeExecutor)!.label + ' · 模型设置'}/>
+        {activeExecutor !== 'codex'
+          ? <ExternalModelSettings selected={activeExecutor} settings={settings} local={local} busy={executorBusy} dshStatus={dshStatus}
+              updateModel={model => update('dshModel', model)} configure={() => void configureDsh()}
+              openFleet={settingsDirty ? undefined : openFleet}/>
+          : <><div className="ai-strategy-shell">
           <label className="stack-field">
             <span>Codex 模型策略</span>
             <select value={aiStrategy} onChange={(event) => applyAiStrategy(event.target.value as AiStrategy)}>
@@ -6551,7 +6526,7 @@ function SettingsPage({
           <MiniButton label="测试本机隔离" icon={<ListChecks size={14} />} onClick={() => void testLocalIsolation()} pending={pending['runtime.checkLocalIsolation']} />
           {aiStrategy === 'local_api' && isCompatibleLocalAi(settings.localAiKind) && (
             <MiniButton label="联调已保存的 API 与隔离" icon={<ListChecks size={14} />} onClick={() => void testIsolatedModel()}
-              pending={pending['runtime.checkIsolatedModel']} disabled={settingsDirty || settings.runtimeBackend !== 'codex'} />
+              pending={pending['runtime.checkIsolatedModel']} disabled={settingsDirty || !selection.enabled.includes('codex')} />
           )}
           <MiniButton label="检查 Codex API 配置" icon={<Bot size={14} />} onClick={() => void testCodexApi()} pending={pending['settings.testCodexApi']} />
         </div>
@@ -6561,6 +6536,7 @@ function SettingsPage({
           <p className="field-hint">联调只使用已保存的 Codex 配置，会向该端点发送最多两条测试消息，其中包含随机生成的测试数据。</p>
         )}
         {isolatedModelCheck && <p className="field-hint" role="status">{isolatedModelCheck}</p>}
+        </>}
       </section>}
       {section === 'style' && <><section className="panel">
         <SectionHeader

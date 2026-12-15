@@ -8,6 +8,7 @@ import {
   buildSelfMaintenanceMetrics,
   buildWorkspacePathSections,
   memoryItemActions,
+  readAgentHomePreview,
   runPanelRefresh,
 } from './memory-page-view-model.js';
 
@@ -62,6 +63,24 @@ describe('memory page refresh view model', () => {
       '记忆库说明.md',
     ]);
     assert.equal(entries[3].path, 'E:\\cli-md\\记忆总索引.md');
+    assert.ok(entries.every(item => item.health === 'unknown' && !item.canPreview && !item.canOpen));
+  });
+
+  it('only previews verified fixed document identities and leaves damaged files visible', () => {
+    const entries = buildAgentHomeEntries('root', [
+      { id: 'guide', name: '记忆库说明.md', exists: true, health: 'utf8' },
+      { id: 'identity', name: '机器人身份.md', exists: true, health: 'redirected' },
+      { id: 'tools', name: '工具与环境.md', exists: true, health: 'invalid_utf8' },
+      { id: 'safety', name: '另一个文档.md', exists: true, health: 'utf8' },
+    ]);
+    assert.deepEqual(entries.filter(e => e.canPreview).map(e => e.id), ['guide']);
+    assert.deepEqual(entries.filter(e => e.canOpen).map(e => e.id), ['tools', 'guide']);
+    assert.equal(entries[1].health, 'unknown');
+    assert.equal(entries[2].label, '编码异常');
+    const raw = '<img src="https://example.invalid/tracker" />中文';
+    assert.equal(readAgentHomePreview('guide', { id: 'guide', text: raw }), raw);
+    assert.throws(() => readAgentHomePreview('guide', { id: 'index', text: raw }));
+    assert.throws(() => readAgentHomePreview('guide', { id: 'guide', text: 'x'.repeat(1048577) }));
   });
 
   it('keeps unclassified root markdown visible as a warning instead of hiding or moving it', () => {
@@ -90,7 +109,9 @@ describe('memory page refresh view model', () => {
       versionBackupCount: 5,
       classifierCalls: 12,
       classifierSkips: 8,
+      classifierApplied: 3,
       classifierRejected: 2,
+      classifierErrors: 1,
       averageDurationMs: 95,
       lockConflicts: 1,
       hashConflicts: 1,
@@ -98,6 +119,7 @@ describe('memory page refresh view model', () => {
       confirmedRuleCount: 3,
       regressedRuleCount: 1,
       lastUpdatedAt: '2026-07-18T08:00:00.000Z',
+      metricsUpdatedAt: '2026-07-18T08:01:00.000Z',
       statusPath: 'E:\\cli-md\\.cti-self-history\\status.json',
     });
 
@@ -105,13 +127,22 @@ describe('memory page refresh view model', () => {
       ['工作档案', '3'],
       ['每日反思', '2'],
       ['纠错档案', '4'],
-      ['可回滚版本', '5'],
+      ['备份文档', '5'],
       ['分类器调用', '12 / 跳过 8'],
       ['平均耗时', '95 ms'],
+      ['分类结果', '应用 3 / 拒绝 2 / 错误 1'],
       ['规则状态', '试用 2 / 已确认 3 / 回归 1'],
       ['并发冲突', '锁 1 / 哈希 1'],
     ]);
-    assert.equal(metrics[0].updatedAt, '2026-07-18T08:00:00.000Z');
+    assert.equal(metrics[0].updatedAt, '2026-07-18T08:01:00.000Z');
+  });
+
+  it('distinguishes measured zeroes from unavailable maintenance counters', () => {
+    assert.ok(buildSelfMaintenanceMetrics(undefined).every(metric => metric.value.includes('未知')));
+    const metrics = buildSelfMaintenanceMetrics({ classifierCalls: 0, classifierSkips: null, lockConflicts: 0, hashConflicts: null });
+    assert.equal(metrics.find(metric => metric.label === '分类器调用')?.value, '0 / 跳过 未知');
+    assert.equal(metrics.find(metric => metric.label === '并发冲突')?.value, '锁 0 / 哈希 未知');
+    assert.equal(metrics.find(metric => metric.label === '平均耗时')?.value, '未调用');
   });
 
   it('keeps candidates out of confirmed rows and exposes candidate actions', () => {

@@ -120,12 +120,12 @@ public sealed class MemoryLayoutInspectorTests
         File.WriteAllText(Path.Combine(root, "work", "alpha-123", "工作档案.md"), "# 工作档案", System.Text.Encoding.UTF8);
         File.WriteAllText(Path.Combine(root, "corrections", "纠错记录-2026-07-18.md"), "# 纠错记录", System.Text.Encoding.UTF8);
         File.WriteAllText(Path.Combine(root, ".cti-self-history", "versions", "v1", "机器人身份.md"), "# 旧身份", System.Text.Encoding.UTF8);
-        File.WriteAllText(Path.Combine(root, ".cti-self-history", "status.json"), "{\"updatedAt\":\"2026-07-18T08:00:00.000Z\"}", System.Text.Encoding.UTF8);
-        File.WriteAllText(Path.Combine(root, ".cti-self-history", "metrics.json"), "{\"totalCalls\":12,\"applied\":3,\"rejected\":2,\"skipped\":8,\"averageDurationMs\":95,\"lockConflicts\":1,\"hashConflicts\":1}", System.Text.Encoding.UTF8);
+        File.WriteAllText(Path.Combine(root, ".cti-self-history", "status.json"), """{"protocol":"cti-self-maintenance-status/v1","updatedAt":"2026-07-18T08:00:00.000Z"}""", System.Text.Encoding.UTF8);
+        File.WriteAllText(Path.Combine(root, ".cti-self-history", "metrics.json"), """{"protocol":"cti-self-maintenance-metrics/v1","updatedAt":"2026-07-18T09:00:00.000Z","totalCalls":12,"applied":3,"rejected":2,"errors":1,"skipped":8,"averageDurationMs":95,"lockConflicts":1,"hashConflicts":1}""", System.Text.Encoding.UTF8);
         Directory.CreateDirectory(Path.Combine(root, ".cti-self-history", "rules", "tool_rules"));
-        File.WriteAllText(Path.Combine(root, ".cti-self-history", "rules", "tool_rules", "trial.json"), "{\"status\":\"trial\"}", System.Text.Encoding.UTF8);
-        File.WriteAllText(Path.Combine(root, ".cti-self-history", "rules", "tool_rules", "confirmed.json"), "{\"status\":\"confirmed\"}", System.Text.Encoding.UTF8);
-        File.WriteAllText(Path.Combine(root, ".cti-self-history", "rules", "tool_rules", "regressed.json"), "{\"status\":\"regressed\"}", System.Text.Encoding.UTF8);
+        foreach (var status in new[] { "trial", "confirmed", "regressed" })
+            File.WriteAllText(Path.Combine(root, ".cti-self-history", "rules", "tool_rules", status + ".json"),
+                System.Text.Json.JsonSerializer.Serialize(new { protocol = "cti-self-maintenance-rule-state/v1", status }), System.Text.Encoding.UTF8);
 
         try
         {
@@ -142,6 +142,11 @@ public sealed class MemoryLayoutInspectorTests
             Assert.Equal(1, snapshot.SelfMaintenance.TrialRuleCount);
             Assert.Equal(1, snapshot.SelfMaintenance.ConfirmedRuleCount);
             Assert.Equal(1, snapshot.SelfMaintenance.RegressedRuleCount);
+            var wire = System.Text.Json.JsonSerializer.SerializeToElement(snapshot, System.Text.Json.JsonSerializerOptions.Web)
+                .GetProperty("selfMaintenance");
+            Assert.Equal(1, wire.GetProperty("classifierErrors").GetInt32());
+            Assert.Equal("2026-07-18T09:00:00.000Z", wire.GetProperty("metricsUpdatedAt").GetString());
+            Assert.Equal("2026-07-18T08:00:00.000Z", wire.GetProperty("lastUpdatedAt").GetString());
         }
         finally
         {

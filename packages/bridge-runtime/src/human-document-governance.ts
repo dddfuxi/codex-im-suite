@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 import { ensureMarkdownTitle, upsertManagedMarkdownBlock } from './human-readable-markdown.js';
+import { readAgentHomeDocument, writeAgentHomeDocument } from './agent-home-document.js';
 
 export const AGENT_HOME_DOCUMENT_NAMES = [
   '机器人身份.md',
@@ -146,6 +147,15 @@ export function buildHumanDocumentGovernanceBlock(inventory: HumanReadableDocume
   ].join('\n');
 }
 
+export function projectHumanDocumentGovernance(existing: string | null, inventory: HumanReadableDocumentInventory): string {
+  return upsertManagedMarkdownBlock(
+    ensureMarkdownTitle(existing ?? '', '# 记忆库说明'),
+    GOVERNANCE_START,
+    GOVERNANCE_END,
+    buildHumanDocumentGovernanceBlock(inventory),
+  );
+}
+
 export function refreshHumanDocumentGovernanceProjection(memoryRoot: string): {
   changed: boolean;
   guidePath: string;
@@ -153,18 +163,10 @@ export function refreshHumanDocumentGovernanceProjection(memoryRoot: string): {
 } {
   const inventory = scanHumanReadableDocuments(memoryRoot);
   const guidePath = path.join(inventory.root, '记忆库说明.md');
-  const existing = fs.existsSync(guidePath) ? fs.readFileSync(guidePath, 'utf8') : '# 记忆库说明\n';
-  const next = upsertManagedMarkdownBlock(
-    ensureMarkdownTitle(existing, '# 记忆库说明'),
-    GOVERNANCE_START,
-    GOVERNANCE_END,
-    buildHumanDocumentGovernanceBlock(inventory),
-  );
+  const existing = readAgentHomeDocument(guidePath);
+  const next = projectHumanDocumentGovernance(existing, inventory);
   if (next === existing) return { changed: false, guidePath, inventory };
-  fs.mkdirSync(path.dirname(guidePath), { recursive: true });
-  const tempPath = `${guidePath}.tmp`;
-  fs.writeFileSync(tempPath, next, 'utf8');
-  fs.renameSync(tempPath, guidePath);
+  writeAgentHomeDocument(guidePath, existing, next);
   return { changed: true, guidePath, inventory };
 }
 

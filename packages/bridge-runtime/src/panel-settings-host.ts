@@ -219,6 +219,11 @@ export function createPanelSettingsHost(options: { configPath?: string } = {}): 
           seen.add(change.key);
           const value = definition.normalize ? definition.normalize(change.value) : change.value;
           if (value !== beforeByKey.get(change.key)) {
+            if (change.key === 'defaultExecutorId') {
+              const config = loadConfig({ configPath, requireExisting: true });
+              if (config.pinnedHarness || config.enabledExecutorIds || value === 'deepseek' || value === 'deepseek-harness')
+                throw new Error('请在本机执行器设置或机器人管理中更换默认执行器。');
+            }
             const credential = change.key === 'codexBaseUrl' ? 'codexApiKeySet'
               : change.key === 'localAiBaseUrl' || change.key === 'localAiKind' ? 'localAiApiKeySet'
                 : change.key === 'decisionBaseUrl' ? 'decisionApiKeySet' : undefined;

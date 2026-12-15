@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { decodeMemoryMarkdown } from '../agent-home-document.js';
 
 import {
   MEMORY_V3_SCHEMA,
@@ -184,9 +185,15 @@ export function upgradeManagedMemoryState(value: unknown): ManagedMemoryDocument
 
 export function tryReadManagedStateFromContent(content: string): ManagedMemoryDocumentStateV2 | null {
   const match = content.match(STATE_RE);
-  if (!match) return null;
+  const markers = content.match(/<!--\s*cti-memory-state:/gu);
+  if (!markers) return null;
+  if (!match || markers.length !== 1) throw new Error('managed memory state is invalid');
   try {
-    const decoded = Buffer.from(match[1], 'base64').toString('utf8');
+    const bytes = Buffer.from(match[1], 'base64');
+    if (bytes.toString('base64').replace(/=+$/u, '') !== match[1].replace(/={1,2}$/u, '')) {
+      throw new Error('invalid managed memory encoding');
+    }
+    const decoded = decodeMemoryMarkdown(bytes);
     return upgradeManagedMemoryState(JSON.parse(decoded));
   } catch (error) {
     throw new Error('managed memory state is invalid', { cause: error });
@@ -233,7 +240,7 @@ export function createManagedMemoryDocument(
 
 export function readManagedMemoryDocument(filePath: string): ManagedMemoryDocument {
   const resolvedPath = path.resolve(filePath);
-  const content = fs.existsSync(resolvedPath) ? fs.readFileSync(resolvedPath, 'utf8') : '';
+  const content = fs.existsSync(resolvedPath) ? decodeMemoryMarkdown(fs.readFileSync(resolvedPath)) : '';
   return {
     filePath: resolvedPath,
     content,
@@ -289,10 +296,8 @@ export function renderManagedMemoryDocument(document: ManagedMemoryDocument): st
     '---',
   ];
   const evidence = state.evidence.slice(-30);
-  return [
+  const text = [
     ...frontmatter,
-    '',
-    `<!-- cti-memory-state:${encodeState(state)} -->`,
     '',
     `# ${documentTitle(metadata)}`,
     '',
@@ -336,14 +341,21 @@ export function renderManagedMemoryDocument(document: ManagedMemoryDocument): st
         : `- ${item.createdAt}：已记录脱敏证据。`)
       : ['暂无。']),
     '',
+    '<!-- 以下为程序维护的记忆数据，请在控制面板管理，上方为阅读内容。 -->',
+    `<!-- cti-memory-state:${encodeState(state)} -->`,
+    '',
   ].join('\n');
+  // A marker pasted into an entry must not make the next read ambiguous.
+  tryReadManagedStateFromContent(text);
+  decodeMemoryMarkdown(Buffer.from(text, 'utf8'));
+  return text;
 }
 
 export function writeManagedMemoryDocument(
   document: ManagedMemoryDocument,
   expectedBaseHash: string,
 ): void {
-  const current = fs.existsSync(document.filePath) ? fs.readFileSync(document.filePath, 'utf8') : '';
+  const current = fs.existsSync(document.filePath) ? decodeMemoryMarkdown(fs.readFileSync(document.filePath)) : '';
   if (sha256(current) !== expectedBaseHash) {
     throw new Error('managed memory source changed; refresh required');
   }

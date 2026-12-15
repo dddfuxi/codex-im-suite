@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { ensureAgentHome } from './agent-home.js';
+import { readAgentHomeDocument, writeAgentHomeDocument } from './agent-home-document.js';
 import { buildAgentHomeHumanReadableProjections } from './agent-home-human-readable-projection.js';
 import { upsertManagedAgentHomeRule } from './agent-home-rules.js';
 import { resolveWorkspaceIdentity } from './workspace-identity.js';
@@ -112,7 +113,7 @@ function redactSensitiveText(value: string): string {
     .replace(/\b\d{8,12}:[A-Za-z0-9_-]{20,}\b/gu, '[REDACTED]');
 }
 
-function atomicWrite(filePath: string, content: string): void {
+function atomicWrite(filePath: string, content: string | Buffer): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tempPath, content, 'utf8');
@@ -236,7 +237,7 @@ export function readSelfMaintenanceCoreBaseHashes(memoryRoot: string): Record<'i
   const { root } = ensureSelfMaintenanceLayout(memoryRoot);
   const readHash = (target: 'identity' | 'safety_rules' | 'tool_rules'): string => {
     const targetPath = coreTargetPath(root, target)!;
-    return hashSelfMaintenanceContent(fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : '');
+    return hashSelfMaintenanceContent(readAgentHomeDocument(targetPath) ?? '');
   };
   return {
     identity: readHash('identity'),
@@ -279,7 +280,7 @@ function restoreTransactionFiles(root: string, transactionDir: string, files: Se
         if (!file.backup) throw new Error('transaction backup missing');
         const backupPath = path.resolve(transactionDir, file.backup);
         if (!isPathInside(backupPath, transactionDir)) throw new Error('transaction backup escaped transaction root');
-        atomicWrite(targetPath, fs.readFileSync(backupPath, 'utf8'));
+        atomicWrite(targetPath, fs.readFileSync(backupPath));
       } else if (file.beforeKind === 'missing' && fs.existsSync(targetPath) && fs.statSync(targetPath).isFile()) {
         fs.unlinkSync(targetPath);
       }
@@ -319,7 +320,7 @@ export function beginSelfMaintenanceTransaction(memoryRoot: string): SelfMainten
         manifest.files.push({ target, beforeKind: 'missing' });
       } else if (fs.statSync(resolved).isFile()) {
         const backup = `before/${manifest.files.length}.txt`;
-        atomicWrite(path.join(directory, backup), fs.readFileSync(resolved, 'utf8'));
+        atomicWrite(path.join(directory, backup), fs.readFileSync(resolved));
         manifest.files.push({ target, beforeKind: 'file', backup });
       } else {
         manifest.files.push({ target, beforeKind: 'other' });
@@ -388,17 +389,19 @@ function writeAgentHomeHumanReadableProjections(input: {
 }): string[] {
   const masterIndexPath = path.join(input.root, '记忆总索引.md');
   const memoryGuidePath = path.join(input.root, '记忆库说明.md');
+  const masterBefore = readAgentHomeDocument(masterIndexPath);
+  const guideBefore = readAgentHomeDocument(memoryGuidePath);
   const projections = buildAgentHomeHumanReadableProjections({
     memoryRoot: input.root,
     generatedAt: input.generatedAt,
     lastAction: input.lastAction,
     workspaceId: input.workspaceId,
-    masterIndexContent: fs.existsSync(masterIndexPath) ? fs.readFileSync(masterIndexPath, 'utf8') : '',
-    memoryGuideContent: fs.existsSync(memoryGuidePath) ? fs.readFileSync(memoryGuidePath, 'utf8') : '',
+    masterIndexContent: masterBefore ?? '',
+    memoryGuideContent: guideBefore ?? '',
   });
   for (const projection of projections) {
     input.captureOriginalPath(projection.path);
-    atomicWrite(projection.path, projection.content);
+    writeAgentHomeDocument(projection.path, projection.kind === 'master_index' ? masterBefore : guideBefore, projection.content);
   }
   return projections.map((projection) => projection.path);
 }
@@ -526,7 +529,7 @@ export function applySelfMaintenanceDecision(input: ApplySelfMaintenanceInput): 
     for (const mutation of input.decision.mutations) {
       if (!CORE_TARGETS.has(mutation.target)) continue;
       const targetPath = coreTargetPath(layout.root, mutation.target)!;
-      const currentContent = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : '';
+      const currentContent = readAgentHomeDocument(targetPath) ?? '';
       if (mutation.baseHash !== hashSelfMaintenanceContent(currentContent)) {
         return {
           applied: false,
@@ -564,7 +567,8 @@ export function applySelfMaintenanceDecision(input: ApplySelfMaintenanceInput): 
         continue;
       }
       if (CORE_TARGETS.has(mutation.target)) {
-        const previous = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : '';
+        const before = readAgentHomeDocument(targetPath);
+        const previous = before ?? '';
         const backupPath = path.join(
           layout.root,
           '.cti-self-history',
@@ -582,7 +586,7 @@ export function applySelfMaintenanceDecision(input: ApplySelfMaintenanceInput): 
             updatedAt: timestamp,
           })
           : `${mutation.content.trim()}\n`;
-        atomicWrite(targetPath, nextContent);
+        writeAgentHomeDocument(targetPath, before, nextContent);
         if (mutation.mode === 'patch') {
           const ruleStatePath = resolveManagedRuleStatePath(
             layout.root,
@@ -778,11 +782,13 @@ export function rollbackSelfMaintenanceVersion(input: RollbackSelfMaintenanceInp
       safeTimestamp,
       path.basename(targetPath),
     );
-    const currentContent = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : '';
+    const currentContent = readAgentHomeDocument(targetPath);
+    const restoredContent = readAgentHomeDocument(backupPath);
+    if (restoredContent === null) throw new Error('待回滚版本不可读');
     captureOriginalPath(currentVersionBackupPath);
     captureOriginalPath(targetPath);
-    atomicWrite(currentVersionBackupPath, currentContent);
-    atomicWrite(targetPath, fs.readFileSync(backupPath, 'utf8'));
+    atomicWrite(currentVersionBackupPath, currentContent ?? '');
+    writeAgentHomeDocument(targetPath, currentContent, restoredContent);
 
     writeAgentHomeHumanReadableProjections({
       root: layout.root,

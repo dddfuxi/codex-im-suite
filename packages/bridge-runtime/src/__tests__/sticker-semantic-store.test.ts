@@ -54,6 +54,22 @@ function revision(baseHash: string): StickerSemanticRevisionV1 {
 }
 
 describe('sticker semantic store', () => {
+  it('does not commit revisions through an unreadable shared memory guide', () => {
+    const root = makeRoot();
+    try {
+      const guide = path.join(root, '记忆库说明.md');
+      const bytes = Buffer.from([0xe4, 0xb8]);
+      fs.writeFileSync(guide, bytes);
+      const store = createStickerSemanticStore({ memoryRoot: root });
+      const snapshot = store.readSnapshot();
+      assert.throws(() => store.applyRevision(revision(snapshot.baseHash), 'control-panel'), /记忆文档/u);
+      assert.equal(store.readSnapshot().baseHash, snapshot.baseHash);
+      assert.deepEqual(fs.readFileSync(guide), bytes);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('stores revisions separately from immutable visual facts', () => {
     const root = makeRoot();
     const store = createStickerSemanticStore({ memoryRoot: root, now: () => '2026-07-20T00:01:00.000Z' });

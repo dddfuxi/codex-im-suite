@@ -80,7 +80,7 @@ internal sealed class BotFleet
         }
     }
 
-    private static byte[]? Bytes(string path, int limit = 1024 * 1024)
+    internal static byte[]? Bytes(string path, int limit = 1024 * 1024)
     {
         Guard(path);
         try
@@ -116,6 +116,7 @@ internal sealed class BotFleet
         public string Harness => (Get("CTI_RUNTIME"), Get("CTI_DEFAULT_EXECUTOR_ID")) switch
         {
             ("codex", "deepseek") when Pinned => "deepseek",
+            ("codex", "deepseek-harness") => "deepseek-harness",
             ("codex", "mavis-agent") => "minimax",
             ("codex", "codex") => "codex",
             ("claude", "claude-cli") => "claude",
@@ -125,13 +126,19 @@ internal sealed class BotFleet
         };
         internal void SetHarness(string harness)
         {
-            if (harness is not ("codex" or "deepseek" or "minimax" or "claude")) throw new InvalidOperationException("请选择支持的执行后端。");
+            if (harness is not ("codex" or "deepseek-harness" or "minimax" or "claude")) throw new InvalidOperationException("请选择支持的执行器。DeepSeek API 只能作为模型来源。");
+            var next = harness switch { "claude" => "claude-cli", "minimax" => "mavis-agent", _ => harness };
+            if (Get(ExecutorSettings.EnabledKey) is { Length: > 0 } existing)
+            {
+                var enabled = ExecutorSettings.ParseEnabled(existing);
+                Set(ExecutorSettings.EnabledKey, enabled.Length == 1 ? next : string.Join(',', enabled.Append(next).Distinct()));
+            }
             Set("CTI_BOT_PINNED_HARNESS", "true");
             Set("CTI_RUNTIME", harness == "claude" ? "claude" : "codex");
-            Set("CTI_DEFAULT_EXECUTOR_ID", harness switch { "claude" => "claude-cli", "minimax" => "mavis-agent", _ => harness });
-            if (harness == "deepseek" && Get(DeepSeek.ModelKey).Length == 0) Set(DeepSeek.ModelKey, DeepSeek.Flash);
+            Set("CTI_DEFAULT_EXECUTOR_ID", next);
             if (harness == "minimax") Set("CTI_MAVIS_ENABLED", "true");
         }
+        internal bool UsesMiniMax => Harness == "minimax" || Get(ExecutorSettings.EnabledKey).Split(',').Contains("mavis-agent");
     }
 
     internal Profile Read(string id)
@@ -180,7 +187,7 @@ internal sealed class BotFleet
         try { using var p = Process.GetProcessById(pid); return !p.HasExited; }
         catch (ArgumentException) { return false; }
     }
-    private static int Pid(string home, string file)
+    internal static int Pid(string home, string file)
     {
         var raw = Bytes(Path.Combine(home, "runtime", file), 256);
         if (raw == null) return 0;
@@ -200,7 +207,7 @@ internal sealed class BotFleet
             || Alive(State<BridgeRuntimeStatus>(bot.Home, "status.json")?.Pid ?? 0)
             || Alive(State<BridgeRuntimeAuditRecord>(bot.Home, "bridge-runtime-audit.json")?.Pid ?? 0);
     }
-    private static T? State<T>(string home, string file) where T : class
+    internal static T? State<T>(string home, string file) where T : class
         => Bytes(Path.Combine(home, "runtime", file)) is byte[] data
             ? JsonSerializer.Deserialize<T>(Utf8.GetString(data).TrimStart('\uFEFF'), Options) : null;
     private static string[] Members(Profile bot, string key) =>
@@ -230,6 +237,7 @@ internal sealed class BotFleet
     private static bool HasHarness(Profile bot) => bot.Harness switch
     {
         "deepseek" => DeepSeek.Blocker(bot) == null,
+        "deepseek-harness" => DshModelAccess.Blocker(bot) == null,
         "minimax" => bot.Get("CTI_MAVIS_ENABLED") == "true" && ValidMavis(bot.Get("CTI_MAVIS_CLI_PATH")),
         _ => true
     };
@@ -251,10 +259,15 @@ internal sealed class BotFleet
                 && BridgePanelStatus.Create(status, audit, true, DateTimeOffset.UtcNow).Connection == "connected";
             detail = !account ? "请先配置飞书应用并核对 Owner 权限"
                 : bot.Harness == "deepseek" && DeepSeek.Blocker(bot) is string blocker ? blocker
+                : bot.Harness == "deepseek-harness" && DshModelAccess.Blocker(bot) is string dshBlocker ? dshBlocker
                 : !ready ? "请选择 MCode 命令行入口或兼容的 Mavis"
                 : connected ? "飞书已连接" : running ? "等待飞书连接或新心跳" : Busy(bot) ? "服务正在切换或身份待核实" : "已停止";
             if (bot.Harness == "deepseek" && DeepSeek.Label(bot) is string label)
-                detail = label + " · " + detail;
+                detail = "Codex · 旧模型来源 " + label + " · " + detail;
+            if (ready && bot.Harness == "deepseek-harness")
+                detail += " · 已检测到 DeepSeek Harness，模型可用性以实际回执为准";
+            if (bot.UsesMiniMax && bot.Harness != "minimax" && !ValidMavis(bot.Get("CTI_MAVIS_CLI_PATH")))
+                detail += " · MiniMax Code 待配置命令行入口";
             if (ready && bot.Harness == "minimax")
                 detail += Path.GetFileName(bot.Get("CTI_MAVIS_CLI_PATH")).StartsWith("mavis.", StringComparison.OrdinalIgnoreCase)
                     ? " · Mavis 可写项目开发" : " · MCode 轻量文字问答";
@@ -443,27 +456,50 @@ internal sealed class BotFleet
         if (Busy(bot)) throw new InvalidOperationException("请先停止这台机器人，再配置接入。");
         return bot;
     }
-    internal void Configure(string id, string revision, Account input) => Exclusive(() =>
+    private static void SetCredentials(Profile bot, string appId, string secret)
     {
-        var bot = ForSetup(id, revision);
-        var app = input.AppId.Trim();
-        if (!Regex.IsMatch(app, @"\Acli_[A-Za-z0-9_-]{4,100}\z")) throw new InvalidOperationException("请填写有效的飞书 App ID。");
+        var app = appId.Trim();
         var old = bot.Get("CTI_FEISHU_APP_ID");
         if (old.Length > 0 && old != app) throw new InvalidOperationException("已有绑定不能改为其他应用，请添加新机器人。");
+        if (secret.Length == 0 && old.Length > 0) secret = bot.Get("CTI_FEISHU_APP_SECRET");
+        FeishuApplicationOwner.Validate(app, secret);
         bot.Set("CTI_FEISHU_APP_ID", app);
-        if (input.Secret.Length > 0)
+        if (secret != bot.Get("CTI_FEISHU_APP_SECRET")) bot.Set("CTI_FEISHU_APP_SECRET", secret);
+    }
+
+    internal async Task<FeishuOwnerCandidate> SuggestOwnerAsync(string id, string revision, string appId, string secret,
+        CancellationToken ct, HttpMessageHandler? handler = null)
+    {
+        Profile Check()
         {
-            if (!Regex.IsMatch(input.Secret, @"\A[A-Za-z0-9_+./=-]{8,256}\z"))
-                throw new InvalidOperationException("App Secret 格式无效，请重新输入。");
-            bot.Set("CTI_FEISHU_APP_SECRET", input.Secret);
+            ct.ThrowIfCancellationRequested();
+            var profile = ForSetup(id, revision);
+            if (profile.Get("CTI_FEISHU_OWNER_USERS").Length > 0)
+                throw new InvalidOperationException("此机器人已有管理员，请到权限页管理。");
+            SetCredentials(profile, appId, secret);
+            Unique(profile, All());
+            return profile;
         }
-        if (bot.Get("CTI_FEISHU_APP_SECRET").Length == 0) throw new InvalidOperationException("请填写 App Secret。");
+        var bot = Check();
+        var result = await FeishuApplicationOwner.LookupAsync(bot.Get("CTI_FEISHU_APP_ID"),
+            bot.Get("CTI_FEISHU_APP_SECRET"), ct, handler).ConfigureAwait(false);
+        Check();
+        return result;
+    }
+
+    internal void Configure(string id, string revision, Account input, FeishuOwnerCandidate? confirmed = null) => Exclusive(() =>
+    {
+        var bot = ForSetup(id, revision);
+        SetCredentials(bot, input.AppId, input.Secret);
+        if (confirmed != null && (bot.Get("CTI_FEISHU_OWNER_USERS").Length > 0 ||
+            !confirmed.Matches(bot.Get("CTI_FEISHU_APP_ID"), bot.Get("CTI_FEISHU_APP_SECRET"), input.Owner)))
+            throw new InvalidOperationException("应用或管理员已变更，请重新识别并核对。");
         PermissionSnapshotFile? bootstrap = null;
         PermissionSnapshot? snapshot = null;
         if (bot.Get("CTI_FEISHU_OWNER_USERS").Length == 0)
         {
             var owner = input.Owner.Trim();
-            if (!Regex.IsMatch(owner, @"\Aou_[A-Za-z0-9_-]{4,100}\z")) throw new InvalidOperationException("请填写此应用下本人的 Open ID（ou_…）。");
+            if (!FeishuApplicationOwner.IsOpenId(owner)) throw new InvalidOperationException("请自动识别，或填写此应用下本人的 Open ID（ou_…）。");
             bootstrap = new PermissionSnapshotFile(Path.Combine(bot.Home, "data", "permissions.json"));
             snapshot = bootstrap.Read();
             var existing = snapshot.Subjects.Where(IsFeishu).ToArray();
@@ -476,13 +512,13 @@ internal sealed class BotFleet
                 var now = DateTime.UtcNow.ToString("O");
                 snapshot.UpdatedAt = now;
                 snapshot.Subjects.Add(new PermissionSubject { ChannelType = "feishu", Role = "owner", UserId = owner,
-                    Source = "fleet-bootstrap", FirstSeenAt = now, LastSeenAt = now, UpdatedAt = now });
+                    DisplayName = confirmed?.Name ?? "", Source = "fleet-bootstrap", FirstSeenAt = now, LastSeenAt = now, UpdatedAt = now });
             }
             else bootstrap = null;
             bot.Set("CTI_FEISHU_OWNER_USERS", owner);
             bot.Set("CTI_FEISHU_ALLOWED_USERS", owner);
         }
-        if (bot.Harness == "minimax" && input.Mavis.Length > 0)
+        if (bot.UsesMiniMax && input.Mavis.Length > 0)
         {
             if (!ValidMavis(input.Mavis)) throw new InvalidOperationException("请选择 MCode CLI 0.8.x 的 mcode.cmd、官方 cli.js 或兼容的 Mavis；mcode-tools 不能执行对话。");
             bot.Set("CTI_MAVIS_CLI_PATH", input.Mavis);
@@ -490,7 +526,7 @@ internal sealed class BotFleet
         }
         if (bot.Harness == "deepseek") DeepSeek.Configure(bot, input);
         else if (input.DeepSeekKey.Length > 0 || input.DeepSeekModel.Length > 0 || input.ClearDeepSeekKey)
-            throw new InvalidOperationException("请先选择 DeepSeek 后端。");
+            throw new InvalidOperationException("旧 DeepSeek API 密钥仅允许原有配置维护。新模型请在设置页接入。");
         if (!HasAccount(bot)) throw new InvalidOperationException("此实例未启用飞书渠道，请先核对渠道配置。");
         Unique(bot, All());
         // Validate all fields before writing either file. If writing config fails,
@@ -504,10 +540,16 @@ internal sealed class BotFleet
     internal void AssertStart()
     {
         var bot = Read(CurrentId);
+        var list = bot.Get(ExecutorSettings.EnabledKey);
+        var enabled = list.Length == 0 ? Array.Empty<string>() : ExecutorSettings.ParseEnabled(list);
+        if (enabled.Length > 0 && (!enabled.Contains(bot.Get("CTI_DEFAULT_EXECUTOR_ID")) || bot.Harness == "custom"))
+            throw new InvalidOperationException("默认执行器或运行引擎与已启用列表不匹配，请在设置页核对。");
         if (!IsChild && !bot.Pinned) return;
         Unique(bot, new BotFleet(_root).All());
         if (bot.Harness == "deepseek") DeepSeek.AssertReady(bot);
-        if (!HasAccount(bot) || !HasHarness(bot) || bot.Harness == "custom" || !OwnerRolesMatch(bot))
+        // An unavailable executor must not prevent other enabled routes from starting.
+        if (!HasAccount(bot) || (bot.Harness != "deepseek-harness" && enabled.Length < 2 && !HasHarness(bot))
+            || bot.Harness == "custom" || !OwnerRolesMatch(bot))
             throw new InvalidOperationException("请先在「机器人管理」中完成本机接入，再启动。");
         if (!IsChild) return;
         ValidateWorkspace(bot.Get("CTI_DEFAULT_WORKDIR"), bot.Get("CTI_MEMORY_REPO_DIR"));

@@ -8,7 +8,9 @@ import { describeProviderTerminalFailure, describeWorkspaceReviewAvailability, f
 import { buildProviderInputEvidenceReceipt } from 'claude-to-im/evidence';
 import { PROVIDER_ATTACHMENT_DATA_RULE } from 'claude-to-im/architecture';
 import type { Config } from './config.js';
-import type { DeepSeekGrant } from './deepseek.js';
+import type { DeepSeekGrant, DshGrant } from './deepseek.js';
+import type { DshFailure } from 'claude-to-im/host';
+import { completeDeepSeekHarness } from './deepseek-harness.js';
 import { DEFAULT_MODEL_API_TOOL_STEP_LIMIT, resolveModelApiToolStepLimit } from '@codex-im-suite/contracts/model-api';
 import {
   buildTurnPrompt,
@@ -172,7 +174,7 @@ function throwIfCancelled(params: StreamChatParams): void {
   if (params.abortController?.signal.aborted) throw new LocalModelRequestError('cancelled');
 }
 
-type PhasedFailure = CompatibleApiFailure | CodexOssFailure;
+type PhasedFailure = CompatibleApiFailure | CodexOssFailure | DshFailure;
 type RestrictedCliFailure = { reason: 'deadline'; timeoutMs: number }
   | { reason: 'incomplete_stream' | 'protocol' | 'process_failed' };
 
@@ -182,7 +184,7 @@ class RestrictedCliError extends Error {
 
 class ProviderPhaseError extends Error {
   constructor(readonly failure: PhasedFailure, cause: Error) {
-    super(failure.kind === 'codex_oss' ? describeProviderTerminalFailure(failure) : cause.message, { cause });
+    super(failure.kind === 'compatible_api' ? cause.message : describeProviderTerminalFailure(failure), { cause });
   }
 }
 
@@ -202,6 +204,8 @@ function classifyCompatibleApiFailure(error: unknown, phase: CompatibleApiFailur
 }
 
 function rethrowProviderPhaseFailure(error: unknown, phase: PhasedFailure['phase']): void {
+  if (error instanceof ProviderPhaseError && error.failure.kind === 'dsh_headless')
+    throw new ProviderPhaseError({ ...error.failure, phase }, error);
   if (error instanceof RestrictedCliError) throw new ProviderPhaseError({ kind: 'codex_oss', phase, ...error.failure }, error);
   const failure = classifyCompatibleApiFailure(error, phase);
   if (failure && error instanceof Error) throw new ProviderPhaseError(failure, error);
@@ -248,14 +252,12 @@ function mergeUsage(
   left: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } | null,
   right: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } | null,
 ): { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } | null {
-  if (!left) return right;
-  if (!right) return left;
-  return {
-    input_tokens: (left.input_tokens || 0) + (right.input_tokens || 0),
-    output_tokens: (left.output_tokens || 0) + (right.output_tokens || 0),
-    cache_read_input_tokens: (left.cache_read_input_tokens || 0) + (right.cache_read_input_tokens || 0),
-    cache_creation_input_tokens: (left.cache_creation_input_tokens || 0) + (right.cache_creation_input_tokens || 0),
-  };
+  if (!left) return right ?? {};
+  const total: typeof left = {};
+  for (const key of ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'] as const) {
+    if (left[key] !== undefined && right?.[key] !== undefined) total[key] = left[key] + right[key];
+  }
+  return total;
 }
 
 function rankMcpToolDetails(prompt: string, manifest: McpManifestRecord, tools: McpToolInfo[]): McpToolInfo[] {
@@ -698,13 +700,18 @@ export class CodexLocalCliProvider implements LLMProvider {
   private readonly unityMcpExecuteCodeDefinitions = loadUnityMcpExecuteCodeDefinitions();
   private readonly shellArtifactDefinitions = loadShellArtifactDefinitions();
 
-  constructor(private readonly config: Config, private readonly deepseek?: DeepSeekGrant) {
+  constructor(private readonly config: Config, private readonly deepseek?: DeepSeekGrant,
+    private readonly dsh?: DshGrant, private readonly completeDsh = completeDeepSeekHarness) {
+    if (dsh && (deepseek || config.defaultExecutorId !== 'deepseek-harness' || config.localAiKind !== 'openai-compatible'))
+      throw new Error('dsh_transport_mismatch');
     this.adapter = getLocalCodexProviderAdapter(config.localAiKind);
     this.mcpBridge = new McpBridge(config);
     this.toolExecutor = new TurnToolExecutor(this.mcpBridge);
   }
 
   private compatibleSource() {
+    if (this.dsh) return { provider: 'deepseek-harness', executorId: 'deepseek-harness', executorName: 'DeepSeek Harness',
+      executorKind: 'cli', modelSource: 'dsh_headless', selectedSource: 'dsh_headless' };
     return this.deepseek
       ? { provider: 'deepseek', executorId: 'deepseek', modelSource: 'deepseek', selectedSource: 'deepseek' }
       : { provider: this.adapter.id, codexProfile: this.profile, modelSource: 'local_api', selectedSource: 'local_api' };
@@ -762,7 +769,7 @@ export class CodexLocalCliProvider implements LLMProvider {
               ...this.compatibleSource(), model,
               localProviderCapabilities: {
                 supportsCodexAgent: adapter.supportsCodexAgent,
-                supportsRuntimeAgent: true, inferenceTransport: resolveModelApiInferenceTarget(baseUrl).protocol,
+                supportsRuntimeAgent: true, inferenceTransport: this.dsh ? 'dsh_headless' : resolveModelApiInferenceTarget(baseUrl).protocol,
               },
             }));
             if (!restrictedMode && isJsonToolProtocolEligible(params.executionRequirement, 'local_api')) {
@@ -978,6 +985,7 @@ export class CodexLocalCliProvider implements LLMProvider {
             if (error instanceof ProviderPhaseError && !params.abortController?.signal.aborted) {
               params.onProviderTerminalFailure?.(error.failure);
             }
+            if (this.dsh) controller.enqueue(sseEvent('status', { replayBlocked: true }));
             controller.enqueue(sseEvent('error', toErrorMessage(error)));
             controller.close();
           } catch {
@@ -1199,6 +1207,7 @@ export class CodexLocalCliProvider implements LLMProvider {
       const styleHint = params.replyPresentation?.replyStyleHint?.trim();
       appendProgress(controller, completionOnly ? '已达到本轮工具步数上限，正在核对已生成的产物。\n'
         : artifactContinuation ? '正在根据已核验的产物确认是否还需要执行下一步。\n'
+        : this.dsh ? `DeepSeek Harness 正在规划第 ${step + 1} 步。\n`
         : this.deepseek ? `DeepSeek 正在规划第 ${step + 1} 步。\n`
         : `正在让本地 agent 根据真实工具 schema 规划第 ${step + 1} 步，不直接猜测结果。\n`);
       for (let attempt = 0; attempt < (completionOnly ? 1 : 2); attempt += 1) {
@@ -1314,7 +1323,8 @@ export class CodexLocalCliProvider implements LLMProvider {
           jsonToolFallbackUsed: false,
           evidenceSatisfied: false,
         }));
-      controller.enqueue(sseEvent('text', this.deepseek ? '未完成：DeepSeek 没有返回有效的工具计划，未执行工具。'
+      controller.enqueue(sseEvent('text', this.dsh ? '未完成：DeepSeek Harness 没有返回有效的工具计划，未执行工具。'
+        : this.deepseek ? '未完成：DeepSeek 没有返回有效的工具计划，未执行工具。'
         : '未完成：本地模型没有返回符合本轮要求的工具计划，未执行工具。'));
         controller.enqueue(sseEvent('result', { ...(usage ? { usage } : {}), is_error: true }));
         return;
@@ -1716,6 +1726,29 @@ export class CodexLocalCliProvider implements LLMProvider {
     replaceSystemPrompt?: boolean;
   }): Promise<{ text: string; usage: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } | null }> {
     throwIfCancelled(input.params);
+    if (this.dsh) {
+      if (input.attachments || input.params.files?.length) throw new Error('DeepSeek Harness 暂不支持附件。');
+      const restricted = input.params.interactionMode === 'classifier' || input.params.interactionMode === 'response_only';
+      const prompt = input.replaceSystemPrompt
+        ? [input.systemPromptAppend, formatPriorityTurnContext(input.params.priorityTurnContext),
+          'Current user request:\n' + input.promptOverride].filter(Boolean).join('\n\n')
+        : buildTurnPrompt({
+        ...input.params, prompt: input.promptOverride,
+        systemPrompt: [input.params.systemPrompt, input.systemPromptAppend].filter(Boolean).join('\n\n'),
+        conversationHistory: restricted ? [] : input.params.conversationHistory,
+        sdkSessionId: undefined, forceFreshThread: true,
+      });
+      try {
+        const result = await this.completeDsh(this.config, this.dsh, { prompt, signal: input.params.abortController?.signal,
+          timeoutMs: Math.min(resolveCodexExecTimeoutMs(this.config) ?? DEFAULT_CODEX_EXEC_TIMEOUT_MS, 1_800_000) });
+        return { text: result.text, usage: result.usage ?? null };
+      } catch (error) {
+        throwIfCancelled(input.params);
+        const code = error instanceof RuntimeProcessError ? error.code : undefined;
+        throw new ProviderPhaseError({ kind: 'dsh_headless', phase: 'answering',
+          reason: code === 'timeout' || code === 'cleanup_failed' ? code : 'process_failed' }, new Error('dsh_failed'));
+      }
+    }
     if (this.adapter.inferenceTransport === 'chat_completions') {
       const restricted = input.params.interactionMode === 'classifier' || input.params.interactionMode === 'response_only';
       const baseSystemPrompt = input.replaceSystemPrompt

@@ -5379,6 +5379,20 @@ async function handleMessage(
   msg: InboundMessage,
   internalDispatch?: 'claimed_continuation' | 'manual_callback',
 ): Promise<void> {
+  const { llm } = getBridgeContext();
+  const run = () => handleInboundMessage(adapter, msg, internalDispatch);
+  return llm.withInboundTurn ? llm.withInboundTurn({
+    channelType: adapter.channelType, chatId: msg.address.chatId, userId: msg.address.userId,
+    messageId: msg.messageId, text: msg.text,
+    privateOwner: !internalDispatch && !msg.callbackData && isFreshFeishuPrivateUserText(msg) && isOwnerMessage(msg),
+  }, run) : run();
+}
+
+async function handleInboundMessage(
+  adapter: BaseChannelAdapter,
+  msg: InboundMessage,
+  internalDispatch?: 'claimed_continuation' | 'manual_callback',
+): Promise<void> {
   const turnStartedAt = Date.now();
   const { store } = getBridgeContext();
   const workspaceChangeCommand = !msg.callbackData && isWorkspaceChangeCommandText(msg.text);

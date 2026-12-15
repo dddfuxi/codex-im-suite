@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { TurnWorkspacePlan } from 'claude-to-im/workspace';
 import { ManagedFileTransaction } from '../managed-file-transaction.js';
+import { readBoundedRegularFile, verifyUnredirectedPath } from '../verified-file.js';
 import { getWorkspacePathError } from '../workspace-path-access.js';
 import { CTI_HOME } from '../config.js';
 import type { WindowsProjectionSnapshot } from '@codex-im-suite/contracts/windows-isolation';
@@ -75,24 +76,7 @@ function processDefinitelyGone(pid: number): boolean {
 }
 
 export function readBoundedIsolationFile(file: string, maxBytes: number): Buffer {
-  assertUnredirectedPath(file);
-  const expected = fs.lstatSync(file, { bigint: true });
-  if (!expected.isFile() || expected.nlink !== 1n || expected.size > BigInt(maxBytes)) throw new IsolationLeaseError('invalid_lease');
-  const fd = fs.openSync(file, 'r');
-  const matches = (stat: typeof expected) => stat.isFile() && stat.nlink === 1n && stat.size === expected.size
-    && stat.ino === expected.ino && stat.dev === expected.dev && stat.mtimeNs === expected.mtimeNs;
-  try {
-    if (!matches(fs.fstatSync(fd, { bigint: true }))) throw new IsolationLeaseError('invalid_lease');
-    const bytes = Buffer.alloc(Number(expected.size) + 1);
-    let read = 0;
-    while (read < bytes.length) {
-      const count = fs.readSync(fd, bytes, read, bytes.length - read, read);
-      if (!count) break;
-      read += count;
-    }
-    if (BigInt(read) !== expected.size || !matches(fs.fstatSync(fd, { bigint: true }))) throw new IsolationLeaseError('invalid_lease');
-    return bytes.subarray(0, read);
-  } finally { fs.closeSync(fd); }
+  return readBoundedRegularFile(file, maxBytes, () => new IsolationLeaseError('invalid_lease'));
 }
 
 export function readIsolationOwnerLedger(directory: string): Buffer {
@@ -134,25 +118,7 @@ export function matchesIsolationLeaseDirectory(directory: string, proof: Pick<Is
 
 /** Check before creating directories and again before every trusted-owner use. */
 export function assertUnredirectedPath(value: string, allowMissing = false): void {
-  try {
-    if (!path.isAbsolute(value) || value.includes('\0') || (process.platform === 'win32' && (value.startsWith('\\\\') || value.slice(2).includes(':')))) throw new Error();
-    const ancestors: string[] = [];
-    for (let current = path.resolve(value); ; current = path.dirname(current)) {
-      ancestors.push(current);
-      if (path.dirname(current) === current) break;
-    }
-    // Verify each parent before touching a child path.
-    for (const current of ancestors.reverse()) {
-      const stat = fs.lstatSync(current, { throwIfNoEntry: false });
-      if (!stat && !allowMissing) throw new Error();
-      if (stat?.isSymbolicLink()) throw new Error();
-      if (stat) {
-        const actual = fs.realpathSync.native(current);
-        const same = process.platform === 'win32' ? actual.toLowerCase() === current.toLowerCase() : actual === current;
-        if (!same) throw new Error();
-      }
-    }
-  } catch { throw new IsolationLeaseError('invalid_lease'); }
+  verifyUnredirectedPath(value, allowMissing, () => new IsolationLeaseError('invalid_lease'));
 }
 
 function overlapsMcpCredentialVault(vaultRoot: string, mountRoot: string): boolean {

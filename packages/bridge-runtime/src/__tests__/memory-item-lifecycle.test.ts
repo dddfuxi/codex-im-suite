@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import { readKnowledgeIndex } from '../knowledge-indexer.js';
+import { rebuildKnowledgeIndex } from '../knowledge-index-service.js';
 import {
   materializeDerivedUserImpression,
   upsertConfirmedMemoryDocument,
@@ -23,6 +24,40 @@ function atomicWrite(filePath: string, content: string): void {
 }
 
 describe('memory item lifecycle', () => {
+  it('keeps direct writes, lifecycle actions and the guide on the same source snapshot', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-memory-shared-projection-'));
+    try {
+      const service = createMemoryItemLifecycleService({ memoryRoot: root });
+      const guide = path.join(root, '记忆库说明.md');
+      const master = path.join(root, '记忆总索引.md');
+      const tail = '\r\n手写末尾  \r\n';
+      fs.appendFileSync(guide, tail);
+      const legacy = path.join(root, 'data', 'memory', 'v2', 'long-term');
+      fs.mkdirSync(legacy, { recursive: true });
+      fs.writeFileSync(path.join(legacy, 'legacy.md'), '---\nschema: codex-im-suite/memory/v2\nmemoryScope: long_term\n---\n\n| key | value |\n| --- | --- |\n| 颜色 | 青色 |\n');
+      const add = (key: string) => upsertConfirmedMemoryDocument({
+        memoryRoot: root, scope: 'long_term', pairs: [{ key, value: '中文' }], evidenceText: '使用中文',
+      });
+      add('语言');
+      service.refreshHumanReadableDocuments();
+      assert.match(fs.readFileSync(guide, 'utf8'), /已确认：1/u);
+      add('第二语言');
+      rebuildKnowledgeIndex(root);
+      assert.match(fs.readFileSync(guide, 'utf8'), /已确认：2/u);
+      assert.ok(fs.readFileSync(guide, 'utf8').includes(tail));
+      service.archive(service.listConfirmed()[0].itemId, 'control-panel');
+      const final = fs.readFileSync(master, 'utf8');
+      assert.match(final, /已确认 1 .*已归档 1 .*兼容项 1/u);
+      assert.match(final, /legacy\.md/u);
+      assert.match(final, /记忆归档索引\.md/u);
+      assert.match(fs.readFileSync(guide, 'utf8'), /已确认：1.*已归档：1/u);
+      rebuildKnowledgeIndex(root);
+      assert.equal(fs.readFileSync(master, 'utf8'), final);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('confirms, archives, restores and permanently deletes one memory item', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-memory-lifecycle-'));
 

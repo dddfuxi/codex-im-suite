@@ -134,6 +134,8 @@ export function useHostBridge(fallbackState: PanelState) {
 
   const sendCommand = async (command: string, payload: Record<string, unknown> = {}) => {
     if (command.startsWith('botFleet.') && !isWebViewHost) throw new Error('请在本机桌面面板管理机器人。');
+    if ((command === 'memory.previewAgentHome' || command === 'memory.openAgentHome') && !isWebViewHost)
+      throw new Error('请在本机桌面面板查看记忆文档。');
     const id = createRequestId();
     const request: ControlCommandRequest<Record<string, unknown>> = {
       schema: CONTROL_COMMAND_SCHEMA,

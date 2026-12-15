@@ -1,3 +1,5 @@
+import type { AgentHomeDocumentId, AgentHomeEntry, AgentHomeHealth, SelfMaintenanceLayoutSnapshot } from '@codex-im-suite/contracts/control-api';
+
 /**
  * React effects use this stable key to distinguish filter changes from a
  * user-requested global refresh. Including the revision prevents page-local
@@ -77,14 +79,42 @@ function joinWindowsDisplayPath(root: string, fileName: string): string {
   return `${normalizedRoot}${separator}${fileName}`;
 }
 
-export function buildAgentHomeEntries(memoryRoot: string): Array<{ name: string; path: string }> {
-  return [
-    '机器人身份.md',
-    '行为与安全规则.md',
-    '工具与环境.md',
-    '记忆总索引.md',
-    '记忆库说明.md',
-  ].map((name) => ({ name, path: joinWindowsDisplayPath(memoryRoot, name) }));
+const homeFiles: Record<AgentHomeDocumentId, string> = {
+  identity: '机器人身份.md', safety: '行为与安全规则.md', tools: '工具与环境.md',
+  index: '记忆总索引.md', guide: '记忆库说明.md',
+};
+
+const homeHealth: Record<AgentHomeHealth, [string, string]> = {
+  utf8: ['UTF-8 可读', ''],
+  missing: ['缺失', '核对当前机器人的记忆目录，检查原文件是否已移动。'],
+  empty: ['空文档', '检查备份或版本记录，确认是否需要恢复。'],
+  invalid_utf8: ['编码异常', '请先备份原件，再用编辑器确认原编码并另存为 UTF-8。'],
+  nul: ['含空字节', '可能是其他编码或二进制内容。请先备份，再核对原文件格式。'],
+  replacement: ['含替换字符', '原文中已有替换字符。请对照历史版本恢复，仅切换编码无法还原。'],
+  suspect: ['疑似乱码', '请预览并对照原稿。若预览也异常，先备份再核对历史版本。'],
+  too_large: ['超过 1 MiB', '请用外部编辑器查看。面板未读取全文。'],
+  redirected: ['链接已拦截', '请核对记忆目录与文档，确保它们不是链接或重定向。'],
+  unreadable: ['读取失败', '请检查文件占用和读取权限，再刷新。'],
+  unknown: ['未检查', '请在当前版本的本机面板刷新后再查看。'],
+};
+
+export function buildAgentHomeEntries(memoryRoot: string, entries?: readonly Partial<AgentHomeEntry>[]) {
+  return (Object.keys(homeFiles) as AgentHomeDocumentId[]).map(id => {
+    const name = homeFiles[id];
+    const matches = entries?.filter(entry => entry.id === id && entry.name === name);
+    const item = matches?.length === 1 ? matches[0] : undefined;
+    const health = item?.health && Object.hasOwn(homeHealth, item.health) ? item.health : 'unknown';
+    const [label, hint] = homeHealth[health];
+    const canOpen = item?.exists === true && !['unknown', 'missing', 'redirected', 'unreadable'].includes(health);
+    return { id, name, path: joinWindowsDisplayPath(memoryRoot, name), health, label, hint, canOpen,
+      canPreview: canOpen && (health === 'utf8' || health === 'suspect') };
+  });
+}
+
+export function readAgentHomePreview(id: AgentHomeDocumentId, value: unknown): string {
+  if (value && typeof value === 'object' && 'id' in value && value.id === id && 'text' in value
+      && typeof value.text === 'string' && value.text.trim() && value.text.length <= 1048576) return value.text;
+  throw new Error('文档预览响应无效，请重新打开。');
 }
 
 export interface MemoryLayoutSummaryInput {
@@ -115,41 +145,22 @@ export function buildMemoryLayoutSummary(layout: MemoryLayoutSummaryInput | unde
   };
 }
 
-export interface SelfMaintenanceMetricsInput {
-  dailyReflectionCount?: number;
-  workProfileCount?: number;
-  correctionDocumentCount?: number;
-  versionBackupCount?: number;
-  classifierCalls?: number;
-  classifierSkips?: number;
-  classifierApplied?: number;
-  classifierRejected?: number;
-  averageDurationMs?: number;
-  lockConflicts?: number;
-  hashConflicts?: number;
-  trialRuleCount?: number;
-  confirmedRuleCount?: number;
-  regressedRuleCount?: number;
-  lastUpdatedAt?: string;
-  statusPath?: string;
-}
+export type SelfMaintenanceMetricsInput = Partial<SelfMaintenanceLayoutSnapshot>;
 
-export function buildSelfMaintenanceMetrics(input: SelfMaintenanceMetricsInput | undefined): Array<{
-  label: string;
-  value: string;
-  updatedAt?: string;
-  statusPath?: string;
-}> {
+export function buildSelfMaintenanceMetrics(input: SelfMaintenanceMetricsInput | undefined) {
+  const amount = (value?: number | null, suffix = '') =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) + suffix : '未知';
   return [
-    { label: '工作档案', value: String(input?.workProfileCount ?? 0) },
-    { label: '每日反思', value: String(input?.dailyReflectionCount ?? 0) },
-    { label: '纠错档案', value: String(input?.correctionDocumentCount ?? 0) },
-    { label: '可回滚版本', value: String(input?.versionBackupCount ?? 0) },
-    { label: '分类器调用', value: `${input?.classifierCalls ?? 0} / 跳过 ${input?.classifierSkips ?? 0}` },
-    { label: '平均耗时', value: `${input?.averageDurationMs ?? 0} ms` },
-    { label: '规则状态', value: `试用 ${input?.trialRuleCount ?? 0} / 已确认 ${input?.confirmedRuleCount ?? 0} / 回归 ${input?.regressedRuleCount ?? 0}` },
-    { label: '并发冲突', value: `锁 ${input?.lockConflicts ?? 0} / 哈希 ${input?.hashConflicts ?? 0}` },
-  ].map((item) => ({ ...item, updatedAt: input?.lastUpdatedAt, statusPath: input?.statusPath }));
+    { label: '工作档案', value: amount(input?.workProfileCount) },
+    { label: '每日反思', value: amount(input?.dailyReflectionCount) },
+    { label: '纠错档案', value: amount(input?.correctionDocumentCount) },
+    { label: '备份文档', value: amount(input?.versionBackupCount) },
+    { label: '分类器调用', value: `${amount(input?.classifierCalls)} / 跳过 ${amount(input?.classifierSkips)}` },
+    { label: '平均耗时', value: input?.classifierCalls === 0 ? '未调用' : amount(input?.averageDurationMs, ' ms') },
+    { label: '分类结果', value: `应用 ${amount(input?.classifierApplied)} / 拒绝 ${amount(input?.classifierRejected)} / 错误 ${amount(input?.classifierErrors)}` },
+    { label: '规则状态', value: `试用 ${amount(input?.trialRuleCount)} / 已确认 ${amount(input?.confirmedRuleCount)} / 回归 ${amount(input?.regressedRuleCount)}` },
+    { label: '并发冲突', value: `锁 ${amount(input?.lockConflicts)} / 哈希 ${amount(input?.hashConflicts)}` },
+  ].map(item => ({ ...item, updatedAt: input?.metricsUpdatedAt }));
 }
 
 export type MemoryLifecycleStatus = 'confirmed' | 'candidate' | 'archived';

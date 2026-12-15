@@ -3,12 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { ensureAgentHome } from '../agent-home.js';
-import { rebuildKnowledgeIndex, getKnowledgeStatusPath } from '../knowledge-index-service.js';
-import { readKnowledgeIndex, writeKnowledgeIndex } from '../knowledge-indexer.js';
-import {
-  buildMemoryHumanReadableProjections,
-  type ProjectionFile,
-} from './human-readable-projections.js';
+import { rebuildKnowledgeIndex } from '../knowledge-index-service.js';
+import { decodeMemoryMarkdown, readAgentHomeDocument } from '../agent-home-document.js';
+import { renderArchiveIndex } from './human-readable-projections.js';
 import {
   readManagedMemoryDocument,
   renderManagedMemoryDocument,
@@ -114,7 +111,7 @@ function listMarkdownFiles(root: string): string[] {
 function listManagedDocuments(memoryRoot: string): ManagedMemoryDocument[] {
   const memoryDir = path.join(path.resolve(memoryRoot), 'memory');
   return listMarkdownFiles(memoryDir)
-    .filter((filePath) => fs.readFileSync(filePath, 'utf8').includes('cti-memory-state:'))
+    .filter((filePath) => decodeMemoryMarkdown(fs.readFileSync(filePath)).includes('cti-memory-state:'))
     .map(readManagedMemoryDocument);
 }
 
@@ -217,11 +214,10 @@ function captureBeforeImages(mutations: FileMutation[]): FileBeforeImage[] {
     const filePath = path.resolve(mutation.filePath);
     if (seen.has(filePath)) continue;
     seen.add(filePath);
-    images.push({
-      filePath,
-      existed: fs.existsSync(filePath) && fs.statSync(filePath).isFile(),
-      content: fs.existsSync(filePath) && fs.statSync(filePath).isFile() ? fs.readFileSync(filePath, 'utf8') : '',
-    });
+    const content = mutation.kind === 'projection' && ['记忆总索引.md', '记忆库说明.md'].includes(path.basename(filePath))
+      ? readAgentHomeDocument(filePath)
+      : fs.existsSync(filePath) ? decodeMemoryMarkdown(fs.readFileSync(filePath)) : null;
+    images.push({ filePath, existed: content !== null, content: content ?? '' });
   }
   return images;
 }
@@ -233,23 +229,6 @@ function restoreBeforeImages(images: FileBeforeImage[]): void {
   }
 }
 
-function syncArchivedCount(memoryRoot: string, archivedCount: number): void {
-  const index = readKnowledgeIndex(memoryRoot);
-  if (index) {
-    index.stats.archivedCount = archivedCount;
-    writeKnowledgeIndex(memoryRoot, index);
-  }
-  const statusPath = getKnowledgeStatusPath(memoryRoot);
-  if (fs.existsSync(statusPath)) {
-    try {
-      const status = JSON.parse(fs.readFileSync(statusPath, 'utf8')) as Record<string, unknown>;
-      status.archivedCount = archivedCount;
-      atomicWrite(statusPath, `${JSON.stringify(status, null, 2)}\n`);
-    } catch {
-      // 状态文件损坏由知识索引服务负责重建；生命周期主事务仍以源 state 为准。
-    }
-  }
-}
 
 function sourcePathFromArchive(memoryRoot: string, archive: MemoryItemArchive): string {
   const root = path.resolve(memoryRoot);
@@ -265,60 +244,43 @@ export function createMemoryItemLifecycleService(options: MemoryItemLifecycleSer
   const fileOps = options.fileOps || DEFAULT_FILE_OPS;
   ensureAgentHome(memoryRoot);
 
-  const buildProjectionMutations = (
-    documents: ManagedMemoryDocument[],
-    archives: MemoryItemArchive[],
-    generatedAt: string,
-  ): FileMutation[] => {
-    const masterIndexPath = path.join(memoryRoot, '记忆总索引.md');
-    const guidePath = path.join(memoryRoot, '记忆库说明.md');
-    const projections = buildMemoryHumanReadableProjections({
-      memoryRoot,
-      documents,
-      archives,
-      generatedAt,
-      existingMasterIndexContent: fs.existsSync(masterIndexPath) ? fs.readFileSync(masterIndexPath, 'utf8') : undefined,
-      existingGuideContent: fs.existsSync(guidePath) ? fs.readFileSync(guidePath, 'utf8') : undefined,
-    });
-    return projections.map((projection: ProjectionFile) => ({
-      filePath: projection.path,
-      content: projection.content,
-      kind: 'projection' as const,
-    }));
-  };
-
+  // The same rebuild owns the v2 + v3 master block and the guide, whether
+  // triggered by a watcher, explicit refresh, or a lifecycle transaction.
   const commitMutation = (
     machineMutations: FileMutation[],
-    projectionMutations: FileMutation[],
-    archivedCount: number,
+    archives: MemoryItemArchive[],
+    generatedAt: string,
   ): void => {
     ensureAgentHome(memoryRoot);
-    const allMutations = [...machineMutations, ...projectionMutations];
-    const beforeImages = captureBeforeImages(allMutations);
+    const archiveIndex = path.join(archiveRoot(memoryRoot), '记忆归档索引.md');
+    const projections: FileMutation[] = [archiveIndex, path.join(memoryRoot, '记忆总索引.md'), path.join(memoryRoot, '记忆库说明.md')]
+      .map(filePath => ({ filePath, kind: 'projection' }));
+    const before = captureBeforeImages([...machineMutations, ...projections]);
+    const projectionPaths = new Set(projections.map(item => item.filePath));
     let phase: FileMutation['kind'] = 'machine';
     try {
       for (const mutation of machineMutations) {
         if (mutation.remove) fileOps.removeFile(mutation.filePath);
         else fileOps.writeAtomic(mutation.filePath, mutation.content || '');
       }
-      const status = rebuildKnowledgeIndex(memoryRoot);
-      if (status.lastError) throw new Error(status.lastError);
-      syncArchivedCount(memoryRoot, archivedCount);
       phase = 'projection';
-      for (const mutation of projectionMutations) {
-        fileOps.writeAtomic(mutation.filePath, mutation.content || '');
-      }
+      fileOps.writeAtomic(archiveIndex, renderArchiveIndex({ archives, generatedAt }));
+      const status = rebuildKnowledgeIndex(memoryRoot, options.fileOps
+        ? (filePath, _previous, next) => fileOps.writeAtomic(filePath, next)
+        : undefined);
+      if (status.lastError) throw new Error(status.lastError);
     } catch (error) {
-      restoreBeforeImages(beforeImages.filter((image) => machineMutations.some((mutation) => path.resolve(mutation.filePath) === image.filePath)));
+      restoreBeforeImages(before.filter(image => !projectionPaths.has(image.filePath)));
+      let recovered = true;
       try {
         rebuildKnowledgeIndex(memoryRoot);
-        syncArchivedCount(memoryRoot, listArchives(memoryRoot).length);
       } catch {
-        // 后续异常会通过 rollback_failed 暴露，避免宣称事务已恢复。
+        recovered = false;
       }
-      restoreBeforeImages(beforeImages.filter((image) => projectionMutations.some((mutation) => path.resolve(mutation.filePath) === image.filePath)));
+      restoreBeforeImages(before.filter(image => projectionPaths.has(image.filePath)));
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(phase === 'projection' ? `projection_write_failed: ${message}` : `memory_item_mutation_failed: ${message}`);
+      const code = phase === 'projection' ? 'projection_write_failed' : 'memory_item_mutation_failed';
+      throw new Error(`${code}: ${message}${recovered ? '' : '; rollback_failed'}`);
     }
   };
 
@@ -339,11 +301,7 @@ export function createMemoryItemLifecycleService(options: MemoryItemLifecycleSer
     listCandidates: () => listItems(memoryRoot, 'candidate'),
     listArchives: () => listArchives(memoryRoot),
     refreshHumanReadableDocuments: () => mutate(() => {
-      const documents = listManagedDocuments(memoryRoot);
-      const archives = listArchives(memoryRoot);
-      const generatedAt = now();
-      const projections = buildProjectionMutations(documents, archives, generatedAt);
-      commitMutation([], projections, archives.length);
+      commitMutation([], listArchives(memoryRoot), now());
     }),
 
     confirmCandidate: (itemId, _actor, confirmOptions = {}) => mutate(() => {
@@ -363,11 +321,9 @@ export function createMemoryItemLifecycleService(options: MemoryItemLifecycleSer
         updatedAt: now(),
       };
       document.metadata.updatedAt = now();
-      const documents = listManagedDocuments(memoryRoot).map((candidate) => candidate.filePath === document.filePath ? document : candidate);
       const archives = listArchives(memoryRoot);
       const machineMutations: FileMutation[] = [{ filePath: document.filePath, content: renderManagedMemoryDocument(document), kind: 'machine' }];
-      const projections = buildProjectionMutations(documents, archives, document.metadata.updatedAt);
-      commitMutation(machineMutations, projections, archives.length);
+      commitMutation(machineMutations, archives, document.metadata.updatedAt);
       return requireItem(makeItemId(item.sourceRelativePath, 'confirmed', confirmedKey), 'confirmed');
     }),
 
@@ -395,13 +351,11 @@ export function createMemoryItemLifecycleService(options: MemoryItemLifecycleSer
         archivedBy: actor,
       };
       const archives = [...listArchives(memoryRoot), archive];
-      const documents = listManagedDocuments(memoryRoot).map((candidate) => candidate.filePath === document.filePath ? document : candidate);
       const machineMutations: FileMutation[] = [
         { filePath: document.filePath, content: renderManagedMemoryDocument(document), kind: 'machine' },
         { filePath: archivePath(memoryRoot, archive), content: `${JSON.stringify(archive, null, 2)}\n`, kind: 'machine' },
       ];
-      const projections = buildProjectionMutations(documents, archives, archivedAt);
-      commitMutation(machineMutations, projections, archives.length);
+      commitMutation(machineMutations, archives, archivedAt);
       return archive;
     }),
 
@@ -417,13 +371,11 @@ export function createMemoryItemLifecycleService(options: MemoryItemLifecycleSer
       target[archive.key] = { ...archive.entry, status: archive.previousStatus, updatedAt: now() };
       document.metadata.updatedAt = now();
       const archives = listArchives(memoryRoot).filter((candidate) => candidate.archiveId !== archiveId);
-      const documents = listManagedDocuments(memoryRoot).map((candidate) => candidate.filePath === document.filePath ? document : candidate);
       const machineMutations: FileMutation[] = [
         { filePath: document.filePath, content: renderManagedMemoryDocument(document), kind: 'machine' },
         { filePath: archivePath(memoryRoot, archive), remove: true, kind: 'machine' },
       ];
-      const projections = buildProjectionMutations(documents, archives, document.metadata.updatedAt);
-      commitMutation(machineMutations, projections, archives.length);
+      commitMutation(machineMutations, archives, document.metadata.updatedAt);
       return requireItem(makeItemId(archive.sourceRelativePath, archive.previousStatus, archive.key), archive.previousStatus);
     }),
 
@@ -438,13 +390,11 @@ export function createMemoryItemLifecycleService(options: MemoryItemLifecycleSer
       document.state.deletedCandidateFingerprints[fingerprint] = { deletedAt: now() };
       document.metadata.updatedAt = now();
       const archives = listArchives(memoryRoot).filter((candidate) => candidate.archiveId !== archiveId);
-      const documents = listManagedDocuments(memoryRoot).map((candidate) => candidate.filePath === document.filePath ? document : candidate);
       const machineMutations: FileMutation[] = [
         { filePath: document.filePath, content: renderManagedMemoryDocument(document), kind: 'machine' },
         { filePath: archivePath(memoryRoot, archive), remove: true, kind: 'machine' },
       ];
-      const projections = buildProjectionMutations(documents, archives, document.metadata.updatedAt);
-      commitMutation(machineMutations, projections, archives.length);
+      commitMutation(machineMutations, archives, document.metadata.updatedAt);
       return { deleted: true, archiveId };
     }),
   };

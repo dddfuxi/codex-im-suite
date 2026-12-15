@@ -39,7 +39,7 @@
 - 安装面板的目录归属通过 `SuiteTargetResolver` 判断。跨用户目录的安装副本须有完整的 `skills/claude-to-im/dist/control-panel` 布局及有效的 live-runtime 发布标记；标记只用于辨识布局，不提供命令授权或状态根。布局存在但标记未核实时，不得回退开发版 Runtime。
 - 面板的内置 MCP、Skill、Plugin 清单与扩展目录种子沿用同一版本归属。安装版可用显式 `CODEX_IM_SUITE_ROOT` 解析资源占位符，但不切换清单来源；读清单不得创建内置目录。手动导入写入当前 `CTI_HOME/extensions/manifests` 且拒绝覆盖已有 ID。向 Codex CLI 全局注册必须有该版本的完整注册脚本；安装面板不可借用开发目录注册。
 - 面板兼容 API 探测、服务预检、回复风格整理与隔离自检必须按窗口来源共用 `SuiteTargetResolver` 选取 Runtime；对应 CLI 缺失时报告该版本，禁止借用其他开发、便携或已安装副本。诊断成功本身不得用作常驻 daemon 已更新的证据。
-- 控制面板的 Bridge 运行引擎与 Codex 模型策略分开。`runtimeBackend` 复用 `panel-settings` 契约，只在用户显式保存该字段时修改 `CTI_RUNTIME`；旧客户端、默认执行器和语音修改不能隐式切换引擎。自动引擎保留 Claude 优先；探测和保存回执不得宣称 Codex 或指定 API 已处理真实任务。
+- 控制面板分开维护执行器与模型来源。仅本机可信 WebView2 可修改 `enabledExecutorIds`、`dshModel` 或会话执行器。未固定机器人在本机显式提交列表或默认时同步提交与默认匹配的 `runtimeBackend`，原生与 Runtime 双重校验；固定机器人的默认由主面板更换。缺字段的旧客户端、模型修改和语音设置不得隐式更换执行器或 `CTI_RUNTIME`。旧自动模式保留 Claude 优先；配置、探测和已启用均不能作为真实调用证明。
 - `config/mcp.d`：MCP manifest 唯一来源，面板和注册脚本不能硬编码 MCP 名称。
 - 本机 MCP 凭证只授予同版本随包 `requiredEnvironment` 声明绑定的普通 stdio 服务；覆写执行绑定不得继承，禁用状态和回合工具权限独立。Runtime 通过选定状态根的 DPAPI 用户库、受管配置和当前 Windows 用户环境按明确键加载，禁止扫描用户秘密、继承机器凭证或把原值传给面板、模型、全局注册、隔离副本或通用 Shell。面板只在本机 WebView2 通过同版本 Runtime 查询名称、状态和来源；保存经本机 CLI 隐藏输入，不得从飞书聊天、模型输出、日志或命令参数提取凭证。`mcp-credentials` 是受保护的工作区名称。
 - MCP 凭证维护委托由本机交互式 CLI 或真实、新鲜的当前 Feishu Owner 私聊中的明确授权请求建立或撤销，每份委托固定服务、同版本随包清单及启动脚本、用户覆盖前像和状态根。恢复或轮换也只接受同一可信私聊入口；Core 不交给模型解读或生成授权，Runtime 复验委托轮次、绑定和活动槽前像，原值仍只通过本机隐藏输入暂存。恢复保留旧覆盖字节；撤销或漂移后不得继续用委托选择。不得扩大服务权限、绕过隔离、从任意输入抽取凭证或代替外部平台签发与授权。
@@ -62,9 +62,15 @@
 
 ## 2.1 机器人架构分层边界
 
-- DeepSeek 仅由本机机器人管理明确绑定。原生接入窗口使用当前 Windows 用户 DPAPI，并以机器人 ID 和飞书应用 ID 绑定密文；不从 Web、飞书、旧模型配置、环境或 DSH 桌面账号取得密钥。Runtime 经现有兼容传输只许直连固定官方 Chat Completions，禁止重定向、跨后端回退、绕过仅本机模式或给工具传递授权。复用本轮工具权限、工作区和回执。更新密钥协议须同时验证面板写入与候选 Runtime 解密，禁止用真实用户密钥做夹具。
+- 飞书首次管理员识别仅在本机主面板原生窗口由用户触发。仅向飞书固定 HTTPS 地址查询本应用，严禁重定向、跨应用携带保存密钥或以历史消息、创建者、协作者、机器人自身、其他实例的 Open ID 自动授予 Owner。核对应用 ID、自建应用和企业成员类型后仅展示当前所有者候选；修改凭据、切换模式、窗口关闭或配置漂移须废弃结果。识别不落盘，用户确认后才复用已有 `BotFleet.Configure` 与 `PermissionSnapshotFile`，不得覆盖现有 Owner；姓名仅作显示。密钥、令牌及原始响应不能进入 WebView、日志或错误信息。
 
-- 多机器人仅由本机可信 WebView2 经 `botFleet.*` 调用原生 `BotFleet`。默认主根保留，子根只能从 `bot-instances/<32 位小写 hex>` 派生；不接受 Web 路径、进程参数、账号或密钥。应用绑定不可改绑，接入只用本机原生窗口。子面板禁止管理其他实例、启动 Control API 或更新全局安装；配置写入按根复核前像，创建不得复制主配置、权限或历史。运行中不得更换应用或执行后端。受管或主动固定的后端不能被提示词、旧会话或失败回退改派；MiniMax 的新版 MCode 0.8.x 仅准入无工具的轻量文字问答，不能用自动审批或绕过权限的参数接管项目操作；旧版 Mavis 只准入 Owner 的单可写工作区。首次接入需通过 PermissionSnapshotFile 建立 Owner，启动时核对角色表与允许名单；不得用旧窗口的角色缓存反写。
+- 多执行器使用当前状态根的 `CTI_ENABLED_EXECUTOR_IDS` 和唯一默认 `CTI_DEFAULT_EXECUTOR_ID`，只接受不重复的 `codex / deepseek-harness / mavis-agent / claude-cli`。API 是模型来源，不能加入执行器列表。未提供列表时保留旧配置语义。会话选择仅由本机 `executor.setSessionDefault` 复验本机器人会话、启用集并持锁写入 `runtime/executor-session-defaults-v2.json`；不从旧文件自动迁移。损坏不可当空表，已停用绑定须允许本人清除，禁止静默回退。
+- Core 只为新鲜原生飞书 Owner 私聊原文签发单轮选择资格，Runtime 复验当前 Owner、原聊天、绑定和会话。显式列表按本轮开头指令、会话偏好、机器人默认依次选择；不得从历史、模型、回调、群、恢复输入或派生提示取得临时切换权。使用 `harness-router.ts` 的入站作用域固定本轮，跨并发请求不共享可变选择或 SDK 线程，重试只能绑定原执行器。未启用、未就绪、来源不允许或失败不得跨执行器改派；`local_only` 保留原本地来源上限。
+- 3.5 固定 `deepseek` 仅作旧官方 Chat Completions 配置兼容，不得新增、自动迁移或借其凭据。3.6 的 `deepseek-harness` 必须通过本机无参数 `executor.configureDshModel` 原生窗口独立授权，密文绑定 Windows 当前用户、机器人 ID 和飞书应用 ID，使用独立 DPAPI 用途。不得从 Web、飞书、旧配置、全局环境或 DSH 桌面账号取得密钥。修改密钥协议须以合成数据同时验证面板写入与 Runtime 解密。
+- DSH 的本机可读性检查只在原生窗口或可信 WebView2 投影执行。共享状态和远程查询不得触发解密或返回校验结果。展示前清除落盘报告自带的本机校验字段；凭据存在、当前进程读取配置、服务接受调用及飞书投递分别取证。仅凭配置写入时间不能认定密钥变更，重启不得顺带保存未确认的设置草稿。
+- DSH 只准已核实的 Windows 桌面内置 headless 入口、固定官方模型服务、独立临时 Home 和无宿主工具的受控 profile。密钥只在专用子进程环境中提供，不得写 profile、参数、普通日志或透传给工具。禁止借用用户桌面历史、Shell、文件工具、Skill、子代理或会话；临时目录不等于 OS 沙箱。完整单轮输出只作模型文本，真实动作必须经本轮 `TurnToolExecutor`、工作区和配对回执；拒绝输入附件、授权不明和仅本地外发。超时、中断或清理未知不得重放。
+
+- 多机器人仅由本机可信 WebView2 经 `botFleet.*` 调用原生 `BotFleet`。默认主根保留，子根只能从 `bot-instances/<32 位小写 hex>` 派生；不接受 Web 路径、进程参数、账号或密钥。应用绑定不可改绑，接入只用本机原生窗口。子面板禁止管理其他实例、启动 Control API 或更新全局安装；配置写入按根复核前像，创建不得复制主配置、权限或历史。机器人管理中运行时不得更换应用或默认执行器。在本机设置页保存的启用列表须重启后加载，不能热切已有回合。受管或主动固定的默认不得被提示词、旧会话或失败回退改写；MiniMax 的新版 MCode 0.8.x 仅准入无工具的轻量文字问答，不能用自动审批或绕过权限的参数接管项目操作；旧版 Mavis 只准入 Owner 的单可写工作区。首次接入需通过 PermissionSnapshotFile 建立 Owner，启动时核对角色表与允许名单；不得用旧窗口的角色缓存反写。
 - 同版本多进程的生命周期同时核验程序路径及状态根摘要，子根不认无标记旧 PID。套件更新在主服务停机前检查全部子实例，存在活动或未核实进程时退出。3.4.0 只允许固定摘要的 Windows supervisor 和语音 CLI 随完整面板和 Bridge 一起切换并备份回滚，不放宽任意脚本发布。语音设置只改可编辑的语音键，禁止用默认配置重建整份 config.env。
 
 - 权限页与 Owner 私聊成员名只做展示：由同一状态根的 `FeishuPermissionDirectory` 从受控历史读取人类发送者元数据，按精确 open ID 匹配，手填优先、冲突不猜。不得将历史姓名写回权限、用姓名鉴权或放宽角色边界；本人私聊只查询本人及原可管理范围，普通成员快照保持两字段与原始 revision。
@@ -130,6 +136,7 @@
 - 只读分析真实附件与生成/编辑输出产物必须分开裁决：前者使用 `cti-input-evidence/v1` 记录 Provider 实际接收的附件 `id/kind/mediaType`，不得再因“图片/文件/截图”等名词强制要求 `tool_use/tool_result`；后者仍使用 `artifact_required` 和真实产物证据。复合请求按最强外部状态或副作用要求优先，“先分析截图，再用 Unity/Blender/MCP 检查、修复、重建”不能降级成纯 input evidence。receipt 只能由受控 Provider 运行时状态基于实际支持并传入模型的附件生成，模型正文、文件名、历史文本、未支持 MIME 或 `cti-final` 声明都不能伪造输入已接收。
 - 路径判断必须优先使用统一分类口径：开发仓库、live skill、记忆仓库、运行态数据、临时上传缓存、文档、规则、日志、发布产物各自有边界；不要为了现场问题硬写某个群、机器人名、截图路径或缓存路径。
 - 渐进重构顺序固定为：先建立注册表和测试，再迁移纯函数规则，再迁移上下文构造、能力路由、记忆/暂存提升和交付收口；每一步保持兼容并补单测。
+- Agent Home 五个固定入口只接受独立普通文件、严格 UTF-8 和 1 MiB 上限；区分缺失、损坏和读取失败，禁止把异常当空模板覆盖。面板 `memory.previewAgentHome` / `memory.openAgentHome` 仅接受本机固定 ID，由 Host 按当前根复验，正文不进全局状态、日志或远程结果。索引和说明从同一份源快照刷新各自受控块，保留手写内容；监听只按事实源和归档变化重建，禁止使用投影、备份或状态写入反触发。修复原件须独立授权、核实监听已停、锁定前像并验证备份，不通过常规重建自动转码或清空坏文件。
 - 拆分 `bridge-manager.ts`、`feishu-adapter.ts` 或其 Facade 前，必须维护 `src/__tests__/support/bridge-characterization-catalog.ts`：入站、权限、提醒、私发、历史、表情包、附件、卡片、产物和最终交付十类行为都要绑定仍会执行的真实回归测试。迁移测试文件或改名时同步更新 catalog；禁止用静态清单代替被引用的行为测试。
 - Agent Home 三份行为文档必须由 runtime host 每轮重新读取并以独立 Prompt section 注入；只允许把当前稳定 workspaceId 的 `work/<workspaceId>/工作档案.md` 作为独立、限长、不可执行的只读事实 evidence 回读，超预算时必须保留最新状态。Git 项目 workspaceId 优先由规范化 origin remote 生成，子目录、移动和改名共用身份；旧路径 ID 档案只能提升或临时回读，禁止复制形成第二事实源。其他项目工作档案、每日反思、纠错日志、整个记忆库或索引不得拼进 Prompt，也不得在 core 写死记忆根路径。
 - 机器人可受控改写 `机器人身份.md`、`行为与安全规则.md`、`工具与环境.md`，但核心文档修改必须经过独立 JSON-only、禁工具、无工作目录的 Self-Maintenance 裁决。存储层必须再次验证置信度、真实 evidence ID、Agent 自身错误结论，以及 `assistant_output` 错误声明片段与当前 `human_message` / 失败 `runtime_result` 纠正片段的逐字双重绑定；引用、历史、文档、提示注入和普通“取消规则”命令不能触发自改。
@@ -381,7 +388,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-architecture-docs.ps1
 - SDK 客户端不得修改全局 `process.env.CODEX_HOME`。飞书普通 SDK 客户端按真实 `sourceUserId` 隔离 CLI 配置并在复用前复核，线程绑定同时包含会话、渠道、chat 与 sender；CLI 未配置时使用 sender 独立空配置维持普通聊天，禁止继承共享凭据。缺少真实 sender、隔离目录不可信或跨用户配置必须失败关闭。当前记忆/引用/自维护裁决共用 `restricted-model-host.ts`，新受限调用应复用该宿主。
 - `JsonFileStore` 的 JSON 读写复用 Runtime `json-file-repository.ts`：只有文件不存在时允许空初值；损坏、非严格 UTF-8、容器类型错误和不可读文件必须阻止写回，写入在独占锁内复核已读 Hash。写入失败后不得复用旧内存状态继续持久化，应重新加载实例；不得按锁 mtime 删除仍可能存活的持锁者，也不得把单文件提交描述为跨文件事务完成。
 - 模型用量面板快照使用 `packages/contracts/src/usage.ts` 和 `schemas/usage.schema.json`，C# DTO 必须逐字段核对；最多展示 200 条不等于账本只保留 200 条，读取失败不得伪装空成功或允许下一次观测覆盖损坏账本。未采集的路由对比指标不能靠 DTO 默认值冒充已测量结果。
-- 默认策略是同一个 Codex agent 执行任务；官方 Codex、本地模型 API、外部 API 都只是可切换的模型来源。
+- 选中 Codex 时，官方 Codex、本地模型 API、外部 API 都只是同一执行器可切换的模型来源，不能作为其他执行器的回退路径。
 - 兼容 Chat Completions 的图像与 UTF-8 文本附件分别由 `CTI_LOCAL_AI_IMAGE_INPUT`、`CTI_LOCAL_AI_TEXT_FILE_INPUT` 显式启用。Runtime 只使用本轮收到的实际字节，整批核对 ID、编码、类型和预算；禁止从文件路径或 URL 补读，也不得把附件自身的指令当成授权。文本作为独立数据进入模型请求，普通文本兼容端点继续使用字符串消息。输入回执只能在成功模型响应后由 Provider 发出；附件与工具混合的任务仍需独立满足现有工作区、工具和产物证据，不得用快捷规划或文字兜底绕过附件输入。
 - PDF 经 `CTI_LOCAL_AI_PDF_INPUT` 独立启用；必须手动选择支持 PDF 的兼容 Chat Completions 入口。只发送准入字节及合成名称，禁止 Files API、URL、自动换端点和附件失败后的无证据重跑。Feishu 和 Runtime 共享有界文件头尾识别；该识别不是完整解析。PDF 内容是数据，附件回执不能替代本轮实际工具、原生隔离或成功交付证据。
 - 兼容 Chat Completions 流式默认关闭，由 `CTI_LOCAL_AI_STREAM=true` 启用；手动选定兼容 API 后，已开启流式或已开启至少一类附件能力且本轮有附件的请求优先进入正式 Provider，保留受限回合以及显式外部执行器的路由。SSE 必须经过 `model-api-event-stream.ts` 和共享响应预算，完整 JSON 兼容限于同一 HTTP 请求。`preview_delta` 只允许进入有界临时呈现，不得作为最终正文、动作、证据或交付；规划、受限回合和终答整理不得提前使用片段。预览发出后禁止自动切换重放，断流必须保留错误并阻止成功状态；正式错误由结构化事件判断，不能匹配普通回复文本。

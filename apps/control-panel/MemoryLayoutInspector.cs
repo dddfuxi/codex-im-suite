@@ -102,24 +102,25 @@ internal static class MemorySourceLayoutClassifier
     }
 }
 
-internal sealed record AgentHomeEntry(string Name, string Path, bool Exists);
 internal sealed record RootMarkdownDocument(string Name, string Path);
 internal sealed record SelfMaintenanceLayoutSnapshot(
-    int DailyReflectionCount,
-    int WorkProfileCount,
-    int CorrectionDocumentCount,
-    int VersionBackupCount,
-    int ClassifierCalls,
-    int ClassifierSkips,
-    int ClassifierApplied,
-    int ClassifierRejected,
-    int AverageDurationMs,
-    int LockConflicts,
-    int HashConflicts,
-    int TrialRuleCount,
-    int ConfirmedRuleCount,
-    int RegressedRuleCount,
+    int? DailyReflectionCount,
+    int? WorkProfileCount,
+    int? CorrectionDocumentCount,
+    int? VersionBackupCount,
+    int? ClassifierCalls,
+    int? ClassifierSkips,
+    int? ClassifierApplied,
+    int? ClassifierRejected,
+    int? ClassifierErrors,
+    int? AverageDurationMs,
+    int? LockConflicts,
+    int? HashConflicts,
+    int? TrialRuleCount,
+    int? ConfirmedRuleCount,
+    int? RegressedRuleCount,
     string? LastUpdatedAt,
+    string? MetricsUpdatedAt,
     string StatusPath);
 
 internal sealed record MemoryLayoutSnapshot(
@@ -133,15 +134,6 @@ internal sealed record MemoryLayoutSnapshot(
 
 internal static class MemoryLayoutInspector
 {
-    private static readonly string[] AgentHomeNames =
-    [
-        "机器人身份.md",
-        "行为与安全规则.md",
-        "工具与环境.md",
-        "记忆总索引.md",
-        "记忆库说明.md",
-    ];
-
     public static MemoryLayoutSnapshot Inspect(string memoryRoot)
     {
         var root = Path.GetFullPath(memoryRoot);
@@ -154,13 +146,7 @@ internal static class MemoryLayoutInspector
                 : legacySourceCount > 0
                     ? "legacy_only"
                     : "empty";
-        var agentHome = AgentHomeNames
-            .Select(name =>
-            {
-                var filePath = Path.Combine(root, name);
-                return new AgentHomeEntry(name, filePath, File.Exists(filePath));
-            })
-            .ToArray();
+        var agentHome = AgentHomeDocuments.Inspect(root);
         var unclassifiedRootDocuments = FindUnclassifiedDocuments(root);
         var selfMaintenance = InspectSelfMaintenance(root);
         return new MemoryLayoutSnapshot(
@@ -177,113 +163,83 @@ internal static class MemoryLayoutInspector
     {
         var statusPath = Path.Combine(root, ".cti-self-history", "status.json");
         var metricsPath = Path.Combine(root, ".cti-self-history", "metrics.json");
-        string? lastUpdatedAt = null;
-        var classifierCalls = 0;
-        var classifierSkips = 0;
-        var classifierApplied = 0;
-        var classifierRejected = 0;
-        var averageDurationMs = 0;
-        var lockConflicts = 0;
-        var hashConflicts = 0;
-        if (File.Exists(statusPath))
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(File.ReadAllText(statusPath, Encoding.UTF8));
-                if (document.RootElement.TryGetProperty("updatedAt", out var value) && value.ValueKind == JsonValueKind.String)
-                {
-                    lastUpdatedAt = value.GetString();
-                }
-            }
-            catch
-            {
-                // 面板只展示可观察状态；损坏的 status 不应阻断整个内存布局页。
-            }
-        }
-
-        if (File.Exists(metricsPath))
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(File.ReadAllText(metricsPath, Encoding.UTF8));
-                classifierCalls = ReadInt(document.RootElement, "totalCalls");
-                classifierSkips = ReadInt(document.RootElement, "skipped");
-                classifierApplied = ReadInt(document.RootElement, "applied");
-                classifierRejected = ReadInt(document.RootElement, "rejected");
-                averageDurationMs = ReadInt(document.RootElement, "averageDurationMs");
-                lockConflicts = ReadInt(document.RootElement, "lockConflicts");
-                hashConflicts = ReadInt(document.RootElement, "hashConflicts");
-            }
-            catch
-            {
-                // 指标损坏只影响观察数据，不阻断 Memory 页面。
-            }
-        }
-
-        var ruleCounts = CountRuleStatuses(Path.Combine(root, ".cti-self-history", "rules"));
-
+        var status = ReadObservation(statusPath, "cti-self-maintenance-status/v1");
+        var metrics = ReadObservation(metricsPath, "cti-self-maintenance-metrics/v1");
+        var rules = CountRuleStatuses(Path.Combine(root, ".cti-self-history", "rules"));
         return new SelfMaintenanceLayoutSnapshot(
-            CountMarkdown(Path.Combine(root, "daily-reflection")),
-            CountNamedMarkdown(Path.Combine(root, "work"), "工作档案.md"),
-            CountMarkdown(Path.Combine(root, "corrections")),
-            CountMarkdown(Path.Combine(root, ".cti-self-history", "versions")),
-            classifierCalls,
-            classifierSkips,
-            classifierApplied,
-            classifierRejected,
-            averageDurationMs,
-            lockConflicts,
-            hashConflicts,
-            ruleCounts.Trial,
-            ruleCounts.Confirmed,
-            ruleCounts.Regressed,
-            lastUpdatedAt,
-            statusPath);
+            CountObservedFiles(Path.Combine(root, "daily-reflection"), "*.md"),
+            CountObservedFiles(Path.Combine(root, "work"), "工作档案.md"),
+            CountObservedFiles(Path.Combine(root, "corrections"), "*.md"),
+            CountObservedFiles(Path.Combine(root, ".cti-self-history", "versions"), "*.md"),
+            ReadInt(metrics, "totalCalls"), ReadInt(metrics, "skipped"),
+            ReadInt(metrics, "applied"), ReadInt(metrics, "rejected"), ReadInt(metrics, "errors"),
+            ReadInt(metrics, "averageDurationMs"), ReadInt(metrics, "lockConflicts"), ReadInt(metrics, "hashConflicts"),
+            rules?.Trial, rules?.Confirmed, rules?.Regressed,
+            UpdatedAt(status), UpdatedAt(metrics), statusPath);
     }
 
-    private static int ReadInt(JsonElement root, string name)
+    private static JsonElement ReadObservation(string path, string protocol)
     {
-        return root.TryGetProperty(name, out var value) && value.TryGetInt32(out var number) ? number : 0;
-    }
-
-    private static (int Trial, int Confirmed, int Regressed) CountRuleStatuses(string root)
-    {
-        if (!Directory.Exists(root)) return (0, 0, 0);
-        var trial = 0;
-        var confirmed = 0;
-        var regressed = 0;
         try
         {
-            foreach (var filePath in Directory.EnumerateFiles(root, "*.json", SearchOption.AllDirectories))
+            var bytes = BotFleet.Bytes(path, 256 * 1024);
+            if (bytes == null) return default;
+            var offset = bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf }) ? 3 : 0;
+            using var doc = JsonDocument.Parse(bytes.AsMemory(offset), new JsonDocumentOptions { MaxDepth = 16 });
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("protocol", out var version) || version.GetString() != protocol
+                || root.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)) return default;
+            return root.Clone();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        { return default; }
+    }
+
+    private static string? UpdatedAt(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty("updatedAt", out var at)
+        && at.ValueKind == JsonValueKind.String && at.TryGetDateTimeOffset(out _) ? at.GetString() : null;
+
+    private static int? ReadInt(JsonElement root, string name) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var value)
+        && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number) && number >= 0 ? number : null;
+
+    private static readonly EnumerationOptions ObservedTree = new()
+    {
+        RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false,
+    };
+
+    private static (int Trial, int Confirmed, int Regressed)? CountRuleStatuses(string root)
+    {
+        try
+        {
+            OwnerPanelStdio.NoLinks(root);
+            var trial = 0;
+            var confirmed = 0;
+            var regressed = 0;
+            foreach (var filePath in Directory.EnumerateFiles(root, "*.json", ObservedTree))
             {
-                try
+                var rule = ReadObservation(filePath, "cti-self-maintenance-rule-state/v1");
+                if (rule.ValueKind != JsonValueKind.Object || !rule.TryGetProperty("status", out var value)
+                    || value.ValueKind != JsonValueKind.String) return null;
+                switch (value.GetString())
                 {
-                    using var document = JsonDocument.Parse(File.ReadAllText(filePath, Encoding.UTF8));
-                    if (!document.RootElement.TryGetProperty("status", out var value) || value.ValueKind != JsonValueKind.String) continue;
-                    switch (value.GetString())
-                    {
-                        case "trial": trial += 1; break;
-                        case "confirmed": confirmed += 1; break;
-                        case "regressed": regressed += 1; break;
-                    }
-                }
-                catch
-                {
-                    // 单条规则状态损坏时跳过该条。
+                    case "trial": trial++; break;
+                    case "confirmed": confirmed++; break;
+                    case "regressed": regressed++; break;
+                    default: return null;
                 }
             }
+            return (trial, confirmed, regressed);
         }
-        catch
-        {
-            return (0, 0, 0);
-        }
-        return (trial, confirmed, regressed);
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        { return null; }
     }
 
     private static IReadOnlyList<RootMarkdownDocument> FindUnclassifiedDocuments(string root)
     {
         if (!Directory.Exists(root)) return [];
-        var agentHomeNames = AgentHomeNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var agentHomeNames = AgentHomeDocuments.Names.Values.ToHashSet(StringComparer.OrdinalIgnoreCase);
         try
         {
             var rootDocuments = Directory.EnumerateFiles(root, "*.md", SearchOption.TopDirectoryOnly)
@@ -306,17 +262,15 @@ internal static class MemoryLayoutInspector
         }
     }
 
-    private static int CountNamedMarkdown(string root, string fileName)
+    private static int? CountObservedFiles(string root, string fileName)
     {
-        if (!Directory.Exists(root)) return 0;
         try
         {
-            return Directory.EnumerateFiles(root, fileName, SearchOption.AllDirectories).Count();
+            OwnerPanelStdio.NoLinks(root);
+            return Directory.EnumerateFiles(root, fileName, ObservedTree).Count();
         }
-        catch
-        {
-            return 0;
-        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        { return null; }
     }
 
     private static int CountMarkdown(string root)

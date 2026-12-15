@@ -4,7 +4,8 @@ export type ControlApiRole = 'viewer' | 'operator' | 'owner';
 export interface BotFleetItem {
   id: string;
   name: string;
-  harness: 'codex' | 'deepseek' | 'minimax' | 'claude' | 'custom';
+  /** 'deepseek' is read-only compatibility for the 3.5 model-only binding. */
+  harness: 'codex' | 'deepseek' | 'deepseek-harness' | 'minimax' | 'claude' | 'custom';
   pinned: boolean;
   running: boolean;
   connected: boolean;
@@ -19,10 +20,54 @@ export interface BotFleetSnapshot {
 }
 export interface BotFleetCommands {
   'botFleet.list': Record<string, never>;
-  'botFleet.create': { name: string; harness: Exclude<BotFleetItem['harness'], 'custom'> };
+  'botFleet.create': { name: string; harness: Exclude<BotFleetItem['harness'], 'custom' | 'deepseek'> };
   'botFleet.edit': Pick<BotFleetItem, 'id' | 'revision' | 'name' | 'harness'>;
   'botFleet.configure': Pick<BotFleetItem, 'id' | 'revision'>;
   'botFleet.open': Pick<BotFleetItem, 'id'>;
+}
+
+/** Local only. Model authorization opens the native dialog; no credentials cross WebView. */
+export interface ExecutorSettingsCommands {
+  'executor.configureDshModel': Record<string, never>;
+  'executor.setSessionDefault': { sessionId: string; executorId: string };
+}
+
+/** Only the local WebView may request a fixed document. Never include preview text in panel state. */
+export type AgentHomeDocumentId = 'identity' | 'safety' | 'tools' | 'index' | 'guide';
+export type AgentHomeHealth = 'utf8' | 'missing' | 'empty' | 'invalid_utf8' | 'nul' | 'replacement'
+  | 'suspect' | 'too_large' | 'redirected' | 'unreadable' | 'unknown';
+export type AgentHomeRequest = { id: AgentHomeDocumentId };
+export interface AgentHomeCommands {
+  'memory.previewAgentHome': AgentHomeRequest;
+  'memory.openAgentHome': AgentHomeRequest;
+}
+export interface AgentHomePreview { id: AgentHomeDocumentId; text: string }
+export interface AgentHomeEntry {
+  id: AgentHomeDocumentId;
+  name: string;
+  path: string;
+  exists: boolean;
+  health: AgentHomeHealth;
+}
+export interface SelfMaintenanceLayoutSnapshot {
+  dailyReflectionCount: number | null;
+  workProfileCount: number | null;
+  correctionDocumentCount: number | null;
+  versionBackupCount: number | null;
+  classifierCalls: number | null;
+  classifierSkips: number | null;
+  classifierApplied: number | null;
+  classifierRejected: number | null;
+  classifierErrors: number | null;
+  averageDurationMs: number | null;
+  lockConflicts: number | null;
+  hashConflicts: number | null;
+  trialRuleCount: number | null;
+  confirmedRuleCount: number | null;
+  regressedRuleCount: number | null;
+  lastUpdatedAt: string | null;
+  metricsUpdatedAt: string | null;
+  statusPath: string;
 }
 
 export interface WebLiveSyncStatus {

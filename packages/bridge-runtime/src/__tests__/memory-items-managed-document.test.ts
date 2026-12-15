@@ -87,6 +87,26 @@ describe('managed memory v2 documents', () => {
       assert.match(markdown, /\| 暂定-abc \| Unity MCP 截图 \|/u);
       assert.doesNotMatch(markdown, /## 暂定印象/u);
       assert.match(markdown, /由“已确认事实”和“候选记忆”中的相关条目提供。/u);
+      assert.ok(markdown.indexOf('cti-memory-state:') > markdown.indexOf('## 证据与更新时间'));
+      fs.writeFileSync(filePath, markdown, 'utf8');
+      assert.deepEqual(readManagedMemoryDocument(filePath).state, document.state);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not normalize corrupt text or ambiguous hidden data into a new source', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cti-managed-memory-damaged-'));
+    const filePath = path.join(root, '用户印象.md');
+    try {
+      writeLegacyDocument(filePath);
+      const original = fs.readFileSync(filePath);
+      for (const extra of [Buffer.from([0xff]), Buffer.from([0]), Buffer.from('<!--cti-memory-state:e30= -->')]) {
+        const damaged = Buffer.concat([original, extra]);
+        fs.writeFileSync(filePath, damaged);
+        assert.throws(() => readManagedMemoryDocument(filePath));
+        assert.deepEqual(fs.readFileSync(filePath), damaged);
+      }
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

@@ -17,18 +17,33 @@ describe('local bot fleet', () => {
     const changes = botPreferenceChanges(draft, new Set(['replyStyleHint', 'runtimeBackend', 'codexApiKeyAction']));
     assert.deepEqual(changes, { replyStyleHint: '简短' });
   });
-  it('creates a DeepSeek bot without credentials, model selection or endpoint fields on the web command', () => {
-    const request = buildBotEdit(fleet, undefined, '问答助手', 'deepseek');
-    assert.deepEqual(request, { command: 'botFleet.create', payload: { name: '问答助手', harness: 'deepseek' } });
-    const newBot = { ...secondary, id: 'b'.repeat(32), name: '问答助手', harness: 'deepseek', detail: '请配置官方 API' } as const;
+  it('creates a DeepSeek Harness bot without credentials, model selection or endpoint fields on the web command', () => {
+    const request = buildBotEdit(fleet, undefined, '问答助手', 'deepseek-harness');
+    assert.deepEqual(request, { command: 'botFleet.create', payload: { name: '问答助手', harness: 'deepseek-harness' } });
+    const newBot = { ...secondary, id: 'b'.repeat(32), name: '问答助手', harness: 'deepseek-harness', detail: '请配置模型接入' } as const;
     const receipt = checkBotReceipt(fleet, request, { ...fleet, bots: [...fleet.bots, newBot] });
     assert.equal(botStatus(receipt.snapshot.bots.at(-1)!).feishu, '待接入');
-    assert.deepEqual(buildBotEdit(fleet, secondary, secondary.name, 'deepseek'), {
-      command: 'botFleet.edit', payload: { id: secondary.id, revision: secondary.revision, name: secondary.name, harness: 'deepseek' },
+    assert.deepEqual(buildBotEdit(fleet, secondary, secondary.name, 'deepseek-harness'), {
+      command: 'botFleet.edit', payload: { id: secondary.id, revision: secondary.revision, name: secondary.name, harness: 'deepseek-harness' },
     });
-    assert.throws(() => buildBotEdit(fleet, primary, primary.name, 'deepseek'), /停止 Bridge/u);
-    assert.equal(executorLabel('deepseek', 'Codex'), 'DeepSeek');
-    assert.match(executorHint('deepseek'), /官方 API.*配置接入.*Flash.*Pro/u);
+    assert.throws(() => buildBotEdit(fleet, primary, primary.name, 'deepseek-harness'), /停止 Bridge/u);
+    assert.equal(executorLabel('deepseek-harness', 'Codex'), 'DeepSeek Harness');
+    assert.equal(modelSettingsView(true, true, newBot, false).kind, 'standard');
+    assert.match(executorHint('deepseek-harness'), /本机 DeepSeek Harness.*执行器与模型/u);
+  });
+
+  it('keeps an existing legacy route until explicitly switched, never offering it to another bot', () => {
+    assert.throws(() => buildBotEdit(fleet, undefined, '新机器人', 'deepseek'), /模型来源/u);
+    assert.throws(() => buildBotEdit(fleet, secondary, '新名称', 'deepseek'), /模型来源/u);
+    const legacy = { ...secondary, harness: 'deepseek' } as const;
+    const snapshot = { ...fleet, bots: [primary, legacy] };
+    const rename = buildBotEdit(snapshot, legacy, '兼容机器人', 'deepseek');
+    assert.equal(checkBotReceipt(snapshot, rename, { ...snapshot, bots: [primary, { ...legacy, name: '兼容机器人' }] })
+      .snapshot.bots[1].harness, 'deepseek');
+    const migrate = buildBotEdit(snapshot, legacy, legacy.name, 'deepseek-harness');
+    assert.throws(() => checkBotReceipt(snapshot, migrate, snapshot));
+    assert.match(executorLabel('deepseek'), /旧版/u);
+    assert.match(executorHint('deepseek'), /不会自动迁移/u);
   });
 
   it('keeps DeepSeek separate from Codex discovery while awaiting a host snapshot and in child/remote views', () => {
@@ -62,6 +77,7 @@ describe('local bot fleet', () => {
     assert.equal(executorLabel('custom-id', 'Mavis'), 'Mavis');
   });
   it('locks alternate settings entry points after a harness change, but not for an ordinary rename', () => {
+    assert.equal(harnessReadOnly(false, fleet, false), true);
     assert.equal(harnessReadOnly(true, fleet, false), false);
     assert.equal(harnessReadOnly(true, child, false), true);
     assert.equal(harnessReadOnly(true, undefined, false), true);

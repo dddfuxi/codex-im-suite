@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeUtf8TextAtomic } from './atomic-text-file.js';
 
 import {
   isIndexableMemoryV2SourceFile,
@@ -433,8 +434,5 @@ export function readKnowledgeIndex(memoryRoot: string): KnowledgeIndex | null {
 
 export function writeKnowledgeIndex(memoryRoot: string, index: KnowledgeIndex): void {
   const indexPath = getKnowledgeIndexPath(memoryRoot);
-  fs.mkdirSync(path.dirname(indexPath), { recursive: true });
-  const tmp = `${indexPath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(index, null, 2), 'utf-8');
-  fs.renameSync(tmp, indexPath);
+  writeUtf8TextAtomic(indexPath, JSON.stringify(index, null, 2));
 }

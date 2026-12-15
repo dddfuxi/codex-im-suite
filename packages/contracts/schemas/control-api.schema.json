@@ -3,13 +3,60 @@
   "$id": "https://codex-im-suite.local/schemas/control-api.schema.json",
   "title": "Codex IM Suite Control API",
   "$defs": {
+    "AgentHomeDocumentId": { "enum": ["identity", "safety", "tools", "index", "guide"] },
+    "AgentHomeRequest": {
+      "type": "object", "additionalProperties": false, "required": ["id"],
+      "properties": { "id": { "$ref": "#/$defs/AgentHomeDocumentId" } }
+    },
+    "AgentHomePreview": {
+      "type": "object", "additionalProperties": false, "required": ["id", "text"],
+      "properties": {
+        "id": { "$ref": "#/$defs/AgentHomeDocumentId" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1048576 }
+      }
+    },
+    "AgentHomeEntry": {
+      "type": "object", "additionalProperties": false, "required": ["id", "name", "path", "exists", "health"],
+      "properties": {
+        "id": { "$ref": "#/$defs/AgentHomeDocumentId" }, "name": { "type": "string" },
+        "path": { "type": "string" }, "exists": { "type": "boolean" },
+        "health": { "enum": ["utf8", "missing", "empty", "invalid_utf8", "nul", "replacement", "suspect", "too_large", "redirected", "unreadable", "unknown"] }
+      }
+    },
+    "ObservedCount": { "type": ["integer", "null"], "minimum": 0 },
+    "SelfMaintenanceLayoutSnapshot": {
+      "type": "object", "additionalProperties": false,
+      "required": ["dailyReflectionCount", "workProfileCount", "correctionDocumentCount", "versionBackupCount",
+        "classifierCalls", "classifierSkips", "classifierApplied", "classifierRejected", "classifierErrors",
+        "averageDurationMs", "lockConflicts", "hashConflicts", "trialRuleCount", "confirmedRuleCount", "regressedRuleCount",
+        "lastUpdatedAt", "metricsUpdatedAt", "statusPath"],
+      "properties": {
+        "dailyReflectionCount": { "$ref": "#/$defs/ObservedCount" },
+        "workProfileCount": { "$ref": "#/$defs/ObservedCount" },
+        "correctionDocumentCount": { "$ref": "#/$defs/ObservedCount" },
+        "versionBackupCount": { "$ref": "#/$defs/ObservedCount" },
+        "classifierCalls": { "$ref": "#/$defs/ObservedCount" },
+        "classifierSkips": { "$ref": "#/$defs/ObservedCount" },
+        "classifierApplied": { "$ref": "#/$defs/ObservedCount" },
+        "classifierRejected": { "$ref": "#/$defs/ObservedCount" },
+        "classifierErrors": { "$ref": "#/$defs/ObservedCount" },
+        "averageDurationMs": { "$ref": "#/$defs/ObservedCount" },
+        "lockConflicts": { "$ref": "#/$defs/ObservedCount" },
+        "hashConflicts": { "$ref": "#/$defs/ObservedCount" },
+        "trialRuleCount": { "$ref": "#/$defs/ObservedCount" },
+        "confirmedRuleCount": { "$ref": "#/$defs/ObservedCount" },
+        "regressedRuleCount": { "$ref": "#/$defs/ObservedCount" },
+        "lastUpdatedAt": { "type": ["string", "null"] }, "metricsUpdatedAt": { "type": ["string", "null"] },
+        "statusPath": { "type": "string" }
+      }
+    },
     "BotFleetItem": {
       "type": "object", "additionalProperties": false,
       "required": ["id", "name", "harness", "pinned", "running", "connected", "configured", "detail", "revision"],
       "properties": {
         "id": {"type":"string","pattern":"^(default|[0-9a-f]{32})$"},
         "name": {"type":"string","minLength":1,"maxLength":32},
-        "harness": {"enum":["codex","deepseek","minimax","claude","custom"]},
+        "harness": {"enum":["codex","deepseek","deepseek-harness","minimax","claude","custom"]},
         "pinned": {"type":"boolean"},
         "running": {"type":"boolean"}, "connected": {"type":"boolean"}, "configured": {"type":"boolean"},
         "detail": {"type":"string"}, "revision": {"type":"string"}

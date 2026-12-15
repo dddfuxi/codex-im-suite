@@ -13,6 +13,12 @@ describe('Codex model settings', () => {
     assert.equal(describeCodexWorkflowExecution(snapshot, 'deepseek').model, '未知');
     assert.equal(describeCodexWorkflowExecution({ ...snapshot, executorId: 'deepseek', model: 'deepseek-v4-flash' }, 'codex').model,
       'deepseek-v4-flash');
+    for (const executorId of ['deepseek-harness', 'mavis-agent', 'claude-cli']) {
+      const summary = describeCodexWorkflowExecution({ ...snapshot, executorId, submittedModel: 'explicit-model' }, 'codex');
+      assert.equal(summary.model, 'explicit-model');
+      assert.equal(summary.parameterEvidence, '未记录');
+      assert.equal(describeCodexWorkflowExecution(snapshot, executorId).model, '未知');
+    }
   });
   it('keeps model, endpoint and reasoning when switching to official', () => {
     const current = {

@@ -7,12 +7,15 @@ import { resolveModelApiToolStepLimit } from "@codex-im-suite/contracts/model-ap
 import { getLocalCodexProviderAdapter, getLocalCodexProviderCapabilities } from "./local-codex-provider-registry.js";
 import { loadRegisteredProjectRegistry } from "./projects/project-registry.js";
 import { loadAgentFeatureConfig, agentFeatureConfigToEnvEntries, type AgentFeatureConfig } from './agent-feature-config.js';
-import { DEEPSEEK_SECRET, deepSeekCiphertext, deepSeekModel, isDeepSeekSecret, type DeepSeekModel } from './deepseek.js';
+import { DEEPSEEK_SECRET, DSH_SECRET, deepSeekCiphertext, deepSeekModel, isDeepSeekSecret, type DeepSeekModel } from './deepseek.js';
 
 export interface Config extends AgentFeatureConfig {
   /** Bound to the selected bot-instances directory, never to a chat hint. */
   managedBotId?: string;
   pinnedHarness?: boolean;
+  enabledExecutorIds?: readonly string[];
+  dshModel?: DeepSeekModel;
+  dshApiKeyDpapi?: string;
   deepseekModel?: DeepSeekModel;
   deepseekApiKeyDpapi?: string;
   runtime: RuntimeBackend;
@@ -320,16 +323,25 @@ function validateManagedBot(env: ReadonlyMap<string, string>, configPath: string
 }
 
 function validatePinnedHarness(env: ReadonlyMap<string, string>, managedBotId?: string): boolean {
-  if (Array.from(env.keys()).some(key => isDeepSeekSecret(key) && key !== DEEPSEEK_SECRET)) {
+  if (Array.from(env.keys()).some(key => isDeepSeekSecret(key) && key !== DEEPSEEK_SECRET && key !== DSH_SECRET)) {
     throw new Error('请使用机器人管理设置 DeepSeek 密钥，不接受明文或其他来源。');
   }
   deepSeekCiphertext(env);
+  deepSeekCiphertext(env, DSH_SECRET);
   const backend = env.get('CTI_DEFAULT_EXECUTOR_ID');
+  const list = env.get('CTI_ENABLED_EXECUTOR_IDS');
+  if (list) {
+    const ids = list.split(',');
+    if (!backend || !ids.includes(backend) || new Set(ids).size !== ids.length
+        || ids.some(id => !['codex', 'claude-cli', 'mavis-agent', 'deepseek-harness'].includes(id))
+        || env.get('CTI_RUNTIME') !== (backend === 'claude-cli' ? 'claude' : 'codex')) throw new Error('executor_set_invalid');
+  }
+  if (backend === 'deepseek-harness' || list?.split(',').includes('deepseek-harness')) deepSeekModel(env.get('CTI_DSH_MODEL'));
   if (!managedBotId && env.get('CTI_BOT_PINNED_HARNESS') !== 'true') {
-    if (backend?.trim().toLowerCase() === 'deepseek') throw new Error('managed_bot_backend_invalid');
+    if (backend?.trim().toLowerCase() === 'deepseek' || (!list && backend?.trim().toLowerCase() === 'deepseek-harness')) throw new Error('managed_bot_backend_invalid');
     return false;
   }
-  if (!(env.get('CTI_RUNTIME') === 'codex' && (backend === 'codex' || backend === 'mavis-agent' || backend === 'deepseek')
+  if (!(env.get('CTI_RUNTIME') === 'codex' && (backend === 'codex' || backend === 'mavis-agent' || backend === 'deepseek' || backend === 'deepseek-harness')
       || env.get('CTI_RUNTIME') === 'claude' && backend === 'claude-cli')) throw new Error('managed_bot_backend_invalid');
   if (backend === 'deepseek') deepSeekModel(env.get('CTI_DEEPSEEK_MODEL'));
   return true;
@@ -642,6 +654,9 @@ export function loadConfig(options: string | { configPath?: string; requireExist
     ...loadAgentFeatureConfig(env),
     ...(managedBotId ? { managedBotId } : {}),
     ...(pinnedHarness ? { pinnedHarness } : {}),
+    enabledExecutorIds: env.get('CTI_ENABLED_EXECUTOR_IDS') ? Object.freeze(env.get('CTI_ENABLED_EXECUTOR_IDS')!.split(',')) : undefined,
+    dshModel: env.get('CTI_DSH_MODEL') ? deepSeekModel(env.get('CTI_DSH_MODEL')) : undefined,
+    dshApiKeyDpapi: deepSeekCiphertext(env, DSH_SECRET),
     ...(pinnedHarness && defaultExecutorId === 'deepseek' ? {
       deepseekModel: deepSeekModel(env.get('CTI_DEEPSEEK_MODEL')),
       deepseekApiKeyDpapi: deepSeekCiphertext(env),
@@ -865,6 +880,9 @@ export function saveConfig(config: Config, configPath = CONFIG_PATH): void {
   // Only the native panel provisions a key. A Runtime save must never move an
   // encrypted record from a different config object or discard a dormant one.
   out += formatEnvLine(DEEPSEEK_SECRET, deepSeekCiphertext(previous));
+  out += formatEnvLine(DSH_SECRET, deepSeekCiphertext(previous, DSH_SECRET));
+  out += formatEnvLine("CTI_DSH_MODEL", previous.get("CTI_DSH_MODEL") ?? config.dshModel);
+  out += formatEnvLine("CTI_ENABLED_EXECUTOR_IDS", previous.get("CTI_ENABLED_EXECUTOR_IDS") ?? config.enabledExecutorIds?.join(','));
   out += formatEnvLine("CTI_DEEPSEEK_MODEL", previous.get("CTI_DEEPSEEK_MODEL") ?? config.deepseekModel);
   if (config.pinnedHarness || previous.get("CTI_BOT_PINNED_HARNESS") === 'true') {
     out += formatEnvLine("CTI_BOT_PINNED_HARNESS", "true");

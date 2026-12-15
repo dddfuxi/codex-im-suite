@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { deepSeekDesktopCommand } from './deepseek-harness-layout.js';
 
 export class RuntimeProcessError extends Error {
   constructor(readonly code: 'cancelled' | 'timeout' | 'output_limit' | 'spawn_failed' | 'cleanup_failed' | 'environment_invalid' | 'invalid_utf8' | 'input_limit') {
@@ -63,8 +64,7 @@ export async function terminateRuntimeProcess(child: ChildProcessWithoutNullStre
   });
 }
 
-/** Bounded process lifecycle; this does not implement an OS filesystem or network sandbox. */
-export async function runRuntimeProcess(input: {
+interface RuntimeProcessOptions {
   executable: string;
   args: string[];
   cwd: string;
@@ -80,11 +80,37 @@ export async function runRuntimeProcess(input: {
   discardOutput?: boolean;
   /** Trusted Runtime-owned request frame. This option is not forwarded from tool arguments. */
   stdinBytes?: Buffer;
-}): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+}
+
+export function runRuntimeProcess(input: RuntimeProcessOptions) {
+  return runBoundedProcess(input, false);
+}
+
+/** Only the fixed, locally installed DSH entry may start in Electron's Node mode.
+ * Neither the generic launcher nor model-supplied environment values can request this. */
+export function runDeepSeekDesktopCli(input: {
+  cwd: string; signal?: AbortSignal; timeoutMs: number; stdinBytes: Buffer; apiKey: string;
+}) {
+  const { cwd, signal, timeoutMs, stdinBytes } = input;
+  const system = process.env.SystemRoot || 'C:\\Windows';
+  return runBoundedProcess({
+    ...deepSeekDesktopCommand(), cwd, signal, timeoutMs, stdinBytes,
+    maxOutputBytes: 4 * 1024 * 1024, inheritEnvironment: false,
+    env: {
+      DSH_HOME: cwd, HOME: cwd, USERPROFILE: cwd, LOCALAPPDATA: cwd, APPDATA: cwd,
+      TEMP: cwd, TMP: cwd, SystemRoot: system, WINDIR: system, PATH: path.join(system, 'System32'),
+      DO_NOT_TRACK: '1', DEEPSEEK_API_KEY: input.apiKey,
+    },
+  }, true);
+}
+
+/** Bounded process lifecycle; this does not implement an OS filesystem or network sandbox. */
+async function runBoundedProcess(input: RuntimeProcessOptions, desktopCli: boolean): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   if (input.signal?.aborted) throw new RuntimeProcessError('cancelled');
   if (input.stdinBytes !== undefined && (!Buffer.isBuffer(input.stdinBytes) || input.stdinBytes.length > 512 * 1024))
     throw new RuntimeProcessError('input_limit');
   const environment = buildRuntimeProcessEnvironment(input.inheritEnvironment === false ? {} : process.env, input.env);
+  if (desktopCli) environment.ELECTRON_RUN_AS_NODE = '1';
   const timeoutMs = Number.isFinite(input.timeoutMs) ? Math.max(1, Math.min(900_000, input.timeoutMs)) : 30_000;
   const maxOutputBytes = Number.isFinite(input.maxOutputBytes) ? Math.max(1, Math.min(10 * 1024 * 1024, input.maxOutputBytes!)) : 1024 * 1024;
   return new Promise((resolve, reject) => {
